@@ -61,6 +61,7 @@ enum : int {
     kPageSize = 11,
     kPunctFull = 20,
     kPunctHalf = 21,
+    kPunctSmart = 22,
     kThemeSystem = 30,
     kThemeLight = 31,
     kThemeDark = 32,
@@ -124,7 +125,7 @@ struct Layout {
     Box nav[5];
     Box chain;
     Box page_size;
-    Box punct[2];
+    Box punct[3];
     Box theme[3];
     Box orient;
     Box size;
@@ -753,9 +754,11 @@ void BuildLayout(AppState& s) {
                           card_top + 119.f};
         const float seg_right = row_right;
         const float seg_top = card_top + 141.f;
-        l.punct[0] = Box{seg_right - 300.f, seg_top, seg_right - 150.f,
-                         seg_top + 36.f};
-        l.punct[1] = Box{seg_right - 150.f, seg_top, seg_right, seg_top + 36.f};
+        const float seg_w = 100.f;
+        for (int i = 0; i < 3; ++i) {
+            l.punct[i] = Box{seg_right - seg_w * (3 - i), seg_top,
+                             seg_right - seg_w * (2 - i), seg_top + 36.f};
+        }
         l.toggle = Box{row_right - 44.f, 314.f + 22.f, row_right, 314.f + 46.f};
         (void)card_bottom;
         (void)row_left;
@@ -924,8 +927,9 @@ int HitTest(const AppState& s, float x, float y) {
     if (s.page == Page::General) {
         if (s.layout.chain.Contains(x, y)) return kChain;
         if (s.layout.page_size.Contains(x, y)) return kPageSize;
-        if (s.layout.punct[0].Contains(x, y)) return kPunctFull;
-        if (s.layout.punct[1].Contains(x, y)) return kPunctHalf;
+        for (int i = 0; i < 3; ++i) {
+            if (s.layout.punct[i].Contains(x, y)) return kPunctFull + i;
+        }
         if (s.layout.toggle.Contains(x, y)) return kToggle;
     } else if (s.page == Page::Appearance) {
         for (int i = 0; i < 3; ++i) {
@@ -1151,13 +1155,14 @@ void DrawGeneralPage(AppState& s) {
     DrawLine(s, card1.l + 20.f, 226.f, card1.r - 20.f, 226.f, p.border, 1.f);
 
     DrawRowLabel(s, card1, 226.f, L"标点风格",
-                 L"输入中按标点会先上屏候选词，再输入标点");
-    const wchar_t* punct_labels[2] = {L"中文全角 ，。？！", L"英文半角 ,.?!"};
-    const int punct_selected = s.settings.punctuation ? 0 : 1;
+                 L"智能按光标前后文字判断全半角");
+    const wchar_t* punct_labels[3] = {L"全角 ，。", L"半角 ,.", L"智能"};
+    int punct_selected = 1;  // 半角
+    if (s.settings.punctuation == 1) punct_selected = 0;
+    else if (s.settings.punctuation == 2) punct_selected = 2;
     DrawSegmented(s, Box{s.layout.punct[0].l, s.layout.punct[0].t,
-                         s.layout.punct[1].r, s.layout.punct[0].b},
-                  punct_labels, 2, punct_selected,
-                  kPunctFull);
+                         s.layout.punct[2].r, s.layout.punct[0].b},
+                  punct_labels, 3, punct_selected, kPunctFull);
 
     const Box card2{x0, 314.f, x1, 418.f};
     DrawCard(s, card2);
@@ -2755,6 +2760,10 @@ void ActivateById(AppState& s, HWND window, int id) {
             s.settings.punctuation = 0;
             Invalidate(s, window);
             return;
+        case kPunctSmart:
+            s.settings.punctuation = 2;
+            Invalidate(s, window);
+            return;
         case kThemeSystem:
         case kThemeLight:
         case kThemeDark:
@@ -2929,6 +2938,7 @@ std::vector<int> FocusOrder(const AppState& s) {
         order.push_back(kPageSize);
         order.push_back(kPunctFull);
         order.push_back(kPunctHalf);
+        order.push_back(kPunctSmart);
         order.push_back(kToggle);
     } else if (s.page == Page::Appearance) {
         order.push_back(kThemeSystem);

@@ -475,6 +475,10 @@ public:
                 true))) {
             return;
         }
+        // The same read keeps smart punctuation current when the caret moved
+        // or the app typed on its own without going through the IME.
+        context_before_ = before;
+        context_after_ = after;
         // Focusing a field must not pop a strip on its own: the first read is
         // only the baseline the next ones compare against.
         const bool baseline = !reported_valid_;
@@ -619,7 +623,28 @@ public:
             if (committed) *eaten = TRUE;
             return S_OK;
         }
-        const bool full_width = settings_.punctuation != 0;
+        // Smart punctuation must key on what is in front of the caret now:
+        // the idle poll can be up to a poll interval behind a click, paste or
+        // caret move, and a mark typed in that window would use the previous
+        // location's script.
+        if (settings_.punctuation == 2 && !composition_ && !candidates_up_ &&
+            context_ &&
+            (FullWidthMark(ascii) || ascii == "\"" || ascii == "'")) {
+            RequestEdit([&](TfEditCookie ec) {
+                ReadSurrounding(ec, &context_before_, &context_after_);
+            }, true);
+        }
+        const bool v_mode =
+            !composition_text_.empty() &&
+            (composition_text_[0] == L'v' || composition_text_[0] == L'V');
+        // 0 = ASCII, 1 = full-width, 2 = smart. A mark inside a composition
+        // follows the Chinese word that is about to land, and a v-mode
+        // expression is ASCII; otherwise the caret's neighbours decide.
+        const bool full_width =
+            settings_.punctuation == 1 ||
+            (settings_.punctuation == 2 && !v_mode &&
+             (composition_ || candidates_up_ ||
+              ContextPrefersChinesePunctuation()));
         std::wstring punctuation;
         if (const wchar_t* mark = FullWidthMark(ascii)) {
             punctuation = full_width ? mark : ToWide(ascii);
@@ -637,9 +662,6 @@ public:
             // the preedit and type it; leaving it to the engine drops the key.
             punctuation = ToWide(ascii);
         }
-        const bool v_mode =
-            !composition_text_.empty() &&
-            (composition_text_[0] == L'v' || composition_text_[0] == L'V');
         // While a composition is up '-' and '+' page the strip like
         // PageUp/PageDown (the chain maps them to pageup/pagedown), so they
         // must reach the engine instead of becoming full-width marks. If the
@@ -986,6 +1008,53 @@ private:
         }
     }
 
+    // Which script a character votes for: 1 CJK, -1 non-CJK letter, 0 for
+    // symbols, digits and spaces that both scripts use. CJK punctuation and
+    // kana are covered by the wide ideograph range, so they vote CJK too.
+    static int CharScript(wchar_t c) {
+        if ((c >= 0x2E80 && c <= 0x9FFF) ||     // radicals, kana, ideographs
+            (c >= 0xAC00 && c <= 0xD7AF) ||     // hangul syllables
+            (c >= 0xD840 && c <= 0xD8BF) ||     // ext B-G surrogates
+            (c >= 0xF900 && c <= 0xFAFF) ||     // compatibility ideographs
+            (c >= 0xFE30 && c <= 0xFE4F) ||     // compatibility forms
+            (c >= 0xFF00 && c <= 0xFFEF)) {     // full-width forms
+            return 1;
+        }
+        if (c <= 0x20 || c == 0x7F || (c >= L'0' && c <= L'9') ||
+            (c >= L'!' && c <= L'/') || (c >= L':' && c <= L'@') ||
+            (c >= L'[' && c <= L'`') || (c >= L'{' && c <= L'~') ||
+            (c >= 0x00A0 && c <= 0x00BF) ||     // Latin-1 punctuation
+            (c >= 0x2000 && c <= 0x2BFF) ||     // general punctuation, symbols
+            (c >= 0xD800 && c <= 0xD83F) ||     // emoji/symbol surrogates
+            (c >= 0xD8C0 && c <= 0xDFFF) ||     // low surrogates, unused planes
+            (c >= 0xFE10 && c <= 0xFE1F)) {     // vertical forms
+            return 0;
+        }
+        return -1;
+    }
+
+    // Smart punctuation: predict the mark's script from the caret's
+    // neighbourhood. The nearest script-bearing character before the caret
+    // wins; at a word boundary the nearest one after it decides. Spaces,
+    // digits and punctuation are skipped so "3.14," and "版本 2，" still key
+    // on the letter/ideograph beside them. With no neighbour at all the mark
+    // stays full-width, following the Chinese mode.
+    bool ContextPrefersChinesePunctuation() const {
+        int vote = 0;
+        for (auto it = context_before_.rbegin();
+             it != context_before_.rend(); ++it) {
+            vote = CharScript(*it);
+            if (vote != 0) break;
+        }
+        if (vote == 0) {
+            for (wchar_t c : context_after_) {
+                vote = CharScript(c);
+                if (vote != 0) break;
+            }
+        }
+        return vote >= 0;
+    }
+
     HRESULT RequestEdit(const std::function<void(TfEditCookie)>& body,
                         bool read_only = false) {
         if (!context_) return E_FAIL;
@@ -1266,6 +1335,15 @@ private:
     }
 
     void CommitInContext(TfEditCookie ec, const std::wstring& text) {
+        // Keep the cached left context in step with the document so the next
+        // smart-punctuation decision sees the word that just landed.
+        auto remember = [&](const std::wstring& added) {
+            context_before_ += added;
+            if (context_before_.size() > kSurroundingBefore) {
+                context_before_.erase(
+                    0, context_before_.size() - kSurroundingBefore);
+            }
+        };
         if (composition_) {
             if (composition_range_) {
                 composition_range_->SetText(
@@ -1289,6 +1367,7 @@ private:
                 selection.style.fInterimChar = FALSE;
                 context_->SetSelection(ec, 1, &selection);
             }
+            remember(text);
         } else if (context_ && !text.empty()) {
             // No composition to anchor the read: the selection is the app's
             // caret here, so the surrounding text can be read directly.
@@ -1309,6 +1388,7 @@ private:
                 selection.style.ase = TF_AE_NONE;
                 selection.style.fInterimChar = FALSE;
                 context_->SetSelection(ec, 1, &selection);
+                remember(text);
             }
         }
         composition_.Reset();
@@ -1417,10 +1497,10 @@ private:
             // engine state matches the editor.
             if (session_) IpcClient::Instance().Reset(session_);
             // The predict plugins want the text around the caret, including
-            // the word that just landed. The prefix was read when the
-            // composition began, before its range could clamp the read.
+            // the word that just landed. CommitInContext appended it to the
+            // prefix that was read when the composition began.
             if (applied && session_ && chinese_ && !commit_text.empty()) {
-                reported_before_ = context_before_ + commit_text;
+                reported_before_ = context_before_;
                 reported_valid_ = true;
                 IpcClient::Instance().Surrounding(
                     session_, ToUtf8(reported_before_), ToUtf8(context_after_));
@@ -1504,7 +1584,12 @@ private:
         RECT caret{};
         bool have_caret = false;
         if (context_) {
-            RequestEdit([&](TfEditCookie ec) { have_caret = CaretRect(ec, &caret); });
+            RequestEdit([&](TfEditCookie ec) {
+                have_caret = CaretRect(ec, &caret);
+                // Entering Chinese needs the text around the caret before the
+                // first mark, not up to a poll interval later.
+                if (chinese) ReadSurrounding(ec, &context_before_, &context_after_);
+            });
         }
         if (!have_caret) {
             POINT point{};

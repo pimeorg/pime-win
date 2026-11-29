@@ -21,7 +21,7 @@ Settings LoadSettings() {
         RegistryGetDword(HKEY_CURRENT_USER, kRoot, L"PageSize", 6);
     settings.chinese = RegistryGetDword(HKEY_CURRENT_USER, kRoot, L"Chinese", 1);
     settings.punctuation =
-        RegistryGetDword(HKEY_CURRENT_USER, kRoot, L"Punctuation", 1);
+        RegistryGetDword(HKEY_CURRENT_USER, kRoot, L"Punctuation", 2);
     settings.candidate_vertical =
         RegistryGetDword(HKEY_CURRENT_USER, kRoot, L"CandidateVertical", 0);
     settings.candidate_font =
@@ -52,7 +52,7 @@ Settings LoadSettings() {
     if (settings.page_size < 3) settings.page_size = 3;
     if (settings.page_size > 9) settings.page_size = 9;
     settings.chinese = settings.chinese ? 1 : 0;
-    settings.punctuation = settings.punctuation ? 1 : 0;
+    if (settings.punctuation > 2) settings.punctuation = 2;
     settings.candidate_vertical = settings.candidate_vertical ? 1 : 0;
     if (settings.candidate_font < 12) settings.candidate_font = 12;
     if (settings.candidate_font > 24) settings.candidate_font = 24;
