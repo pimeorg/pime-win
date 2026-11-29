@@ -639,10 +639,15 @@ public:
             (composition_text_[0] == L'v' || composition_text_[0] == L'V');
         // 0 = ASCII, 1 = full-width, 2 = smart. A mark inside a composition
         // follows the Chinese word that is about to land, and a v-mode
-        // expression is ASCII; otherwise the caret's neighbours decide.
+        // expression is ASCII. Otherwise the caret's neighbours decide, except
+        // that a strict special format (URL, path, date, code...) is always
+        // half-width.
+        const bool ascii_format =
+            settings_.punctuation == 2 && !v_mode && !composition_ &&
+            !candidates_up_ && ContextIsAsciiFormat(ascii);
         const bool full_width =
             settings_.punctuation == 1 ||
-            (settings_.punctuation == 2 && !v_mode &&
+            (settings_.punctuation == 2 && !v_mode && !ascii_format &&
              (composition_ || candidates_up_ ||
               ContextPrefersChinesePunctuation()));
         std::wstring punctuation;
@@ -1053,6 +1058,121 @@ private:
             }
         }
         return vote >= 0;
+    }
+
+    // Strict special formats are unambiguously half-width, however Chinese
+    // the surrounding prose is: URLs, emails/mentions, paths, IPs, times,
+    // dates, versions, hex and code expressions. A mark is half-width when
+    // it continues one of them or sits inside the ASCII run around the caret.
+    // A bare number keeps the context vote ("100。" stays full-width), which
+    // also means the first "." of a decimal/IP or ":" of a time typed after
+    // bare digits still follows the context.
+    bool ContextIsAsciiFormat(const std::string& ascii) const {
+        if (ascii.size() != 1) return false;
+        const char mark = ascii[0];
+
+        // @ and # belong to emails/mentions, hashtags, C# and hex colours;
+        // their full-width forms are almost never wanted.
+        if (mark == '@' || mark == '#') return true;
+
+        // A separator continuing a number or expression ("2026-11-29",
+        // "100%", "1+2") is half-width. Sentence marks after a bare number
+        // (".", ":", ",", "!", "?") stay with the context prediction.
+        if (!context_before_.empty()) {
+            const wchar_t prev = context_before_.back();
+            if (prev >= L'0' && prev <= L'9') {
+                switch (mark) {
+                    case '-': case '/': case '+': case '*': case '=':
+                    case '%': case '&': case '|': case '^': case '~':
+                    case '_': case '$': case '<': case '>':
+                        return true;
+                    default:
+                        break;
+                }
+            }
+        }
+
+        // A path may contain Chinese segments ("C:\工具\张"): while the word
+        // before the caret already looks like a path its separators stay
+        // ASCII, so a backslash after a Chinese folder is not "、".
+        if (mark == '\\' || mark == '/') {
+            size_t start = context_before_.size();
+            while (start > 0 && context_before_[start - 1] > 0x20) --start;
+            const std::wstring word = context_before_.substr(start);
+            const bool drive = word.size() >= 2 && word[1] == L':' &&
+                               ((word[0] >= L'a' && word[0] <= L'z') ||
+                                (word[0] >= L'A' && word[0] <= L'Z'));
+            if (drive || word.find(L":\\") != std::wstring::npos ||
+                word.find(L":/") != std::wstring::npos ||
+                word.find(L"\\\\") != std::wstring::npos ||
+                word.find(L"/") != std::wstring::npos) {
+                return true;
+            }
+        }
+
+        // The printable-ASCII run touching the caret. CJK and spaces end it,
+        // so this looks only at the token the mark belongs to.
+        auto token_char = [](wchar_t c) { return c > 0x20 && c < 0x7F; };
+        size_t left = context_before_.size();
+        while (left > 0 && token_char(context_before_[left - 1])) --left;
+        std::wstring token = context_before_.substr(left);
+        size_t right = 0;
+        while (right < context_after_.size() &&
+               token_char(context_after_[right])) {
+            ++right;
+        }
+        token.append(context_after_, 0, right);
+        if (token.empty()) return false;
+
+        bool digit = false, letter = false, colon = false, slash = false;
+        bool at = false, hash = false, op = false;
+        int dots = 0, dashes = 0;
+        for (wchar_t c : token) {
+            if (c >= L'0' && c <= L'9') {
+                digit = true;
+            } else if ((c >= L'a' && c <= L'z') ||
+                       (c >= L'A' && c <= L'Z')) {
+                letter = true;
+            } else if (c == L'.') {
+                ++dots;
+            } else if (c == L'-') {
+                ++dashes;
+            } else if (c == L':') {
+                colon = true;
+            } else if (c == L'/' || c == L'\\') {
+                slash = true;
+            } else if (c == L'@') {
+                at = true;
+            } else if (c == L'#') {
+                hash = true;
+            } else if (c == L'=' || c == L'<' || c == L'>' || c == L'!' ||
+                       c == L'&' || c == L'|' || c == L'^' || c == L'~' ||
+                       c == L'+' || c == L'*' || c == L'$' || c == L'_' ||
+                       c == L'(' || c == L')' || c == L'[' || c == L']' ||
+                       c == L'{' || c == L'}') {
+                op = true;
+            }
+        }
+        if (!digit && !letter && !at && !hash) return false;
+        if (token.find(L"://") != std::wstring::npos) return true;
+        if (token.size() >= 4) {
+            std::wstring head = token.substr(0, 4);
+            for (wchar_t& c : head) {
+                if (c >= L'A' && c <= L'Z') c = static_cast<wchar_t>(c - L'A' + L'a');
+            }
+            if (head == L"www.") return true;
+        }
+        if (at || hash || slash) return true;
+        if (colon && digit) return true;                       // 12:30
+        if ((dots >= 2 || dashes >= 2) && !letter) return true;  // IP / date
+        if (dashes >= 1 && digit && !letter && token.size() >= 6) {
+            return true;                                       // 2026-11
+        }
+        if (!token.empty() && (token[0] == L'v' || token[0] == L'V') &&
+            digit && dots >= 1) {
+            return true;                                       // v1.2.3
+        }
+        return op;                                             // x=1, a_b, C++
     }
 
     HRESULT RequestEdit(const std::function<void(TfEditCookie)>& body,
