@@ -1425,6 +1425,19 @@ private:
     // Applies a mode change from Shift, the language bar button or the
     // keyboard open/close compartment.
     void ApplyMode(bool chinese) {
+        // Leaving Chinese with pinyin already typed commits it as-is, the way
+        // a desktop IME does: tap Shift after "p" and the document gets "p",
+        // not a dropped preedit.
+        if (!chinese && composition_) {
+            const std::wstring text = composition_text_;
+            bool committed = false;
+            if (context_) {
+                committed = SUCCEEDED(RequestEdit([&](TfEditCookie ec) {
+                    CommitInContext(ec, text);
+                }));
+            }
+            if (!committed) DropPreedit();
+        }
         chinese_ = chinese;
         settings_.chinese = chinese_ ? 1 : 0;
         if (composition_) CancelComposition();
