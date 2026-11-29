@@ -1101,7 +1101,15 @@ private:
         composition_range_.Reset();
         composition_text_.clear();
         candidates_up_ = false;
-        if (session_) IpcClient::Instance().Reset(session_);
+        if (session_) {
+            // The engine draws the strip from its own copy of the composition
+            // and candidates; the shell drops its copy because the text never
+            // landed, so the engine must drop its copy as well. A bare Reset
+            // leaves its strip up while the shell no longer claims the keys
+            // that would close it.
+            IpcClient::Instance().HideCandidates(session_);
+            IpcClient::Instance().Reset(session_);
+        }
     }
 
     void EndCompositionInContext(TfEditCookie ec, bool keep_text) {

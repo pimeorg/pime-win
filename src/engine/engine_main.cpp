@@ -50,6 +50,11 @@ struct SessionUi {
     std::string composition;   // UTF-8 preedit, also tells v-mode apart
     std::vector<CandidateItem> items;
     RECT caret{};
+    // Set when a pick commits: the shell reports the new surrounding right
+    // after, which re-runs the predict chain and pops a fresh prediction-only
+    // strip. Swallow the next strip that arrives before the next composition
+    // starts, so the bar does not re-appear after every pick.
+    bool suppress_prediction = false;
 };
 
 // v-prefixed composition keeps ASCII operators (+ - = ...) as input, so it
@@ -198,7 +203,14 @@ std::vector<UiCommand> ApplyCommands(SessionId session, const std::vector<UiComm
         // Commit and hide end the strip even when the same batch also carries
         // fresh candidates: pime-core emits a commit followed by a candidates
         // + hide pair after space/enter/digit picks.
-        if (committed || hide || !show || items.empty()) {
+        //
+        // A commit is a pick: the shell reports the new surrounding right
+        // after, which re-runs the predict chain and pops a fresh
+        // prediction-only strip. Swallow the strips that follow a pick; the
+        // suppression lasts until the next composition starts, and never
+        // blocks the composition's own list.
+        if (committed || hide || !show || items.empty() ||
+            (ui.suppress_prediction && ui.composition.empty())) {
             ui.items.clear();
             ui.candidates_up = false;
             ui.page = 0;
@@ -207,7 +219,9 @@ std::vector<UiCommand> ApplyCommands(SessionId session, const std::vector<UiComm
             ui.items = std::move(items);
             ui.candidates_up = true;
             ui.selected = 0;
+            ui.suppress_prediction = false;
         }
+        if (committed) ui.suppress_prediction = true;
     }
     return host;
 }
