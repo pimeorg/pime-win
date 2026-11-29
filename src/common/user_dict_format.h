@@ -20,6 +20,22 @@ struct UserWord {
 
 constexpr char kUserDictAlias[] = "pime-pinyin-rank";
 constexpr char kUserDictPrefix[] = "usr/";
+
+// Cross-word learning (frequencies, raw->word pairs, bigrams, undo log) lives
+// in a second plugin's namespace. Clearing the user dictionary has to reset it
+// too: otherwise next-word predictions keep speaking for words the user just
+// deleted, which reads as "the dictionary change did not take effect".
+constexpr char kLearnDictAlias[] = "pime-learn-user-dict";
+constexpr char kLearnWordPrefix[] = "word/";
+constexpr char kLearnPairPrefix[] = "pair/";
+constexpr char kLearnNextPrefix[] = "next/";
+constexpr char kLearnLogPrefix[] = "log/";
+
+// Same-plugin ranking state that shadows the user dictionary: the per-reading
+// learned pick and the recency stamp both keep boosting a word after its usr/
+// entry is gone, so they must be cleared alongside it.
+constexpr char kLearnedPickPrefix[] = "pick/";
+constexpr char kLearnedRecencyPrefix[] = "last/";
 constexpr char kUserDictSep = '\x1f';
 constexpr uint32_t kMaxCodeBytes = 32;
 constexpr uint32_t kMaxWordBytes = 64;

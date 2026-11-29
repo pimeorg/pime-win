@@ -96,6 +96,7 @@ struct Options {
     std::string keys;
     bool commit = false;
     bool dict = false;
+    bool dict_clear = false;
 };
 
 Options Parse(int argc, wchar_t** argv) {
@@ -113,10 +114,12 @@ Options Parse(int argc, wchar_t** argv) {
         else if (arg == L"--keys") options.keys = pimewin::ToUtf8(next());
         else if (arg == L"--commit") options.commit = true;
         else if (arg == L"--dict") options.dict = true;
+        else if (arg == L"--dict-clear") options.dict_clear = true;
         else if (arg == L"--help" || arg == L"-h") {
             Print(L"pime --keys TEXT [--commit] [--res DIR] [--data DIR] "
                   L"[--chain FILE]\n"
-                  L"pime --dict [--res DIR] [--data DIR]\n");
+                  L"pime --dict [--res DIR] [--data DIR]\n"
+                  L"pime --dict-clear [--res DIR] [--data DIR]\n");
             ExitProcess(0);
         }
     }
@@ -139,6 +142,17 @@ int Run(const Options& options) {
     }
     Print(L"core " + engine.version() + L" started in " +
           std::to_wstring(GetTickCount64() - started) + L" ms\n");
+
+    if (options.dict_clear) {
+        UserDictReply reply;
+        engine.UserDictClear(&reply);
+        if (reply.status != 0) {
+            Print(L"dict clear failed: " + std::to_wstring(reply.status) + L"\n");
+            return 1;
+        }
+        Print(L"dict cleared\n");
+        return 0;
+    }
 
     if (options.dict) {
         UserDictReply reply;

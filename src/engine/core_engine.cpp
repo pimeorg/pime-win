@@ -11,6 +11,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <utility>
@@ -25,12 +26,65 @@ namespace {
 
 constexpr uint32_t kUserDictAliasLen = sizeof(kUserDictAlias) - 1;
 constexpr uint32_t kUserDictPrefixLen = sizeof(kUserDictPrefix) - 1;
+constexpr uint32_t kLearnDictAliasLen = sizeof(kLearnDictAlias) - 1;
 
 void CollectStoreEntry(void* ud, const char* key, uint32_t key_len,
                        const char* value, uint32_t value_len) {
     auto* out =
         static_cast<std::vector<std::pair<std::string, std::string>>*>(ud);
     out->emplace_back(std::string(key, key_len), std::string(value, value_len));
+}
+
+// Deletes every entry under one (alias, prefix). A missing namespace is not an
+// error: a chain need not include both learning plugins.
+pime_status DeleteStorePrefix(pime_core* core, const char* alias,
+                              uint32_t alias_len, const char* prefix,
+                              uint32_t prefix_len) {
+    std::vector<std::pair<std::string, std::string>> entries;
+    const pime_status scanned = pime_core_store_scan(
+        core, alias, alias_len, prefix, prefix_len, 0, &CollectStoreEntry,
+        &entries);
+    if (scanned == PIME_NOT_FOUND) return PIME_OK;
+    if (scanned != PIME_OK) return scanned;
+
+    pime_status status = PIME_OK;
+    for (const auto& entry : entries) {
+        int deleted = 0;
+        const pime_status erased = pime_core_store_del(
+            core, alias, alias_len, entry.first.data(),
+            static_cast<uint32_t>(entry.first.size()), &deleted);
+        if (erased != PIME_OK && erased != PIME_NOT_FOUND && status == PIME_OK) {
+            status = erased;
+        }
+    }
+    return status;
+}
+
+// Scans one (alias, prefix) and deletes every entry `accept` approves. Used to
+// drop a single word's derived traces without touching other words' stats.
+pime_status DeleteStoreWhere(
+    pime_core* core, const char* alias, uint32_t alias_len, const char* prefix,
+    uint32_t prefix_len,
+    const std::function<bool(const std::string&, const std::string&)>& accept) {
+    std::vector<std::pair<std::string, std::string>> entries;
+    const pime_status scanned = pime_core_store_scan(
+        core, alias, alias_len, prefix, prefix_len, 0, &CollectStoreEntry,
+        &entries);
+    if (scanned == PIME_NOT_FOUND) return PIME_OK;
+    if (scanned != PIME_OK) return scanned;
+
+    pime_status status = PIME_OK;
+    for (const auto& entry : entries) {
+        if (!accept(entry.first, entry.second)) continue;
+        int deleted = 0;
+        const pime_status erased = pime_core_store_del(
+            core, alias, alias_len, entry.first.data(),
+            static_cast<uint32_t>(entry.first.size()), &deleted);
+        if (erased != PIME_OK && erased != PIME_NOT_FOUND && status == PIME_OK) {
+            status = erased;
+        }
+    }
+    return status;
 }
 
 // pime-core stores paths as narrow strings and hands them to
@@ -870,13 +924,71 @@ void CoreEngine::UserDictDelete(const std::string& code,
         pime_status status = pime_core_store_del(
             impl_->core, kUserDictAlias, kUserDictAliasLen, key.data(),
             static_cast<uint32_t>(key.size()), &deleted);
-        if (status == PIME_OK && deleted) {
-            status = pime_core_store_flush(impl_->core, kUserDictAlias,
-                                           kUserDictAliasLen);
-        } else if (status == PIME_OK) {
-            status = PIME_NOT_FOUND;
+        if (status != PIME_OK) {
+            out->status = status;
+            return;
         }
-        out->status = status;
+        if (!deleted) {
+            out->status = PIME_NOT_FOUND;
+            return;
+        }
+        // The usr/ entry is gone; drop the ranking state that would otherwise
+        // keep boosting this word: its per-reading pick and recency stamp, and
+        // the cross-word counts/bigrams of the learning plugin. A chain that
+        // omits the learning plugin reports NOT_FOUND there, which is not a
+        // failure of the usr/ delete, so only real errors propagate.
+        pime_status err = PIME_OK;
+        auto note = [&](pime_status step) {
+            if (step != PIME_OK && step != PIME_NOT_FOUND && err == PIME_OK) {
+                err = step;
+            }
+        };
+
+        note(DeleteStoreWhere(
+            impl_->core, kUserDictAlias, kUserDictAliasLen, kLearnedPickPrefix,
+            sizeof(kLearnedPickPrefix) - 1,
+            [&](const std::string&, const std::string& value) {
+                return value == word;
+            }));
+
+        const std::string recency = std::string(kLearnedRecencyPrefix) + word;
+        int removed = 0;
+        note(pime_core_store_del(impl_->core, kUserDictAlias, kUserDictAliasLen,
+                                 recency.data(),
+                                 static_cast<uint32_t>(recency.size()),
+                                 &removed));
+
+        const std::string pair =
+            std::string(kLearnPairPrefix) + code + kUserDictSep + word;
+        note(pime_core_store_del(impl_->core, kLearnDictAlias,
+                                 kLearnDictAliasLen, pair.data(),
+                                 static_cast<uint32_t>(pair.size()), &removed));
+
+        const std::string freq = std::string(kLearnWordPrefix) + word;
+        note(pime_core_store_del(impl_->core, kLearnDictAlias,
+                                 kLearnDictAliasLen, freq.data(),
+                                 static_cast<uint32_t>(freq.size()), &removed));
+
+        note(DeleteStoreWhere(
+            impl_->core, kLearnDictAlias, kLearnDictAliasLen, kLearnNextPrefix,
+            sizeof(kLearnNextPrefix) - 1,
+            [&](const std::string& key, const std::string&) {
+                const size_t split = key.find(kUserDictSep,
+                                              sizeof(kLearnNextPrefix) - 1);
+                if (split == std::string::npos) return false;
+                const std::string_view first(
+                    key.data() + sizeof(kLearnNextPrefix) - 1,
+                    split - (sizeof(kLearnNextPrefix) - 1));
+                const std::string_view second(key.data() + split + 1,
+                                              key.size() - split - 1);
+                return first == word || second == word;
+            }));
+
+        note(pime_core_store_flush(impl_->core, kUserDictAlias,
+                                   kUserDictAliasLen));
+        note(pime_core_store_flush(impl_->core, kLearnDictAlias,
+                                   kLearnDictAliasLen));
+        out->status = err;
     });
 }
 
@@ -884,25 +996,43 @@ void CoreEngine::UserDictClear(UserDictReply* out) {
     out->status = PIME_CLOSED;
     if (!impl_ || !impl_->ready) return;
     impl_->Run([&] {
-        std::vector<std::pair<std::string, std::string>> entries;
-        pime_status status = pime_core_store_scan(
-            impl_->core, kUserDictAlias, kUserDictAliasLen, kUserDictPrefix,
-            kUserDictPrefixLen, 0, &CollectStoreEntry, &entries);
-        if (status != PIME_OK) {
-            out->status = status;
-            return;
-        }
-        for (const auto& entry : entries) {
-            int deleted = 0;
-            const pime_status erased = pime_core_store_del(
-                impl_->core, kUserDictAlias, kUserDictAliasLen,
-                entry.first.data(), static_cast<uint32_t>(entry.first.size()),
-                &deleted);
+        pime_status status = PIME_OK;
+        auto wipe = [&](const char* alias, uint32_t alias_len, const char* prefix,
+                        uint32_t prefix_len) {
+            const pime_status erased = DeleteStorePrefix(
+                impl_->core, alias, alias_len, prefix, prefix_len);
             if (erased != PIME_OK && status == PIME_OK) status = erased;
-        }
-        const pime_status flushed = pime_core_store_flush(
+        };
+
+        // Everything the two learning plugins derive from user input.
+        wipe(kUserDictAlias, kUserDictAliasLen, kUserDictPrefix,
+             kUserDictPrefixLen);
+        wipe(kUserDictAlias, kUserDictAliasLen, kLearnedPickPrefix,
+             sizeof(kLearnedPickPrefix) - 1);
+        wipe(kUserDictAlias, kUserDictAliasLen, kLearnedRecencyPrefix,
+             sizeof(kLearnedRecencyPrefix) - 1);
+        wipe(kLearnDictAlias, kLearnDictAliasLen, kLearnWordPrefix,
+             sizeof(kLearnWordPrefix) - 1);
+        wipe(kLearnDictAlias, kLearnDictAliasLen, kLearnPairPrefix,
+             sizeof(kLearnPairPrefix) - 1);
+        wipe(kLearnDictAlias, kLearnDictAliasLen, kLearnNextPrefix,
+             sizeof(kLearnNextPrefix) - 1);
+        wipe(kLearnDictAlias, kLearnDictAliasLen, kLearnLogPrefix,
+             sizeof(kLearnLogPrefix) - 1);
+
+        const pime_status flushed_user = pime_core_store_flush(
             impl_->core, kUserDictAlias, kUserDictAliasLen);
-        out->status = status != PIME_OK ? status : flushed;
+        const pime_status flushed_learn = pime_core_store_flush(
+            impl_->core, kLearnDictAlias, kLearnDictAliasLen);
+        if (status == PIME_OK && flushed_user != PIME_OK &&
+            flushed_user != PIME_NOT_FOUND) {
+            status = flushed_user;
+        }
+        if (status == PIME_OK && flushed_learn != PIME_OK &&
+            flushed_learn != PIME_NOT_FOUND) {
+            status = flushed_learn;
+        }
+        out->status = status;
     });
 }
 
