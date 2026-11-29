@@ -91,22 +91,33 @@ bool IpcClient::Start(const std::wstring& engine_exe) {
 }
 
 void IpcClient::Supervise() {
-    // 1 s, 2 s, 4 s ... capped at 30 s.
-    DWORD backoff = 1000;
+    // Cold start is dominated by how fast we notice the spawned engine's pipe:
+    // it needs a few hundred ms to load plugins, so poll every 50 ms at first
+    // instead of sleeping a flat 1 s then 2 s (which left the host without a
+    // session for seconds after the engine was already listening). Only after
+    // a couple of seconds of failures do we fall back to exponential backoff,
+    // so a genuinely gone engine does not spin the CPU.
+    DWORD delay = 50;
+    int failures = 0;
     while (!stopping_) {
         if (!ConnectOnce()) {
-            // Spawn on every failed attempt, not just the first: an engine
-            // that exits or is replaced by an update must come back without
-            // the host process restarting. Extra hosts racing here lose the
-            // singleton mutex and exit immediately.
-            if (!SpawnEngine(engine_exe_)) {
-                WriteLog(LogLevel::Error, "ipc", "spawn failed: " + ToUtf8(engine_exe_));
+            // Spawn on the first failure and then periodically: the engine may
+            // have exited or been replaced, but a tight poll must not fork a
+            // process per attempt. Extra hosts racing here lose the singleton
+            // mutex and exit immediately.
+            if (failures == 0 || failures % 40 == 0) {
+                if (!SpawnEngine(engine_exe_)) {
+                    WriteLog(LogLevel::Error, "ipc",
+                             "spawn failed: " + ToUtf8(engine_exe_));
+                }
             }
-            for (DWORD slept = 0; slept < backoff && !stopping_; slept += 100) Sleep(100);
-            backoff = std::min<DWORD>(backoff * 2, 30000);
+            ++failures;
+            if (failures > 40) delay = std::min<DWORD>(delay * 2, 30000);
+            for (DWORD slept = 0; slept < delay && !stopping_; slept += 50) Sleep(50);
             continue;
         }
-        backoff = 1000;
+        failures = 0;
+        delay = 50;
         {
             std::lock_guard<std::mutex> lock(lifecycle_mutex_);
             ready_ = true;

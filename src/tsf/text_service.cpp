@@ -17,6 +17,7 @@
 #include <mutex>
 #include <new>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "common/log.h"
@@ -47,6 +48,12 @@ constexpr ULONG kSurroundingAfter = 32;
 // last report.
 constexpr UINT_PTR kSurroundingTimer = 1;
 constexpr UINT kSurroundingPollMs = 500;
+// The engine is started off the UI thread; this timer polls until the pipe
+// handshake completes so activation never blocks the host on engine startup.
+constexpr UINT_PTR kEngineReadyTimer = 2;
+constexpr UINT kEngineReadyPollMs = 50;
+// Give up attaching this service if the engine has not come up in ~12 s.
+constexpr int kEngineReadyMaxTicks = 240;
 
 class TextServiceImpl;
 
@@ -192,6 +199,10 @@ public:
             SetOpenClose(chinese_);
         }
 
+        // The notify window (which also drives the engine-ready poll timer)
+        // must exist before the engine handshake is kicked off.
+        CreateNotifyWindow();
+
         HMODULE module = nullptr;
         GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
                                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -199,23 +210,30 @@ public:
                            &module);
         // Staging keeps pime_engine.exe next to pime_tsf.dll.
         const std::wstring engine_exe = PathJoin(ModuleDirectory(module), L"pime_engine.exe");
-        engine_ready_ = IpcClient::Instance().Start(engine_exe);
-        if (!engine_ready_) {
-            WriteLog(LogLevel::Error, "tsf",
-                     "pime_engine failed to start from " + ToUtf8(engine_exe));
+        // Start the engine without blocking the host's UI thread: loading the
+        // plugin chain costs a few hundred ms, and Activate runs on the thread
+        // that owns the focused document. Until the handshake lands we do not
+        // claim keys (ShouldClaim gates on engine_ready_), so typed text passes
+        // through to the app; a timer flips us over as soon as the engine
+        // answers.
+        if (IpcClient::Instance().ready()) {
+            OnEngineReady();
         } else {
-            // Take the settings from the engine: HKCU reads from a packaged
-            // host (Notepad and friends) see a virtualized, empty copy, which
-            // would leave the shell stuck in English mode.
-            settings_ = IpcClient::Instance().settings();
-            chinese_ = settings_.chinese != 0;
-            SetOpenClose(chinese_);
-            WriteLog(LogLevel::Info, "tsf",
-                     "mode from engine: chinese=" + std::to_string(settings_.chinese) +
-                         " page=" + std::to_string(settings_.page_size));
+            engine_ready_ = false;
+            std::thread([engine_exe] {
+                if (!IpcClient::Instance().Start(engine_exe)) {
+                    WriteLog(LogLevel::Error, "tsf",
+                             "pime_engine failed to start from " +
+                                 ToUtf8(engine_exe));
+                }
+            }).detach();
+            engine_ready_ticks_ = 0;
+            if (notify_hwnd_) {
+                SetTimer(notify_hwnd_, kEngineReadyTimer, kEngineReadyPollMs,
+                         nullptr);
+            }
         }
 
-        CreateNotifyWindow();
         minimize_owner_ = this;
         if (!minimize_hook_) {
             minimize_hook_ = SetWinEventHook(
@@ -252,6 +270,7 @@ public:
         }
         if (minimize_owner_ == this) minimize_owner_ = nullptr;
         if (notify_hwnd_) {
+            KillTimer(notify_hwnd_, kEngineReadyTimer);
             DestroyWindow(notify_hwnd_);
             notify_hwnd_ = nullptr;
         }
@@ -497,6 +516,8 @@ public:
     STDMETHODIMP OnSetThreadFocus() override {
         shift_down_ = shift_used_ = false;
         thread_focused_ = true;
+        // The engine may have finished starting while this service was idle.
+        if (!engine_ready_ && IpcClient::Instance().ready()) OnEngineReady();
         if (!engine_ready_) return S_OK;
         if (!session_ && context_) StartSession();
         else if (session_) IpcClient::Instance().Focus(session_, true);
@@ -756,6 +777,10 @@ private:
         }
         if (message == WM_TIMER && wparam == kSurroundingTimer) {
             self->OnSurroundingTick();
+            return 0;
+        }
+        if (message == WM_TIMER && wparam == kEngineReadyTimer) {
+            self->OnEngineReadyTick();
             return 0;
         }
         return DefWindowProcW(hwnd, message, wparam, lparam);
@@ -1032,6 +1057,38 @@ private:
         if (FAILED(edge->GetText(ec, 0, text.data(), count, &got))) return;
         text.resize(got);
         *out = std::move(text);
+    }
+
+    // The engine pipe is up: adopt its settings and, if a document already has
+    // thread focus in front of us, open a session. Called either synchronously
+    // (engine was already running) or from the ready-poll timer.
+    void OnEngineReady() {
+        if (engine_ready_) return;
+        engine_ready_ = IpcClient::Instance().ready();
+        if (!engine_ready_) return;
+        // HKCU reads from a packaged host (Notepad and friends) see a
+        // virtualized, empty copy, so the shell takes settings from the
+        // engine.
+        settings_ = IpcClient::Instance().settings();
+        chinese_ = settings_.chinese != 0;
+        SetOpenClose(chinese_);
+        UpdateLangBar();
+        WriteLog(LogLevel::Info, "tsf",
+                 "mode from engine: chinese=" + std::to_string(settings_.chinese) +
+                     " page=" + std::to_string(settings_.page_size));
+        if (thread_focused_ && context_ && !session_) StartSession();
+    }
+
+    void OnEngineReadyTick() {
+        if (!notify_hwnd_) return;
+        if (engine_ready_ || IpcClient::Instance().ready()) {
+            KillTimer(notify_hwnd_, kEngineReadyTimer);
+            OnEngineReady();
+            return;
+        }
+        if (++engine_ready_ticks_ > kEngineReadyMaxTicks) {
+            KillTimer(notify_hwnd_, kEngineReadyTimer);
+        }
     }
 
     void StartSession() {
@@ -1551,6 +1608,7 @@ private:
 
     SessionId session_ = 0;
     bool engine_ready_ = false;
+    int engine_ready_ticks_ = 0;
     std::wstring app_;
     Settings settings_;
     bool chinese_ = true;
