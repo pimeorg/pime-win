@@ -40,6 +40,13 @@ constexpr UINT kMenuSettings = 1;
 // How much text on each side of the caret the predict plugins see.
 constexpr ULONG kSurroundingBefore = 64;
 constexpr ULONG kSurroundingAfter = 32;
+// TSF has no caret sink: clicks, arrow keys and app-side edits reach us
+// through neither ITfThreadMgrEventSink nor the key sink, and ITfTextLayoutSink
+// only fires when the text layout changes. A timer reads the text around the
+// caret while the document is idle and reports it when it differs from the
+// last report.
+constexpr UINT_PTR kSurroundingTimer = 1;
+constexpr UINT kSurroundingPollMs = 500;
 
 class TextServiceImpl;
 
@@ -144,6 +151,10 @@ public:
         InitLog(DataDirectory());
         thread_mgr_ = thread_mgr;
         client_id_ = client_id;
+        BOOL thread_focused = FALSE;
+        thread_focused_ =
+            SUCCEEDED(thread_mgr_->IsThreadFocus(&thread_focused)) &&
+            thread_focused;
 
         ComPtr<ITfSource> source;
         if (SUCCEEDED(thread_mgr_.As(&source))) {
@@ -422,6 +433,45 @@ public:
         if (session_) IpcClient::Instance().HideCandidates(session_);
     }
 
+    // The caret moved or the app changed the text without going through us.
+    // Re-read the text around the caret and report it when it differs from the
+    // last report, so the predict plugins key on what is actually in front of
+    // the caret and redraw their strip there. Skips while a composition is up:
+    // the preedit is not in the document yet and the commit path reports the
+    // final text itself.
+    void OnSurroundingTick() {
+        if (!thread_focused_ || !session_ || !context_ || !chinese_ ||
+            composition_) {
+            return;
+        }
+        std::wstring before;
+        std::wstring after;
+        RECT caret{};
+        bool have_caret = false;
+        if (FAILED(RequestEdit(
+                [&](TfEditCookie ec) {
+                    ReadSurrounding(ec, &before, &after);
+                    have_caret = CaretRect(ec, &caret);
+                },
+                true))) {
+            return;
+        }
+        // Focusing a field must not pop a strip on its own: the first read is
+        // only the baseline the next ones compare against.
+        const bool baseline = !reported_valid_;
+        reported_valid_ = true;
+        // Only the text before the caret drives predictions; an edit after the
+        // caret does not change what should follow it.
+        if (before == reported_before_) return;
+        reported_before_ = before;
+        if (baseline) return;
+        // The strip the engine may show is placed at the last caret it heard
+        // about; a click can have moved it since.
+        if (have_caret) IpcClient::Instance().SendCaret(session_, caret);
+        IpcClient::Instance().Surrounding(session_, ToUtf8(before),
+                                          ToUtf8(after));
+    }
+
     // ---- ITfThreadMgrEventSink ------------------------------------------
     STDMETHODIMP OnInitDocumentMgr(ITfDocumentMgr*) override { return S_OK; }
     STDMETHODIMP OnUninitDocumentMgr(ITfDocumentMgr*) override { return S_OK; }
@@ -446,6 +496,7 @@ public:
     // ---- ITfThreadFocusSink ---------------------------------------------
     STDMETHODIMP OnSetThreadFocus() override {
         shift_down_ = shift_used_ = false;
+        thread_focused_ = true;
         if (!engine_ready_) return S_OK;
         if (!session_ && context_) StartSession();
         else if (session_) IpcClient::Instance().Focus(session_, true);
@@ -453,6 +504,7 @@ public:
     }
     STDMETHODIMP OnKillThreadFocus() override {
         shift_down_ = shift_used_ = false;
+        thread_focused_ = false;
         if (composition_) CancelComposition();
         if (session_) {
             IpcClient::Instance().HideCandidates(session_);
@@ -702,6 +754,10 @@ private:
             self->ReloadSettings();
             return 0;
         }
+        if (message == WM_TIMER && wparam == kSurroundingTimer) {
+            self->OnSurroundingTick();
+            return 0;
+        }
         return DefWindowProcW(hwnd, message, wparam, lparam);
     }
 
@@ -905,19 +961,24 @@ private:
         }
     }
 
-    HRESULT RequestEdit(const std::function<void(TfEditCookie)>& body) {
+    HRESULT RequestEdit(const std::function<void(TfEditCookie)>& body,
+                        bool read_only = false) {
         if (!context_) return E_FAIL;
         auto* session = new (std::nothrow) EditSession(body);
         if (!session) return E_OUTOFMEMORY;
         HRESULT session_result = E_FAIL;
         const HRESULT request = context_->RequestEditSession(
-            client_id_, session, TF_ES_SYNC | TF_ES_READWRITE, &session_result);
+            client_id_, session,
+            TF_ES_SYNC | (read_only ? TF_ES_READ : TF_ES_READWRITE),
+            &session_result);
         session->Release();
-        if (FAILED(request)) {
+        // A refused read is routine for the idle poll (a busy host simply says
+        // no); only a refused write is worth a log line.
+        if (!read_only && FAILED(request)) {
             WriteLog(LogLevel::Warn, "tsf",
                      "RequestEditSession failed: " +
                          std::to_string(static_cast<long>(request)));
-        } else if (FAILED(session_result)) {
+        } else if (!read_only && FAILED(session_result)) {
             WriteLog(LogLevel::Warn, "tsf",
                      "edit session failed: " +
                          std::to_string(static_cast<long>(session_result)));
@@ -991,12 +1052,19 @@ private:
             WriteLog(LogLevel::Info, "tsf",
                      "session " + std::to_string(session_) + " for " +
                          ToUtf8(app_));
+            reported_before_.clear();
+            reported_valid_ = false;
+            if (notify_hwnd_) {
+                SetTimer(notify_hwnd_, kSurroundingTimer, kSurroundingPollMs,
+                         nullptr);
+            }
         }
     }
 
     void LeaveDocument() {
         if (composition_) CancelComposition();
         candidates_up_ = false;
+        if (notify_hwnd_) KillTimer(notify_hwnd_, kSurroundingTimer);
         if (session_) {
             IpcClient::Instance().HideCandidates(session_);
             IpcClient::Instance().Focus(session_, false);
@@ -1008,6 +1076,8 @@ private:
         composition_text_.clear();
         context_before_.clear();
         context_after_.clear();
+        reported_before_.clear();
+        reported_valid_ = false;
         context_.Reset();
         document_.Reset();
     }
@@ -1285,9 +1355,10 @@ private:
             // the word that just landed. The prefix was read when the
             // composition began, before its range could clamp the read.
             if (applied && session_ && chinese_ && !commit_text.empty()) {
+                reported_before_ = context_before_ + commit_text;
+                reported_valid_ = true;
                 IpcClient::Instance().Surrounding(
-                    session_, ToUtf8(context_before_ + commit_text),
-                    ToUtf8(context_after_));
+                    session_, ToUtf8(reported_before_), ToUtf8(context_after_));
             }
             return applied;
         }
@@ -1443,6 +1514,12 @@ private:
     // the commit so the predict plugins see the word that just landed.
     std::wstring context_before_;
     std::wstring context_after_;
+    // The last text before the caret reported to the engine, so the idle poll
+    // only speaks when it actually changed. `reported_valid_` is false until
+    // the first read after a session starts: that read is only the baseline.
+    std::wstring reported_before_;
+    bool reported_valid_ = false;
+    bool thread_focused_ = false;
     TfGuidAtom attr_atom_ = 0;
     std::wstring composition_text_;
     bool ending_composition_ = false;
