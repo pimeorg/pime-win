@@ -14,23 +14,28 @@ Windows 平台的拼音输入法：输入法内核直接复用 `pime-core`（WAM
 - Shift 轻按切换中英文并弹出 `中` / `英` 气泡；PageUp/PageDown、上下键、
   `-` / `=`（含数字键盘）翻页；左右键在候选条上移动选中项（高亮显示），
   空格上屏选中项；数字键、鼠标也可选词。
-- 设置窗口：左侧「常规 / 外观 / 方案包 / 词库 / 关于」导航，可调输入方案、
-  每页候选数、标点风格、候选排列与字号、启动时默认中文和主题；「方案包」页
-  可切换方案、逐个开关插件、微调参数、导入外部方案包，或「还原」掉自己的
-  改动。界面同样不依赖 UI 框架，用 Direct2D + DirectWrite 自绘（卡片、分段
-  控件、下拉菜单、开关、主题预览），支持键盘 Tab / Enter / Esc 操作。
+- 设置窗口：左侧「常规 / 外观 / 方案包 / 词库 / 关于」导航。常规页完全由
+  方案包里的插件声明驱动——每页候选数、标点风格、启动默认中英文等条目都来自
+  插件的 `settings`（`label` / `description` / `scope: general` / `order` /
+  `value_labels`），窗口只负责画开关、滑杆和分段控件；外观页可调候选排列、
+  字号与主题；「方案包」页可切换方案、逐个开关插件、微调参数、导入外部方案
+  包，或「还原」掉自己的改动。界面同样不依赖 UI 框架，用 Direct2D +
+  DirectWrite 自绘（卡片、分段控件、下拉菜单、开关、主题预览），支持键盘
+  Tab / Enter / Esc 操作。
 - 中英文状态按应用分别记忆（`HKCU\Software\PIME\AppMode`），新应用默认使用
-  设置里的「启动时默认中文」。
+  插件 `pime-app-mode` 声明的 `default_mode`。
 - 任务栏输入指示器显示当前状态的 `中` / `英` 图标（蓝色 / 灰色）；点击图标、
   轻按 Shift 或 Ctrl+Space 都能切换，图标随状态即时刷新。
-- 组合文本带蓝色点状下划线；中文模式下标点默认「智能」：按光标前后的文字
-  判断全角还是半角（中文邻字用全角、英文邻字用半角），覆盖
+- 组合文本带蓝色点状下划线；中文标点由方案包里的 `pime-punctuation-zh` 插件
+  决定，默认「智能」：按光标前后的文字判断全角还是半角（中文邻字用全角、
+  英文邻字用半角），覆盖
   `，。？！；：、《》（）【】｛｝～＠＃￥％＾＆＊－＿＋＝｜／｀`，双引号 / 单引号
   自动交替成对（`“”`、`‘’`）；URL、邮箱、路径、IP、日期、版本、十六进制和
   代码表达式里的标点一律半角，纯数字后的句读（如 `100。`）仍按上下文预测；
-  设置里可固定为中文全角或英文半角；输入中按标点会先上屏候选词再输入标点，
-  `v` 开头的表达式保留 ASCII 运算符。候选条显示时 `-` / `=` 用于翻页，不再
-  转成全角 `－` / `＝`。
+  设置里可固定为全角或半角；输入中按标点会先上屏候选词再输入标点；宿主只
+  负责把标点键和光标上下文转发给插件，插件不改写时按原始 ASCII 上屏。
+  `v` 开头的表达式保留 ASCII 运算符，组合中的 `'` 仍作为拼音分隔符
+  （`xi'an`）。候选条显示时 `-` / `=` 用于翻页，不再转成全角 `－` / `＝`。
 - 安装器把输入法注册为 zh-CN 的键盘 TIP，并自动加入系统输入法列表。
 
 ## 目录
@@ -118,8 +123,32 @@ build\dist\pime.exe --uninstall
 直接运行 `pime.exe` 会打开设置窗口，可保存设置、安装/卸载，或点
 「切换到 PIME」立即启用。安装后可在 Win+Space / 语言栏里选择「PIME 拼音」。
 
-设置项保存于 `HKCU\Software\PIME`，运行日志写入
+外观等宿主设置保存于 `HKCU\Software\PIME`；方案与插件的设置写在
+`%LOCALAPPDATA%\PIME\schemes\<id>\custom.cbor`。运行日志写入
 `%LOCALAPPDATA%\PIME\pime-<pid>.log`。
+
+## 插件声明的设置项
+
+常规页没有写死的条目。方案包里的插件在 `manifest.yaml` 的 `settings` 中声明
+设置，core 解析后通过 `pime_manifest_describe` 交给宿主：
+
+```yaml
+settings:
+  - key: mode
+    type: enum            # bool / int / enum / string / secret
+    values: [smart, full, half]
+    default: smart
+    label: 标点风格        # 控件左侧标题
+    description: 智能模式按光标上下文选择全角或半角
+    scope: general         # general = 常规页；缺省 advanced 只在插件页出现
+    order: 10              # 常规页排序，小的在前
+    value_labels: [智能, 全角, 半角]   # 与 values 等长，枚举显示名
+```
+
+`scope: general` 且类型为 `bool` / `int` / `enum` 的条目会出现在常规页：
+`int` 按 `min` / `max` 画滑杆，`enum` 画分段控件，`bool` 画开关。保存时写进
+方案的覆盖层（`custom.cbor`），引擎读到新值立即生效，不需要重启。
+`string` / `secret` 仍只在「方案包」页只读展示。
 
 ## 实现说明
 
@@ -151,8 +180,10 @@ build\dist\pime.exe --uninstall
   `ITfCategoryMgr::RegisterGUID` 返回的 atom（`VT_I4`），不是属性对象本身。
 - 插件链在空格/回车/鼠标选词时会自行清空拼音缓冲，但数字键选词不会；
   提交后宿主统一 `Reset` 会话，避免下一键在旧拼音上继续组合。
-- 中文标点由 TIP 处理：`v` 开头的数字/表达式模式保留 ASCII 运算符，
-  组合中的 `'` 仍作为拼音分隔符（`xi'an`）。
+- 中文标点由方案包里的 `pime-punctuation-zh` 处理：宿主把标点键连同光标前后
+  文本（`surrounding_before` / `surrounding_after`）发给引擎，插件决定全角 /
+  半角与引号；`v` 开头的数字/表达式模式保留 ASCII 运算符，组合中的 `'` 由
+  宿主标记为原始输入（`PIME_KEY_LITERAL`），插件不改写。
 - 组合期间把选区放在组合区间末尾：RichEdit 默认把光标留在组合起点，
   光标会停在第一个字母下面，和微软拼音的行为不一致。
 - 注册表：`HKCR\CLSID\{...}\InprocServer32`（Apartment）、CTF 语言配置、

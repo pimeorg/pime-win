@@ -61,6 +61,15 @@ struct PluginSettingSpec {
     int64_t min = 0;
     int64_t max = 0;
     std::vector<std::string> values;
+
+    // Presentation metadata declared by the plugin. "general" settings appear
+    // on the product's main settings page; "advanced" ones stay on the plugin
+    // card. Labels are already user-facing (the manifest ships them).
+    std::string label;
+    std::string description;
+    std::string scope = "advanced";
+    int64_t order = 1000;
+    std::vector<std::string> value_labels;  // parallel to values
 };
 
 struct PluginMeta {

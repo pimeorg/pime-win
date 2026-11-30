@@ -180,9 +180,7 @@ void IpcClient::AdoptHello(const Message& reply) {
         std::lock_guard<std::mutex> lock(settings_mutex_);
         engine_settings_ = settings;
     }
-    WriteLog(LogLevel::Info, "ipc",
-             "engine " + version + " connected (chinese=" +
-                 std::to_string(settings.chinese) + ")");
+    WriteLog(LogLevel::Info, "ipc", "engine " + version + " connected");
 }
 
 Settings IpcClient::settings() const {
@@ -347,6 +345,12 @@ void IpcClient::CloseSession(SessionId session) {
 }
 
 KeyResult IpcClient::Key(SessionId session, const KeyEvent& event) {
+    return Key(session, event, std::string(), std::string());
+}
+
+KeyResult IpcClient::Key(SessionId session, const KeyEvent& event,
+                         const std::string& before, const std::string& after,
+                         bool literal) {
     KeyResult result;
     if (!ready_) return result;
     ByteWriter writer;
@@ -354,8 +358,13 @@ KeyResult IpcClient::Key(SessionId session, const KeyEvent& event) {
     writer.U32(event.modifiers);
     writer.U32(event.action);
     writer.Str(event.text);
+    writer.Str(before);
+    writer.Str(after);
     Message reply;
-    if (!Request(MsgKind::Key, session, 0, writer.data(), &reply)) return result;
+    if (!Request(MsgKind::Key, session, literal ? 1u : 0u, writer.data(),
+                 &reply)) {
+        return result;
+    }
     result.handled = reply.flags != 0;
     ByteReader reader(reply.payload.data(), reply.payload.size());
     DecodeCommands(reader, &result.commands);

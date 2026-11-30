@@ -93,6 +93,14 @@ public:
                           uint32_t page_size = 0);
     void CloseSession(SessionId session);
     KeyResult Key(SessionId session, const KeyEvent& event);
+    // Same, with the caret's surrounding text as a hint. It lands in
+    // frame.context without dispatching a surrounding event, so the
+    // punctuation plugin can decide on this key without a prediction pass.
+    // `literal` marks a key the host routed as raw input (a syllable
+    // separator), so the plugin must not rewrite it as punctuation.
+    KeyResult Key(SessionId session, const KeyEvent& event,
+                  const std::string& before, const std::string& after,
+                  bool literal = false);
     KeyResult Select(SessionId session, uint32_t index);
     // Text around the caret, UTF-8. Dispatches a `surrounding` event so the
     // predict plugins can suggest continuations; when no plugin proposes a
@@ -107,6 +115,14 @@ public:
 
     // Rebuilds and activates a generation from another chain file.
     bool SwitchChain(const std::string& chain);
+    // Re-reads the active chain file and rebuilds when its bytes changed. The
+    // settings app writes custom.cbor without changing the scheme id, so a
+    // name comparison alone would miss plugin-setting edits.
+    void ReloadActiveChain();
+
+    // Effective values of the active generation, owned by the plugins.
+    uint32_t page_size() const;
+    bool default_chinese() const;
 
     // Writes every dirty plugin store namespace now (learning otherwise
     // reaches disk a few times a second at most).

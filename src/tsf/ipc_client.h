@@ -46,6 +46,12 @@ public:
                           uint32_t page_size, bool* chinese);
     void CloseSession(SessionId session);
     KeyResult Key(SessionId session, const KeyEvent& event);
+    // Same, carrying the caret's surrounding text so the chain can decide on
+    // this key without a separate prediction pass. `literal` says the host
+    // routed the key as raw input rather than a punctuation mark.
+    KeyResult Key(SessionId session, const KeyEvent& event,
+                  const std::string& before, const std::string& after,
+                  bool literal = false);
     KeyResult Select(SessionId session, uint32_t index);
     void Focus(SessionId session, bool focused);
     void Reset(SessionId session);

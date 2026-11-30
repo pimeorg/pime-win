@@ -9,6 +9,8 @@
 #include <string_view>
 #include <utility>
 
+#include <pime/manifest.h>
+
 #include "common/win_util.h"
 
 namespace pimewin {
@@ -359,119 +361,103 @@ std::vector<std::string> SplitFlow(std::string_view body) {
     return parts;
 }
 
-size_t FindColon(std::string_view text) {
-    int depth = 0;
-    char quote = 0;
-    for (size_t i = 0; i < text.size(); ++i) {
-        const char ch = text[i];
-        if (quote) {
-            if (ch == quote) quote = 0;
-        } else if (ch == '"' || ch == '\'') {
-            quote = ch;
-        } else if (ch == '[' || ch == '{') {
-            ++depth;
-        } else if (ch == ']' || ch == '}') {
-            --depth;
-        } else if (ch == ':' && depth == 0) {
-            return i;
-        }
+bool ReadTextArray(Cursor* c, std::vector<std::string>* out) {
+    uint8_t major = 0;
+    uint64_t count = 0;
+    if (!c->Head(&major, &count) || major != 4) return false;
+    for (uint64_t i = 0; i < count; ++i) {
+        std::string text;
+        if (!c->Text(&text)) return false;
+        out->push_back(std::move(text));
     }
-    return std::string_view::npos;
+    return true;
 }
 
-PluginSettingSpec ParseSettingSpec(std::string_view body) {
-    PluginSettingSpec spec;
-    std::string default_text;
-    bool has_default = false;
-    for (const std::string& part : SplitFlow(body)) {
-        const size_t colon = FindColon(part);
-        if (colon == std::string::npos) continue;
-        const std::string key = Unquote(part.substr(0, colon));
-        const std::string_view raw = Trim(part.substr(colon + 1));
+bool ReadManifestSetting(Cursor* c, PluginSettingSpec* spec) {
+    uint8_t major = 0;
+    uint64_t fields = 0;
+    if (!c->Head(&major, &fields) || major != 5) return false;
+    for (uint64_t f = 0; f < fields; ++f) {
+        std::string key;
+        if (!c->Text(&key)) return false;
         if (key == "key") {
-            spec.key = Unquote(raw);
+            if (!c->Text(&spec->key)) return false;
         } else if (key == "type") {
-            spec.type = Unquote(raw);
+            if (!c->Text(&spec->type)) return false;
         } else if (key == "default") {
-            default_text = Unquote(raw);
-            has_default = true;
-        } else if (key == "min") {
-            spec.min = std::strtoll(std::string(raw).c_str(), nullptr, 10);
-        } else if (key == "max") {
-            spec.max = std::strtoll(std::string(raw).c_str(), nullptr, 10);
-        } else if (key == "values") {
-            std::string_view list = raw;
-            if (!list.empty() && list.front() == '[') {
-                list.remove_prefix(1);
-                if (!list.empty() && list.back() == ']') list.remove_suffix(1);
-                for (const std::string& item : SplitFlow(list)) {
-                    spec.values.push_back(Unquote(item));
-                }
+            ChainValue value;
+            if (c->Scalar(&value)) {
+                spec->def = value;
+                spec->has_default = true;
             }
+        } else if (key == "min" || key == "max" || key == "order") {
+            ChainValue value;
+            if (!c->Scalar(&value)) return false;
+            if (key == "min") {
+                spec->min = value.integer;
+            } else if (key == "max") {
+                spec->max = value.integer;
+            } else {
+                spec->order = value.integer;
+            }
+        } else if (key == "values") {
+            if (!ReadTextArray(c, &spec->values)) return false;
+        } else if (key == "value_labels") {
+            if (!ReadTextArray(c, &spec->value_labels)) return false;
+        } else if (key == "label") {
+            if (!c->Text(&spec->label)) return false;
+        } else if (key == "description") {
+            if (!c->Text(&spec->description)) return false;
+        } else if (key == "scope") {
+            if (!c->Text(&spec->scope)) return false;
+        } else if (!c->Skip(0)) {
+            return false;
         }
     }
-    if (spec.key.empty() || spec.type.empty()) return {};
-    spec.has_default = has_default;
-    if (spec.type == "bool") {
-        spec.def.kind = ChainValue::Kind::Bool;
-        spec.def.boolean = default_text == "true";
-    } else if (spec.type == "int") {
-        spec.def.kind = ChainValue::Kind::Int;
-        spec.def.integer = std::strtoll(default_text.c_str(), nullptr, 10);
-    } else {
-        spec.def.kind = ChainValue::Kind::Text;
-        spec.def.text = default_text;
-    }
-    return spec;
+    return !spec->key.empty();
 }
 
-PluginMeta ParseManifest(std::string_view text) {
-    PluginMeta meta;
-    bool in_settings = false;
-    size_t start = 0;
-    while (start <= text.size()) {
-        size_t end = text.find('\n', start);
-        if (end == std::string_view::npos) end = text.size();
-        const std::string_view line = text.substr(start, end - start);
-        start = end + 1;
-        const std::string_view trimmed = Trim(line);
-        if (trimmed.empty() || trimmed.front() == '#') continue;
-
-        const bool indented = line.front() == ' ' || line.front() == '\t';
-        if (in_settings && indented) {
-            if (trimmed.rfind("- {", 0) == 0 && trimmed.back() == '}') {
-                PluginSettingSpec spec = ParseSettingSpec(
-                    trimmed.substr(3, trimmed.size() - 4));
-                if (!spec.key.empty()) {
-                    meta.settings.push_back(std::move(spec));
-                }
+// pime_manifest_describe emits a flat CBOR map; this reads it back into the
+// UI's PluginMeta. The core owns YAML parsing, so the host never has to.
+bool ParseManifestCbor(const std::vector<uint8_t>& bytes, PluginMeta* meta) {
+    Cursor c{bytes.data(), bytes.size(), 0, true};
+    uint8_t major = 0;
+    uint64_t fields = 0;
+    if (!c.Head(&major, &fields) || major != 5) return false;
+    for (uint64_t f = 0; f < fields; ++f) {
+        std::string key;
+        if (!c.Text(&key)) return false;
+        if (key == "id") {
+            if (!c.Text(&meta->id)) return false;
+        } else if (key == "version") {
+            if (!c.Text(&meta->version)) return false;
+        } else if (key == "role") {
+            if (!c.Text(&meta->role)) return false;
+        } else if (key == "description") {
+            if (!c.Text(&meta->description)) return false;
+        } else if (key == "after") {
+            uint8_t value_major = 0;
+            if (!c.PeekMajor(&value_major)) return false;
+            if (value_major == 3) {
+                if (!c.Text(&meta->after)) return false;
+                meta->after_set = true;
+            } else if (!c.Skip(0)) {
+                return false;
             }
-            continue;
-        }
-        if (indented) continue;
-
-        const size_t colon = trimmed.find(':');
-        if (colon == std::string_view::npos) {
-            in_settings = false;
-            continue;
-        }
-        const std::string key(Trim(trimmed.substr(0, colon)));
-        const std::string value = Unquote(trimmed.substr(colon + 1));
-        if (key == "settings") {
-            in_settings = true;
-        } else {
-            in_settings = false;
-            if (key == "id") meta.id = value;
-            else if (key == "version") meta.version = value;
-            else if (key == "role") meta.role = value;
-            else if (key == "description") meta.description = value;
-            else if (key == "after") {
-                meta.after_set = true;
-                if (value != "null") meta.after = value;
+        } else if (key == "settings") {
+            uint8_t array_major = 0;
+            uint64_t count = 0;
+            if (!c.Head(&array_major, &count) || array_major != 4) return false;
+            for (uint64_t i = 0; i < count; ++i) {
+                PluginSettingSpec spec;
+                if (!ReadManifestSetting(&c, &spec)) return false;
+                meta->settings.push_back(std::move(spec));
             }
+        } else if (!c.Skip(0)) {
+            return false;
         }
     }
-    return meta;
+    return true;
 }
 
 // scheme.yaml is flat: only the top-level keys matter, the plugin manifest is
@@ -634,14 +620,11 @@ void ScanPluginCatalog(const std::wstring& plugins_dir,
     do {
         if ((data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) continue;
         if (data.cFileName[0] == L'.') continue;
-        std::vector<uint8_t> bytes;
         const std::wstring manifest =
             PathJoin(PathJoin(plugins_dir, data.cFileName), L"manifest.yaml");
-        if (!ReadFileBytes(manifest, &bytes)) continue;
-        const std::string text(reinterpret_cast<const char*>(bytes.data()),
-                               bytes.size());
-        PluginMeta meta = ParseManifest(text);
-        if (!meta.id.empty()) catalog->push_back(std::move(meta));
+        PluginMeta meta;
+        if (!ReadPluginManifest(manifest, &meta, nullptr)) continue;
+        catalog->push_back(std::move(meta));
     } while (FindNextFileW(find, &data));
     FindClose(find);
 }
@@ -695,15 +678,26 @@ void ScanSchemeDir(const std::wstring& root, bool user,
 
 bool ReadPluginManifest(const std::wstring& path, PluginMeta* out,
                         std::string* error) {
-    std::vector<uint8_t> bytes;
-    if (!ReadFileBytes(path, &bytes)) {
+    const std::string file = ToUtf8(path);
+    uint32_t size = 0;
+    pime_status status = pime_manifest_describe(
+        file.data(), static_cast<uint32_t>(file.size()), nullptr, 0, &size);
+    if (status != PIME_BUFFER_TOO_SMALL || size == 0) {
         if (error) *error = "cannot read manifest";
         return false;
     }
-    const std::string text(reinterpret_cast<const char*>(bytes.data()),
-                           bytes.size());
-    PluginMeta meta = ParseManifest(text);
-    if (meta.id.empty() || meta.role.empty()) {
+    std::vector<uint8_t> encoded(size);
+    status = pime_manifest_describe(file.data(),
+                                    static_cast<uint32_t>(file.size()),
+                                    encoded.data(), size, &size);
+    if (status != PIME_OK) {
+        if (error) *error = "cannot parse manifest";
+        return false;
+    }
+    encoded.resize(size);
+    PluginMeta meta;
+    if (!ParseManifestCbor(encoded, &meta) || meta.id.empty() ||
+        meta.role.empty()) {
         if (error) *error = "manifest lacks id or role";
         return false;
     }

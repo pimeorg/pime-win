@@ -17,11 +17,6 @@ Settings LoadSettings() {
     settings.chain = RegistryGetString(HKEY_CURRENT_USER, kRoot, L"Chain",
                                        L"pinyin.cbor");
     settings.theme = RegistryGetDword(HKEY_CURRENT_USER, kRoot, L"Theme", 0);
-    settings.page_size =
-        RegistryGetDword(HKEY_CURRENT_USER, kRoot, L"PageSize", 6);
-    settings.chinese = RegistryGetDword(HKEY_CURRENT_USER, kRoot, L"Chinese", 1);
-    settings.punctuation =
-        RegistryGetDword(HKEY_CURRENT_USER, kRoot, L"Punctuation", 2);
     settings.candidate_vertical =
         RegistryGetDword(HKEY_CURRENT_USER, kRoot, L"CandidateVertical", 0);
     settings.candidate_font =
@@ -49,10 +44,6 @@ Settings LoadSettings() {
         settings.chain = L"pinyin.cbor";
     }
     if (settings.theme > 2) settings.theme = 0;
-    if (settings.page_size < 3) settings.page_size = 3;
-    if (settings.page_size > 9) settings.page_size = 9;
-    settings.chinese = settings.chinese ? 1 : 0;
-    if (settings.punctuation > 2) settings.punctuation = 2;
     settings.candidate_vertical = settings.candidate_vertical ? 1 : 0;
     if (settings.candidate_font < 12) settings.candidate_font = 12;
     if (settings.candidate_font > 24) settings.candidate_font = 24;
@@ -62,10 +53,6 @@ Settings LoadSettings() {
 void SaveSettings(const Settings& settings) {
     RegistrySetString(HKEY_CURRENT_USER, kRoot, L"Chain", settings.chain);
     RegistrySetDword(HKEY_CURRENT_USER, kRoot, L"Theme", settings.theme);
-    RegistrySetDword(HKEY_CURRENT_USER, kRoot, L"PageSize", settings.page_size);
-    RegistrySetDword(HKEY_CURRENT_USER, kRoot, L"Chinese", settings.chinese);
-    RegistrySetDword(HKEY_CURRENT_USER, kRoot, L"Punctuation",
-                     settings.punctuation);
     RegistrySetDword(HKEY_CURRENT_USER, kRoot, L"CandidateVertical",
                      settings.candidate_vertical);
     RegistrySetDword(HKEY_CURRENT_USER, kRoot, L"CandidateFont",

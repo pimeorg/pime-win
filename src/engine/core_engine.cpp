@@ -166,6 +166,12 @@ struct CoreEngine::Impl {
     EngineConfig config;
     pime_core* core = nullptr;
     uint64_t generation = 0;
+    // Bytes of the active chain file, so a settings reload can tell a real
+    // edit from a no-op without rebuilding the generation.
+    std::vector<uint8_t> active_chain_bytes;
+    // Effective values owned by the plugins (read from the active generation).
+    uint32_t page_size = 6;
+    bool default_chinese = true;
     SessionId next_session = 1;
     std::unordered_map<SessionId, std::unique_ptr<Session>> sessions;
     Session* active = nullptr;
@@ -318,9 +324,40 @@ struct CoreEngine::Impl {
             return false;
         }
         *out_generation = built;
+        active_chain_bytes = std::move(bytes);
+        RefreshChainSettings();
+        config.page_size = page_size;
         WriteLog(LogLevel::Info, "chain",
                  "active generation " + std::to_string(built) + " from " + chain);
         return true;
+    }
+
+    // page_size and default_mode are declared by the plugins, so the host asks
+    // the active generation instead of keeping its own registry copies.
+    void RefreshChainSettings() {
+        const char* format = "pime-candidates-format";
+        const char* page_key = "page_size";
+        uint64_t value = 0;
+        int found = 0;
+        if (pime_core_setting_uint(
+                core, format, static_cast<uint32_t>(std::strlen(format)),
+                page_key, static_cast<uint32_t>(std::strlen(page_key)), &value,
+                &found) == PIME_OK &&
+            found && value > 0 && value <= 64) {
+            page_size = static_cast<uint32_t>(value);
+        }
+        const char* mode = "pime-app-mode";
+        const char* mode_key = "default_mode";
+        char text[16] = {};
+        uint32_t len = 0;
+        found = 0;
+        if (pime_core_setting_text(
+                core, mode, static_cast<uint32_t>(std::strlen(mode)), mode_key,
+                static_cast<uint32_t>(std::strlen(mode_key)), text,
+                sizeof(text), &len, &found) == PIME_OK &&
+            found) {
+            default_chinese = !(len == 2 && text[0] == 'e' && text[1] == 'n');
+        }
     }
 
     bool Initialize() {
@@ -649,11 +686,31 @@ void CoreEngine::CloseSession(SessionId session) {
 }
 
 KeyResult CoreEngine::Key(SessionId id, const KeyEvent& event) {
+    return Key(id, event, std::string(), std::string());
+}
+
+KeyResult CoreEngine::Key(SessionId id, const KeyEvent& event,
+                          const std::string& before, const std::string& after,
+                          bool literal) {
     KeyResult result;
     if (!impl_ || !impl_->ready) return result;
     impl_->Run([&] {
         Session* session = impl_->Find(id);
         if (!session) return;
+        if (!before.empty() || !after.empty()) {
+            pime_text hint_before{};
+            hint_before.size = sizeof(hint_before);
+            hint_before.version = PIME_ABI_MAJOR;
+            hint_before.text = before.empty() ? nullptr : before.data();
+            hint_before.text_len = static_cast<uint32_t>(before.size());
+            pime_text hint_after{};
+            hint_after.size = sizeof(hint_after);
+            hint_after.version = PIME_ABI_MAJOR;
+            hint_after.text = after.empty() ? nullptr : after.data();
+            hint_after.text_len = static_cast<uint32_t>(after.size());
+            pime_core_surrounding_hint(session->session, &hint_before,
+                                       &hint_after);
+        }
         pime_key_event key{};
         key.size = sizeof(key);
         key.version = PIME_ABI_MAJOR;
@@ -663,6 +720,7 @@ KeyResult CoreEngine::Key(SessionId id, const KeyEvent& event) {
         key.text = event.text.empty() ? nullptr : event.text.data();
         key.text_len = static_cast<uint32_t>(event.text.size());
         key.time_ms = GetTickCount64();
+        if (literal) key.flags = PIME_KEY_LITERAL;
 
         impl_->capture.clear();
         impl_->capturing = true;
@@ -847,6 +905,32 @@ bool CoreEngine::SwitchChain(const std::string& chain) {
         ok = true;
     });
     return ok;
+}
+
+void CoreEngine::ReloadActiveChain() {
+    if (!impl_ || !impl_->ready) return;
+    impl_->Run([&] {
+        std::vector<uint8_t> bytes;
+        const std::wstring path = SchemeChainPath(
+            impl_->config.resources_dir, impl_->config.data_dir,
+            ChainStem(impl_->config.chain));
+        if (path.empty() || !ReadFileBytes(path, &bytes)) return;
+        if (bytes == impl_->active_chain_bytes) return;
+        uint64_t next = 0;
+        if (!impl_->ActivateChain(impl_->core, impl_->config.chain, &next))
+            return;
+        const uint64_t previous = impl_->generation;
+        impl_->generation = next;
+        if (previous) pime_generation_retire(impl_->core, previous);
+    });
+}
+
+uint32_t CoreEngine::page_size() const {
+    return impl_ ? impl_->page_size : 6;
+}
+
+bool CoreEngine::default_chinese() const {
+    return impl_ ? impl_->default_chinese : true;
 }
 
 void CoreEngine::FlushStore() {

@@ -48,7 +48,7 @@ constexpr float kDictHeader = 36.f;
 constexpr float kDictRowHeight = 40.f;
 
 enum class Page { General, Appearance, Plugins, Dictionary, About };
-enum class Menu { None, Chain, PageSize };
+enum class Menu { None, Chain };
 
 enum : int {
     kNone = -1,
@@ -58,10 +58,6 @@ enum : int {
     kNavDictionary = 4,
     kNavAbout = 5,
     kChain = 10,
-    kPageSize = 11,
-    kPunctFull = 20,
-    kPunctHalf = 21,
-    kPunctSmart = 22,
     kThemeSystem = 30,
     kThemeLight = 31,
     kThemeDark = 32,
@@ -70,7 +66,6 @@ enum : int {
     kSizeSmall = 35,
     kSizeMid = 36,
     kSizeLarge = 37,
-    kToggle = 40,
     kApply = 50,
     kClose = 51,
     kInstall = 52,
@@ -121,15 +116,29 @@ struct PlugRow {
     std::vector<PlugControl> controls;
 };
 
+// One plugin-declared setting on the General page. `id` encodes the owning
+// plugin and manifest setting the same way the plugin card controls do, so
+// editing reuses SetPluginSetting/StepPluginSetting.
+struct GeneralRow {
+    int plugin = 0;
+    int spec = 0;
+    int id = kNone;
+    Box box;
+    Box control;
+    PlugControl::Kind kind = PlugControl::Kind::Bool;
+    int segments = 0;
+};
+
 struct Layout {
     Box nav[5];
     Box chain;
-    Box page_size;
-    Box punct[3];
+    Box general_view;
+    std::vector<GeneralRow> general_rows;
+    float general_content = 0;
+    float general_max_scroll = 0;
     Box theme[3];
     Box orient;
     Box size;
-    Box toggle;
     Box apply;
     Box close;
     Box install;
@@ -181,14 +190,6 @@ struct Palette {
     D2D1_COLOR_F danger;
     D2D1_COLOR_F success;
     D2D1_COLOR_F success_soft;
-};
-
-struct Tween {
-    float value = 0;
-    float from = 0;
-    float to = 0;
-    ULONGLONG start = 0;
-    bool running = false;
 };
 
 struct AppState {
@@ -252,7 +253,7 @@ struct AppState {
     std::wstring dict_status;
     bool dict_status_ok = true;
 
-    Tween toggle;
+    float general_scroll = 0;
 
     Layout layout;
 };
@@ -663,15 +664,8 @@ int ChainIndex(const AppState& s) {
     return 0;
 }
 
-int PageIndex(const AppState& s) {
-    const int index = static_cast<int>(s.settings.page_size) - 3;
-    return index < 0 ? 0 : (index > 6 ? 6 : index);
-}
-
 bool SameSettings(const Settings& a, const Settings& b) {
     return a.chain == b.chain && a.theme == b.theme &&
-           a.page_size == b.page_size && a.chinese == b.chinese &&
-           a.punctuation == b.punctuation &&
            a.candidate_vertical == b.candidate_vertical &&
            a.candidate_font == b.candidate_font;
 }
@@ -744,24 +738,73 @@ void BuildLayout(AppState& s) {
     l.apply = Box{x1 - 130.f, h - 52.f, x1, h - 18.f};
 
     if (s.page == Page::General) {
-        const float card_top = 96.f;
-        const float card_bottom = 298.f;
-        const float row_left = x0 + 20.f;
         const float row_right = x1 - 20.f;
-        l.chain = Box{row_right - 220.f, card_top + 25.f, row_right,
-                      card_top + 61.f};
-        l.page_size = Box{row_right - 130.f, card_top + 83.f, row_right,
-                          card_top + 119.f};
-        const float seg_right = row_right;
-        const float seg_top = card_top + 141.f;
-        const float seg_w = 100.f;
-        for (int i = 0; i < 3; ++i) {
-            l.punct[i] = Box{seg_right - seg_w * (3 - i), seg_top,
-                             seg_right - seg_w * (2 - i), seg_top + 36.f};
+        l.chain = Box{row_right - 240.f, 120.f, row_right, 156.f};
+        l.general_view = Box{x0 + 8.f, 192.f, x1 - 8.f, 424.f};
+
+        // Collect the settings the plugins declare for this page, then order
+        // them by their declared `order` (chain order breaks ties).
+        struct Pick {
+            int plugin;
+            int spec;
+            int64_t order;
+        };
+        std::vector<Pick> picks;
+        for (int i = 0; i < static_cast<int>(s.edit_plugins.size()); ++i) {
+            const EditPlugin& entry = s.edit_plugins[i];
+            if (!entry.enabled || entry.meta < 0) continue;
+            const PluginMeta& meta = s.catalog[entry.meta];
+            for (int j = 0; j < static_cast<int>(meta.settings.size()); ++j) {
+                const PluginSettingSpec& spec = meta.settings[j];
+                if (spec.scope != "general") continue;
+                if (spec.type != "bool" && spec.type != "int" &&
+                    spec.type != "enum") {
+                    continue;  // strings have no editor here
+                }
+                picks.push_back(Pick{i, j, spec.order});
+            }
         }
-        l.toggle = Box{row_right - 44.f, 314.f + 22.f, row_right, 314.f + 46.f};
-        (void)card_bottom;
-        (void)row_left;
+        std::stable_sort(picks.begin(), picks.end(),
+                         [](const Pick& a, const Pick& b) {
+                             return a.order < b.order;
+                         });
+
+        l.general_rows.clear();
+        float y = l.general_view.t + 4.f - s.general_scroll;
+        for (const Pick& pick : picks) {
+            const PluginSettingSpec& spec =
+                s.catalog[s.edit_plugins[pick.plugin].meta].settings[pick.spec];
+            GeneralRow row;
+            row.plugin = pick.plugin;
+            row.spec = pick.spec;
+            row.id = kPlugSetting + pick.plugin * 32 + pick.spec;
+            row.box = Box{x0 + 12.f, y, x1 - 12.f, y + 60.f};
+            if (spec.type == "bool") {
+                row.kind = PlugControl::Kind::Bool;
+                row.control = Box{row_right - 56.f, y + 20.f, row_right - 20.f,
+                                  y + 40.f};
+            } else if (spec.type == "int") {
+                row.kind = PlugControl::Kind::Int;
+                row.control = Box{row_right - 240.f, y + 15.f, row_right - 64.f,
+                                  y + 45.f};
+            } else {
+                row.kind = PlugControl::Kind::Enum;
+                row.segments = static_cast<int>(spec.values.size());
+                row.control = Box{row_right - 240.f, y + 14.f, row_right - 20.f,
+                                  y + 46.f};
+            }
+            l.general_rows.push_back(row);
+            y += 66.f;
+        }
+        l.general_content =
+            y - 6.f - (l.general_view.t + 4.f - s.general_scroll);
+        l.general_max_scroll =
+            std::max(0.f, l.general_content - l.general_view.H() + 8.f);
+        if (s.general_scroll > l.general_max_scroll) {
+            s.general_scroll = l.general_max_scroll;
+            BuildLayout(s);  // re-run once with the clamped offset
+            return;
+        }
     } else if (s.page == Page::Appearance) {
         const float card_top = 96.f;
         const float left = x0 + 20.f;
@@ -883,12 +926,9 @@ void BuildLayout(AppState& s) {
                          card_top + 112.f};
     }
 
-    if (s.menu == Menu::Chain || s.menu == Menu::PageSize) {
-        const Box& anchor =
-            s.menu == Menu::Chain ? l.chain : l.page_size;
-        const int count = s.menu == Menu::Chain
-                              ? static_cast<int>(s.schemes.size())
-                              : 7;
+    if (s.menu == Menu::Chain) {
+        const Box& anchor = l.chain;
+        const int count = static_cast<int>(s.schemes.size());
         const float height = 12.f + count * 34.f;
         Box menu{anchor.l, anchor.b + 4.f, anchor.l + anchor.W(),
                  anchor.b + 4.f + height};
@@ -926,11 +966,12 @@ int HitTest(const AppState& s, float x, float y) {
     }
     if (s.page == Page::General) {
         if (s.layout.chain.Contains(x, y)) return kChain;
-        if (s.layout.page_size.Contains(x, y)) return kPageSize;
-        for (int i = 0; i < 3; ++i) {
-            if (s.layout.punct[i].Contains(x, y)) return kPunctFull + i;
+        if (s.layout.general_view.Contains(x, y)) {
+            for (const GeneralRow& row : s.layout.general_rows) {
+                if (!row.box.Contains(x, y)) continue;
+                return row.control.Contains(x, y) ? row.id : kNone;
+            }
         }
-        if (s.layout.toggle.Contains(x, y)) return kToggle;
     } else if (s.page == Page::Appearance) {
         for (int i = 0; i < 3; ++i) {
             if (s.layout.theme[i].Contains(x, y)) return kThemeSystem + i;
@@ -1029,16 +1070,6 @@ void DrawSegmented(AppState& s, const Box& b, const wchar_t* const* labels,
     }
 }
 
-void DrawToggle(AppState& s, const Box& b) {
-    const Palette p = Pal(s.system_dark);
-    const float t = s.toggle.value;
-    FillBox(s, b, b.H() / 2.f, Mix(p.track, p.accent, t));
-    const float knob = b.H() - 6.f;
-    const float cx = b.l + 3.f + knob / 2.f + t * (b.W() - 6.f - knob);
-    FillEllipse(s, cx, b.t + b.H() / 2.f, knob / 2.f, Rgb(255, 255, 255));
-    FocusRing(s, b, kToggle, b.H() / 2.f);
-}
-
 enum class ButtonKind { Primary, Secondary, Danger };
 
 void DrawButton(AppState& s, const Box& b, const wchar_t* label, int id,
@@ -1134,46 +1165,137 @@ void DrawPageHeader(AppState& s, const wchar_t* title,
              p.secondary);
 }
 
+ChainValue CurrentValue(const EditPlugin& entry,
+                        const PluginSettingSpec& spec) {
+    for (const ChainSetting& setting : entry.plugin.settings) {
+        if (setting.key == spec.key) return setting.value;
+    }
+    return spec.def;
+}
+
+void DrawMiniToggle(AppState& s, const Box& b, bool on) {
+    const Palette p = Pal(s.system_dark);
+    FillBox(s, b, b.H() / 2.f, on ? p.accent : p.track);
+    const float knob = b.H() - 6.f;
+    const float cx = on ? b.r - 3.f - knob / 2.f : b.l + 3.f + knob / 2.f;
+    FillEllipse(s, cx, b.t + b.H() / 2.f, knob / 2.f, Rgb(255, 255, 255));
+}
+
+void DrawSlider(AppState& s, const Box& b, const PluginSettingSpec& spec,
+                const ChainValue& value) {
+    const Palette p = Pal(s.system_dark);
+    const float min_value = static_cast<float>(spec.min);
+    const float max_value =
+        spec.max > spec.min ? static_cast<float>(spec.max)
+                            : min_value + 1.f;
+    const float raw = static_cast<float>(value.integer);
+    const float t = std::clamp((raw - min_value) / (max_value - min_value),
+                               0.f, 1.f);
+    const float cy = b.t + b.H() / 2.f;
+    FillBox(s, Box{b.l, cy - 3.f, b.r, cy + 3.f}, 3.f, p.track);
+    FillBox(s, Box{b.l, cy - 3.f, b.l + b.W() * t, cy + 3.f}, 3.f, p.accent);
+    FillEllipse(s, b.l + b.W() * t, cy, 7.f, p.card);
+    FillEllipse(s, b.l + b.W() * t, cy, 5.5f, p.accent);
+}
+
+// The manifest may give enums user-facing labels; without them the token is
+// shown as-is.
+std::wstring EnumLabel(const PluginSettingSpec& spec, size_t index) {
+    return index < spec.value_labels.size() ? ToWide(spec.value_labels[index])
+                                            : ToWide(spec.values[index]);
+}
+
+// Renders whatever the active chain's plugins declare with scope "general".
+// The host owns only the scheme picker and the shortcut card.
 void DrawGeneralPage(AppState& s) {
     const Palette p = Pal(s.system_dark);
     const float x0 = kSidebar + kMargin;
     const float x1 = s.width - kMargin;
+    const float row_right = x1 - 20.f;
 
-    const Box card1{x0, 96.f, x1, 298.f};
+    const Box card1{x0, 96.f, x1, 172.f};
     DrawCard(s, card1);
-
-    DrawRowLabel(s, card1, 110.f, L"输入方案", L"选择已安装的方案包");
+    DrawRowLabel(s, card1, 96.f, L"输入方案", L"选择已安装的方案包");
     DrawSelect(s, s.layout.chain,
                SchemeName(s, ChainName(s.settings.chain)), kChain,
                s.menu == Menu::Chain);
-    DrawLine(s, card1.l + 20.f, 168.f, card1.r - 20.f, 168.f, p.border, 1.f);
 
-    DrawRowLabel(s, card1, 168.f, L"候选每页", L"每页显示的候选数量");
-    DrawSelect(s, s.layout.page_size,
-               std::to_wstring(s.settings.page_size) + L" 个", kPageSize,
-               s.menu == Menu::PageSize);
-    DrawLine(s, card1.l + 20.f, 226.f, card1.r - 20.f, 226.f, p.border, 1.f);
-
-    DrawRowLabel(s, card1, 226.f, L"标点风格",
-                 L"智能按光标前后文字判断全半角");
-    const wchar_t* punct_labels[3] = {L"全角 ，。", L"半角 ,.", L"智能"};
-    int punct_selected = 1;  // 半角
-    if (s.settings.punctuation == 1) punct_selected = 0;
-    else if (s.settings.punctuation == 2) punct_selected = 2;
-    DrawSegmented(s, Box{s.layout.punct[0].l, s.layout.punct[0].t,
-                         s.layout.punct[2].r, s.layout.punct[0].b},
-                  punct_labels, 3, punct_selected, kPunctFull);
-
-    const Box card2{x0, 314.f, x1, 418.f};
+    const Box card2{x0, 184.f, x1, 430.f};
     DrawCard(s, card2);
-    DrawRowLabel(s, card2, 314.f, L"启动时默认中文",
-                 L"新应用默认进入中文输入");
-    DrawToggle(s, s.layout.toggle);
-    DrawText(s, s.f_small.Get(),
-             L"每个应用会分别记住上次的中英文状态，按 Shift 轻按可切换。",
-             Box{card2.l + 20.f, 386.f, card2.r - 20.f, 404.f}, p.secondary);
+    const Box& view = s.layout.general_view;
+    s.rt->PushAxisAlignedClip(
+        D2D1::RectF(view.l, view.t, view.r, view.b),
+        D2D1_ANTIALIAS_MODE_ALIASED);
+    for (const GeneralRow& row : s.layout.general_rows) {
+        const EditPlugin& entry = s.edit_plugins[row.plugin];
+        if (entry.meta < 0) continue;
+        const PluginMeta& meta = s.catalog[entry.meta];
+        if (row.spec >= static_cast<int>(meta.settings.size())) continue;
+        const PluginSettingSpec& spec = meta.settings[row.spec];
+        const ChainValue value = CurrentValue(entry, spec);
+        const Box& b = row.box;
+        if (Hover(s, b)) FillBox(s, b, 10.f, p.hover);
 
-    const Box card3{x0, 434.f, x1, 554.f};
+        const std::wstring label =
+            spec.label.empty() ? SettingLabel(spec.key) : ToWide(spec.label);
+        DrawText(s, s.f_label.Get(), label,
+                 Box{b.l + 16.f, b.t + 6.f, row.control.l - 12.f, b.t + 28.f},
+                 p.text);
+        if (!spec.description.empty()) {
+            DrawTextEllipsis(
+                s, s.f_desc.Get(), ToWide(spec.description),
+                Box{b.l + 16.f, b.t + 28.f, row.control.l - 12.f, b.t + 48.f},
+                p.secondary);
+        }
+
+        if (row.kind == PlugControl::Kind::Bool) {
+            DrawMiniToggle(s, row.control, value.boolean);
+            FocusRing(s, row.control, row.id, row.control.H() / 2.f);
+        } else if (row.kind == PlugControl::Kind::Int) {
+            DrawSlider(s, row.control, spec, value);
+            DrawText(s, s.f_value.Get(), std::to_wstring(value.integer),
+                     Box{row.control.r + 8.f, row.control.t, row_right,
+                         row.control.b},
+                     p.text, DWRITE_TEXT_ALIGNMENT_TRAILING);
+            FocusRing(s, row.control, row.id, 6.f);
+        } else if (!spec.values.empty()) {
+            std::vector<std::wstring> wide;
+            std::vector<const wchar_t*> labels;
+            int selected = 0;
+            for (int i = 0; i < static_cast<int>(spec.values.size()); ++i) {
+                wide.push_back(EnumLabel(spec, static_cast<size_t>(i)));
+                if (spec.values[i] == value.text) selected = i;
+            }
+            for (const std::wstring& text : wide) labels.push_back(text.c_str());
+            DrawSegmented(s, row.control, labels.data(),
+                          static_cast<int>(labels.size()), selected, -1000);
+            FocusRing(s, row.control, row.id, 9.f);
+        }
+    }
+    s.rt->PopAxisAlignedClip();
+
+    if (s.layout.general_rows.empty()) {
+        DrawText(s, s.f_desc.Get(), L"当前方案包没有声明常规设置。",
+                 Box{view.l + 16.f, view.t + 12.f, view.r - 16.f,
+                     view.t + 40.f},
+                 p.secondary);
+    }
+    if (s.layout.general_max_scroll > 0.f) {
+        const float track_top = view.t + 4.f;
+        const float track_h = view.H() - 8.f;
+        FillBox(s, Box{view.r - 6.f, track_top, view.r - 2.f,
+                       track_top + track_h},
+                2.f, p.track);
+        const float frac = view.H() / s.layout.general_content;
+        const float thumb_h = std::max(24.f, track_h * frac);
+        const float t = s.general_scroll / s.layout.general_max_scroll;
+        const float thumb_top = track_top + t * (track_h - thumb_h);
+        FillBox(s, Box{view.r - 6.f, thumb_top, view.r - 2.f,
+                       thumb_top + thumb_h},
+                2.f, p.secondary);
+    }
+
+    const Box card3{x0, 442.f, x1, 570.f};
     DrawCard(s, card3);
     DrawText(s, s.f_section.Get(), L"快捷键",
              Box{card3.l + 20.f, card3.t + 14.f, card3.r - 20.f,
@@ -1263,8 +1385,8 @@ void DrawCandidatePreview(AppState& s, const Box& card) {
     const Box badge{strip_box.l + 12.f, cy - 12.f, strip_box.l + 36.f,
                     cy + 12.f};
     FillBox(s, badge, 6.f, accent);
-    DrawText(s, s.f_badge.Get(), s.settings.chinese ? L"中" : L"英", badge,
-             Rgb(255, 255, 255), DWRITE_TEXT_ALIGNMENT_CENTER);
+    DrawText(s, s.f_badge.Get(), L"中", badge, Rgb(255, 255, 255),
+             DWRITE_TEXT_ALIGNMENT_CENTER);
 
     const std::wstring pinyin = L"pinyin";
     const float pin_x = strip_box.l + 48.f;
@@ -1321,39 +1443,6 @@ void DrawAppearancePage(AppState& s) {
 }
 
 // ---- plugin chain page -----------------------------------------------------
-
-ChainValue CurrentValue(const EditPlugin& entry,
-                        const PluginSettingSpec& spec) {
-    for (const ChainSetting& setting : entry.plugin.settings) {
-        if (setting.key == spec.key) return setting.value;
-    }
-    return spec.def;
-}
-
-void DrawMiniToggle(AppState& s, const Box& b, bool on) {
-    const Palette p = Pal(s.system_dark);
-    FillBox(s, b, b.H() / 2.f, on ? p.accent : p.track);
-    const float knob = b.H() - 6.f;
-    const float cx = on ? b.r - 3.f - knob / 2.f : b.l + 3.f + knob / 2.f;
-    FillEllipse(s, cx, b.t + b.H() / 2.f, knob / 2.f, Rgb(255, 255, 255));
-}
-
-void DrawSlider(AppState& s, const Box& b, const PluginSettingSpec& spec,
-                const ChainValue& value) {
-    const Palette p = Pal(s.system_dark);
-    const float min_value = static_cast<float>(spec.min);
-    const float max_value =
-        spec.max > spec.min ? static_cast<float>(spec.max)
-                            : min_value + 1.f;
-    const float raw = static_cast<float>(value.integer);
-    const float t = std::clamp((raw - min_value) / (max_value - min_value),
-                               0.f, 1.f);
-    const float cy = b.t + b.H() / 2.f;
-    FillBox(s, Box{b.l, cy - 3.f, b.r, cy + 3.f}, 3.f, p.track);
-    FillBox(s, Box{b.l, cy - 3.f, b.l + b.W() * t, cy + 3.f}, 3.f, p.accent);
-    FillEllipse(s, b.l + b.W() * t, cy, 7.f, p.card);
-    FillEllipse(s, b.l + b.W() * t, cy, 5.5f, p.accent);
-}
 
 void DrawPluginsPage(AppState& s) {
     const Palette p = Pal(s.system_dark);
@@ -1507,27 +1596,12 @@ void DrawPluginsPage(AppState& s) {
                                      top + 30.f},
                                  p.text, DWRITE_TEXT_ALIGNMENT_TRAILING);
                     } else if (spec.type == "enum") {
-                        // The bundled chains use a handful of enum tokens;
-                        // show them in Chinese and fall back to the raw token.
-                        auto enum_label = [](const std::string& v) {
-                            if (v == "general") return std::wstring(L"通用");
-                            if (v == "chat") return std::wstring(L"聊天");
-                            if (v == "code") return std::wstring(L"代码");
-                            if (v == "formal") return std::wstring(L"正式");
-                            if (v == "zh") return std::wstring(L"中文");
-                            if (v == "en") return std::wstring(L"英文");
-                            if (v == "xiaohe") return std::wstring(L"小鹤");
-                            if (v == "ziranma") return std::wstring(L"自然码");
-                            if (v == "microsoft") return std::wstring(L"微软");
-                            if (v == "sogou") return std::wstring(L"搜狗");
-                            return ToWide(v);
-                        };
                         std::vector<std::wstring> wide;
                         std::vector<const wchar_t*> labels;
                         int selected = 0;
                         for (int v = 0;
                              v < static_cast<int>(spec.values.size()); ++v) {
-                            wide.push_back(enum_label(spec.values[v]));
+                            wide.push_back(EnumLabel(spec, static_cast<size_t>(v)));
                             if (spec.values[v] == value.text) selected = v;
                         }
                         for (const std::wstring& label : wide) {
@@ -1766,38 +1840,19 @@ void DrawMenu(AppState& s) {
     FillBox(s, pop, 8.f, p.card);
     StrokeBox(s, pop, 8.f, p.border, 1.f);
 
-    if (s.menu == Menu::Chain) {
-        const int selected = ChainIndex(s);
-        for (size_t i = 0; i < s.schemes.size(); ++i) {
-            const Box item = ItemBox(s, static_cast<int>(i));
-            const bool hot = s.mouse_in && item.Contains(s.mx, s.my);
-            if (hot) FillBox(s, item, 6.f, p.accent_soft);
-            const bool current = static_cast<int>(i) == selected;
-            DrawText(s, s.f_value.Get(), SchemeName(s, s.schemes[i].id),
-                     Box{item.l + 12.f, item.t, item.r - 32.f, item.b},
-                     current ? p.accent : p.text);
-            if (current) {
-                DrawText(s, s.f_badge.Get(), L"✓",
-                         Box{item.r - 28.f, item.t, item.r - 8.f, item.b},
-                         p.accent, DWRITE_TEXT_ALIGNMENT_CENTER);
-            }
-        }
-    } else {
-        for (int i = 0; i < 7; ++i) {
-            const Box item = ItemBox(s, i);
-            const bool hot = s.mouse_in && item.Contains(s.mx, s.my);
-            if (hot) FillBox(s, item, 6.f, p.accent_soft);
-            const bool current = s.settings.page_size ==
-                                 static_cast<uint32_t>(i + 3);
-            DrawText(s, s.f_value.Get(),
-                     std::to_wstring(i + 3) + L" 个候选",
-                     Box{item.l + 12.f, item.t, item.r - 32.f, item.b},
-                     current ? p.accent : p.text);
-            if (current) {
-                DrawText(s, s.f_badge.Get(), L"✓",
-                         Box{item.r - 28.f, item.t, item.r - 8.f, item.b},
-                         p.accent, DWRITE_TEXT_ALIGNMENT_CENTER);
-            }
+    const int selected = ChainIndex(s);
+    for (size_t i = 0; i < s.schemes.size(); ++i) {
+        const Box item = ItemBox(s, static_cast<int>(i));
+        const bool hot = s.mouse_in && item.Contains(s.mx, s.my);
+        if (hot) FillBox(s, item, 6.f, p.accent_soft);
+        const bool current = static_cast<int>(i) == selected;
+        DrawText(s, s.f_value.Get(), SchemeName(s, s.schemes[i].id),
+                 Box{item.l + 12.f, item.t, item.r - 32.f, item.b},
+                 current ? p.accent : p.text);
+        if (current) {
+            DrawText(s, s.f_badge.Get(), L"✓",
+                     Box{item.r - 28.f, item.t, item.r - 8.f, item.b},
+                     p.accent, DWRITE_TEXT_ALIGNMENT_CENTER);
         }
     }
 }
@@ -1808,7 +1863,7 @@ void Draw(AppState& s) {
     DrawSidebar(s);
     switch (s.page) {
         case Page::General:
-            DrawPageHeader(s, L"常规", L"输入方案、候选数量与标点行为");
+            DrawPageHeader(s, L"常规", L"常规设置由方案包里的插件声明");
             DrawGeneralPage(s);
             break;
         case Page::Appearance:
@@ -2112,9 +2167,17 @@ void DragPluginSetting(AppState& s, int id, float x) {
     const PluginSettingSpec& spec = meta.settings[spec_index];
     if (spec.type != "int" || spec.max <= spec.min) return;
 
-    // The track is the control box minus the trailing value label.
-    const Box track{s.width - kMargin - 270.f, 0.f, s.width - kMargin - 64.f,
-                    0.f};
+    // On the plugin card the track is the control box minus the trailing value
+    // label; the general page lays rows out itself, so read the box from there.
+    Box track{s.width - kMargin - 270.f, 0.f, s.width - kMargin - 64.f, 0.f};
+    if (s.page == Page::General) {
+        for (const GeneralRow& row : s.layout.general_rows) {
+            if (row.id == id) {
+                track = row.control;
+                break;
+            }
+        }
+    }
     const float t =
         std::clamp((x - track.l) / std::max(1.f, track.W()), 0.f, 1.f);
     ChainValue value;
@@ -2718,7 +2781,8 @@ void ActivateById(AppState& s, HWND window, int id) {
                 LoadDict(s, window);
                 return;
             }
-            if (s.page == Page::Plugins && !s.plugins_loaded) {
+            if ((s.page == Page::Plugins || s.page == Page::General) &&
+                !s.plugins_loaded) {
                 LoadPluginsEditor(s);
             }
             Invalidate(s, window);
@@ -2748,22 +2812,6 @@ void ActivateById(AppState& s, HWND window, int id) {
             s.menu = s.menu == Menu::Chain ? Menu::None : Menu::Chain;
             Invalidate(s, window);
             return;
-        case kPageSize:
-            s.menu = s.menu == Menu::PageSize ? Menu::None : Menu::PageSize;
-            Invalidate(s, window);
-            return;
-        case kPunctFull:
-            s.settings.punctuation = 1;
-            Invalidate(s, window);
-            return;
-        case kPunctHalf:
-            s.settings.punctuation = 0;
-            Invalidate(s, window);
-            return;
-        case kPunctSmart:
-            s.settings.punctuation = 2;
-            Invalidate(s, window);
-            return;
         case kThemeSystem:
         case kThemeLight:
         case kThemeDark:
@@ -2782,16 +2830,6 @@ void ActivateById(AppState& s, HWND window, int id) {
                 id == kSizeSmall ? 13 : (id == kSizeMid ? 16 : 19);
             Invalidate(s, window);
             return;
-        case kToggle: {
-            s.settings.chinese = s.settings.chinese ? 0 : 1;
-            s.toggle.from = s.toggle.value;
-            s.toggle.to = s.settings.chinese ? 1.f : 0.f;
-            s.toggle.start = GetTickCount64();
-            s.toggle.running = true;
-            SetTimer(window, 1, 16, nullptr);
-            Invalidate(s, window);
-            return;
-        }
         case kApply:
             ApplySettings(s, window);
             return;
@@ -2856,20 +2894,9 @@ void Click(AppState& s, HWND window, float x, float y) {
         const int hit = HitTest(s, x, y);
         if (hit >= kMenuItem) {
             const int index = hit - kMenuItem;
-            if (s.menu == Menu::Chain &&
-                index < static_cast<int>(s.schemes.size())) {
-                s.settings.chain = ToWide(s.schemes[index].id) + L".cbor";
-                // The plugin editor holds a snapshot of the old chain; force a
-                // reload so Apply cannot write it back over this choice.
-                s.plugins_loaded = false;
-                s.edit_plugins.clear();
-                s.plugin_selected = -1;
-                s.plugin_dirty = false;
-                s.plugin_chain.clear();
-                s.plugin_choice.clear();
-            } else if (s.menu == Menu::PageSize && index < 7) {
-                s.settings.page_size = static_cast<uint32_t>(index + 3);
-            }
+            // Reloads the chain editor too, so the plugin page (and the
+            // general rows, which share the same working copy) follow along.
+            SelectPreset(s, window, index);
         }
         s.menu = Menu::None;
         Invalidate(s, window);
@@ -2880,6 +2907,42 @@ void Click(AppState& s, HWND window, float x, float y) {
     if (s.page == Page::Dictionary && hit >= kDictRow) {
         s.dict_selected = hit - kDictRow;
         s.focus = kNone;
+        Invalidate(s, window);
+        return;
+    }
+    if (s.page == Page::General && hit >= kPlugSetting) {
+        const int plugin = (hit - kPlugSetting) / 32;
+        const int spec_index = (hit - kPlugSetting) % 32;
+        if (plugin < static_cast<int>(s.edit_plugins.size()) &&
+            s.edit_plugins[plugin].meta >= 0) {
+            const PluginMeta& meta = s.catalog[s.edit_plugins[plugin].meta];
+            if (spec_index < static_cast<int>(meta.settings.size())) {
+                const PluginSettingSpec& spec = meta.settings[spec_index];
+                if (spec.type == "int") {
+                    DragPluginSetting(s, hit, x);
+                    s.plugin_drag = hit;
+                    SetCapture(window);
+                } else if (spec.type == "enum" && !spec.values.empty()) {
+                    // Clicking a segment selects it directly.
+                    for (const GeneralRow& row : s.layout.general_rows) {
+                        if (row.id != hit || row.segments <= 0) continue;
+                        const float inner = std::max(1.f, row.control.W() - 6.f);
+                        const int seg = std::clamp(
+                            static_cast<int>((x - row.control.l - 3.f) /
+                                             inner * row.segments),
+                            0, row.segments - 1);
+                        ChainValue value;
+                        value.kind = ChainValue::Kind::Text;
+                        value.text = spec.values[seg];
+                        SetPluginSetting(s, plugin, spec_index, value);
+                        break;
+                    }
+                } else {
+                    StepPluginSetting(s, hit, 1);
+                }
+            }
+        }
+        s.focus = hit;
         Invalidate(s, window);
         return;
     }
@@ -2935,11 +2998,9 @@ std::vector<int> FocusOrder(const AppState& s) {
                               kNavDictionary, kNavAbout};
     if (s.page == Page::General) {
         order.push_back(kChain);
-        order.push_back(kPageSize);
-        order.push_back(kPunctFull);
-        order.push_back(kPunctHalf);
-        order.push_back(kPunctSmart);
-        order.push_back(kToggle);
+        for (const GeneralRow& row : s.layout.general_rows) {
+            order.push_back(row.id);
+        }
     } else if (s.page == Page::Appearance) {
         order.push_back(kThemeSystem);
         order.push_back(kThemeLight);
@@ -3041,7 +3102,9 @@ LRESULT CALLBACK WndProc(HWND window, UINT message, WPARAM wparam,
                     ToWide(self->schemes.front().id) + L".cbor";
             }
             self->saved = self->settings;
-            self->toggle.value = self->settings.chinese ? 1.f : 0.f;
+            // The General page is the first one shown and renders plugin-
+            // declared settings, so the chain editor must be ready up front.
+            LoadPluginsEditor(*self);
 
             D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,
                               self->d2d.GetAddressOf());
@@ -3162,6 +3225,20 @@ LRESULT CALLBACK WndProc(HWND window, UINT message, WPARAM wparam,
         }
         case WM_MOUSEWHEEL: {
             if (!s) break;
+            if (s->page == Page::General) {
+                POINT point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+                ScreenToClient(window, &point);
+                const float px = point.x * 96.f / static_cast<float>(s->dpi);
+                const float py = point.y * 96.f / static_cast<float>(s->dpi);
+                if (!s->layout.general_view.Contains(px, py)) break;
+                const float step = GET_WHEEL_DELTA_WPARAM(wparam) > 0 ? -56.f
+                                                                      : 56.f;
+                s->general_scroll =
+                    std::clamp(s->general_scroll + step, 0.f,
+                               s->layout.general_max_scroll);
+                Invalidate(*s, window);
+                return 0;
+            }
             if (s->page == Page::Plugins) {
                 POINT point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
                 ScreenToClient(window, &point);
@@ -3234,7 +3311,7 @@ LRESULT CALLBACK WndProc(HWND window, UINT message, WPARAM wparam,
                 InvalidateRect(window, nullptr, FALSE);
                 return 0;
             }
-            if (s->page == Page::Plugins &&
+            if ((s->page == Page::Plugins || s->page == Page::General) &&
                 (wparam == VK_LEFT || wparam == VK_RIGHT) &&
                 s->focus >= kPlugSetting) {
                 StepPluginSetting(*s, s->focus,
@@ -3271,24 +3348,6 @@ LRESULT CALLBACK WndProc(HWND window, UINT message, WPARAM wparam,
             }
             break;
         }
-        case WM_TIMER:
-            if (s && wparam == 1) {
-                const float progress = static_cast<float>(GetTickCount64() -
-                                                          s->toggle.start) /
-                                       120.f;
-                if (progress >= 1.f) {
-                    s->toggle.value = s->toggle.to;
-                    s->toggle.running = false;
-                    KillTimer(window, 1);
-                } else {
-                    const float eased = 1.f - (1.f - progress) * (1.f - progress) *
-                                                  (1.f - progress);
-                    s->toggle.value =
-                        s->toggle.from + (s->toggle.to - s->toggle.from) * eased;
-                }
-                InvalidateRect(window, nullptr, FALSE);
-            }
-            return 0;
         case WM_ACTIVATE:
             if (s && LOWORD(wparam) != WA_INACTIVE) {
                 s->installed = IsInstalled();
@@ -3305,7 +3364,6 @@ LRESULT CALLBACK WndProc(HWND window, UINT message, WPARAM wparam,
         case WM_ERASEBKGND:
             return 1;
         case WM_DESTROY:
-            KillTimer(window, 1);
             PostQuitMessage(0);
             return 0;
         default:

@@ -179,7 +179,8 @@ public:
         }
 
         settings_ = LoadSettings();
-        chinese_ = settings_.chinese != 0;
+        // The engine resolves the per-app mode; start Chinese until it does.
+        chinese_ = true;
 
         // Publish the mode through TSF's keyboard open/close compartment so
         // the input indicator, Ctrl+Space and IME-aware apps see the same
@@ -592,10 +593,9 @@ public:
         }
 
         // A mark typed while composing commits the selected candidate first,
-        // then goes in as typed; while idle it is inserted directly. The
-        // setting chooses full-width Chinese marks or ASCII. v-mode
-        // expressions ("v1.5") keep their ASCII operators and single quotes
-        // stay syllable separators ("xi'an").
+        // then goes in as the chain decides; while idle it is inserted
+        // directly. v-mode expressions ("v1.5") keep their ASCII operators and
+        // single quotes stay syllable separators ("xi'an").
         const std::string ascii = KeyText(vkey, lparam);
         // With Shift held a letter is typed as an uppercase character: it
         // goes into the document as is, instead of the pinyin buffer, which
@@ -623,13 +623,11 @@ public:
             if (committed) *eaten = TRUE;
             return S_OK;
         }
-        // Smart punctuation must key on what is in front of the caret now:
-        // the idle poll can be up to a poll interval behind a click, paste or
-        // caret move, and a mark typed in that window would use the previous
-        // location's script.
-        if (settings_.punctuation == 2 && !composition_ && !candidates_up_ &&
-            context_ &&
-            (FullWidthMark(ascii) || ascii == "\"" || ascii == "'")) {
+        // The punctuation plugin decides full/half-width from the caret's
+        // neighbourhood, so read it now: the idle poll can be up to a poll
+        // interval behind a click, paste or caret move.
+        if (!composition_ && !candidates_up_ && context_ &&
+            IsPunctuationKey(ascii)) {
             RequestEdit([&](TfEditCookie ec) {
                 ReadSurrounding(ec, &context_before_, &context_after_);
             }, true);
@@ -637,69 +635,61 @@ public:
         const bool v_mode =
             !composition_text_.empty() &&
             (composition_text_[0] == L'v' || composition_text_[0] == L'V');
-        // 0 = ASCII, 1 = full-width, 2 = smart. A mark inside a composition
-        // follows the Chinese word that is about to land, and a v-mode
-        // expression is ASCII. Otherwise the caret's neighbours decide, except
-        // that a strict special format (URL, path, date, code...) is always
-        // half-width.
-        const bool ascii_format =
-            settings_.punctuation == 2 && !v_mode && !composition_ &&
-            !candidates_up_ && ContextIsAsciiFormat(ascii);
-        const bool full_width =
-            settings_.punctuation == 1 ||
-            (settings_.punctuation == 2 && !v_mode && !ascii_format &&
-             (composition_ || candidates_up_ ||
-              ContextPrefersChinesePunctuation()));
-        std::wstring punctuation;
-        if (const wchar_t* mark = FullWidthMark(ascii)) {
-            punctuation = full_width ? mark : ToWide(ascii);
-        } else if (composition_text_.empty() && ascii == "'") {
-            // Curly quotes alternate open/close, like every desktop IME. The
-            // apostrophe is a syllable separator inside a preedit, so it only
-            // becomes a quote while idle.
-            punctuation = full_width ? (single_quote_open_ ? L"‘" : L"’") : L"'";
-            if (full_width) single_quote_open_ = !single_quote_open_;
-        } else if (ascii == "\"") {
-            punctuation = full_width ? (double_quote_open_ ? L"“" : L"”") : L"\"";
-            if (full_width) double_quote_open_ = !double_quote_open_;
-        } else if (!composition_text_.empty() && IsPlainMark(ascii)) {
-            // The chain has no use for this symbol in a pinyin buffer, so end
-            // the preedit and type it; leaving it to the engine drops the key.
-            punctuation = ToWide(ascii);
-        }
-        // While a composition is up '-' and '+' page the strip like
+        // The apostrophe is a syllable separator inside a preedit, not a mark.
+        const bool is_mark =
+            FullWidthMark(ascii) != nullptr || ascii == "\"" ||
+            (ascii == "'" && composition_text_.empty());
+        // While a composition is up '-' and '=' page the strip like
         // PageUp/PageDown (the chain maps them to pageup/pagedown), so they
-        // must reach the engine instead of becoming full-width marks. If the
-        // chain has nothing to page, they fall back to the mark below.
+        // must reach the engine instead of being typed as marks.
         const bool paging_mark =
-            !punctuation.empty() && !(v_mode && IsVModeOperator(ascii)) &&
+            is_mark && !(v_mode && IsVModeOperator(ascii)) &&
             (composition_ || candidates_up_) && IsPagingKey(vkey);
-        auto commit_mark = [&]() -> bool {
+        // Hands the mark to the chain. The punctuation plugin converts it or
+        // declines; declining types the key as-is so it never vanishes.
+        auto type_mark = [&]() -> bool {
             if (composition_ || candidates_up_) {
                 KeyEvent space;
                 space.keycode = VK_SPACE;
                 space.action = PIME_KEY_DOWN;
                 ApplyCommands(IpcClient::Instance().Key(session_, space).commands);
+                if (composition_ || candidates_up_) {
+                    // The space found nothing to commit; the mark still ends
+                    // the preedit, so drop the engine's copy of it.
+                    IpcClient::Instance().HideCandidates(session_);
+                    IpcClient::Instance().Reset(session_);
+                }
             }
-            if (composition_ || candidates_up_) {
-                // The space found nothing to commit; the mark still ends the
-                // preedit, so drop the engine's copy of it.
-                IpcClient::Instance().HideCandidates(session_);
-                IpcClient::Instance().Reset(session_);
+            const std::string before = ToUtf8(context_before_);
+            const std::string after = ToUtf8(context_after_);
+            KeyEvent mark;
+            mark.keycode = static_cast<uint32_t>(vkey);
+            if (vkey == VK_PACKET) mark.keycode = PacketKeycode(ascii);
+            mark.modifiers = 0;
+            mark.action = PIME_KEY_DOWN;
+            mark.text = ascii;
+            const KeyResult result =
+                IpcClient::Instance().Key(session_, mark, before, after);
+            bool commit_present = false;
+            for (const UiCommand& command : result.commands) {
+                if (command.kind == UiKind::Commit) commit_present = true;
+            }
+            if (commit_present) {
+                ApplyCommands(result.commands);
+                return true;
             }
             bool committed = false;
             if (context_) {
                 committed = SUCCEEDED(RequestEdit([&](TfEditCookie ec) {
-                    CommitInContext(ec, punctuation);
+                    CommitInContext(ec, ToWide(ascii));
                 }));
             }
             return committed;
         };
-        if (!punctuation.empty() && !(v_mode && IsVModeOperator(ascii)) &&
-            !paging_mark) {
+        if (is_mark && !(v_mode && IsVModeOperator(ascii)) && !paging_mark) {
             // A mark that could not be delivered must not vanish with the key:
             // let it reach the app as typed instead of swallowing it.
-            if (commit_mark()) {
+            if (type_mark()) {
                 *eaten = TRUE;
             } else {
                 DropPreedit();
@@ -721,7 +711,10 @@ public:
         event.text = KeyText(vkey, lparam);
 
         // The engine owns paging: it sees the same key and redraws its strip.
-        const KeyResult result = IpcClient::Instance().Key(session_, event);
+        // This is raw input, not a punctuation mark (the mark path above is),
+        // so the chain must not rewrite it.
+        const KeyResult result = IpcClient::Instance().Key(
+            session_, event, std::string(), std::string(), true);
         // Only eat the key when its output actually reached the document; a
         // refused edit session must not leave the user with dead keys.
         const bool applied = ApplyCommands(result.commands);
@@ -736,7 +729,7 @@ public:
         // A paging key the chain could not use (no candidates to page) still
         // ends the preedit with its mark, as it did before paging existed.
         if (paging_mark) {
-            if (commit_mark()) *eaten = TRUE;
+            if (type_mark()) *eaten = TRUE;
             else DropPreedit();
         }
         return S_OK;
@@ -873,19 +866,6 @@ private:
         return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
     }
 
-    // A printable single-byte symbol that is not a letter, digit or space:
-    // punctuation the chain cannot consume, so the preedit ends and it types.
-    static bool IsPlainMark(const std::string& text) {
-        if (text.size() != 1) return false;
-        const unsigned char c = static_cast<unsigned char>(text[0]);
-        if (c <= 0x20 || c >= 0x7F) return false;
-        // The apostrophe is a syllable separator inside a preedit ("xi'an"),
-        // not a mark that ends it.
-        if (c == '\'') return false;
-        if ((c >= '0' && c <= '9') || IsLetter(text)) return false;
-        return true;
-    }
-
     // Characters that belong to a v-mode expression ("v1/2+3"); the engine must
     // keep them in the buffer instead of committing on them.
     static bool IsVModeOperator(const std::string& text) {
@@ -1013,167 +993,6 @@ private:
         }
     }
 
-    // Which script a character votes for: 1 CJK, -1 non-CJK letter, 0 for
-    // symbols, digits and spaces that both scripts use. CJK punctuation and
-    // kana are covered by the wide ideograph range, so they vote CJK too.
-    static int CharScript(wchar_t c) {
-        if ((c >= 0x2E80 && c <= 0x9FFF) ||     // radicals, kana, ideographs
-            (c >= 0xAC00 && c <= 0xD7AF) ||     // hangul syllables
-            (c >= 0xD840 && c <= 0xD8BF) ||     // ext B-G surrogates
-            (c >= 0xF900 && c <= 0xFAFF) ||     // compatibility ideographs
-            (c >= 0xFE30 && c <= 0xFE4F) ||     // compatibility forms
-            (c >= 0xFF00 && c <= 0xFFEF)) {     // full-width forms
-            return 1;
-        }
-        if (c <= 0x20 || c == 0x7F || (c >= L'0' && c <= L'9') ||
-            (c >= L'!' && c <= L'/') || (c >= L':' && c <= L'@') ||
-            (c >= L'[' && c <= L'`') || (c >= L'{' && c <= L'~') ||
-            (c >= 0x00A0 && c <= 0x00BF) ||     // Latin-1 punctuation
-            (c >= 0x2000 && c <= 0x2BFF) ||     // general punctuation, symbols
-            (c >= 0xD800 && c <= 0xD83F) ||     // emoji/symbol surrogates
-            (c >= 0xD8C0 && c <= 0xDFFF) ||     // low surrogates, unused planes
-            (c >= 0xFE10 && c <= 0xFE1F)) {     // vertical forms
-            return 0;
-        }
-        return -1;
-    }
-
-    // Smart punctuation: predict the mark's script from the caret's
-    // neighbourhood. The nearest script-bearing character before the caret
-    // wins; at a word boundary the nearest one after it decides. Spaces,
-    // digits and punctuation are skipped so "3.14," and "版本 2，" still key
-    // on the letter/ideograph beside them. With no neighbour at all the mark
-    // stays full-width, following the Chinese mode.
-    bool ContextPrefersChinesePunctuation() const {
-        int vote = 0;
-        for (auto it = context_before_.rbegin();
-             it != context_before_.rend(); ++it) {
-            vote = CharScript(*it);
-            if (vote != 0) break;
-        }
-        if (vote == 0) {
-            for (wchar_t c : context_after_) {
-                vote = CharScript(c);
-                if (vote != 0) break;
-            }
-        }
-        return vote >= 0;
-    }
-
-    // Strict special formats are unambiguously half-width, however Chinese
-    // the surrounding prose is: URLs, emails/mentions, paths, IPs, times,
-    // dates, versions, hex and code expressions. A mark is half-width when
-    // it continues one of them or sits inside the ASCII run around the caret.
-    // A bare number keeps the context vote ("100。" stays full-width), which
-    // also means the first "." of a decimal/IP or ":" of a time typed after
-    // bare digits still follows the context.
-    bool ContextIsAsciiFormat(const std::string& ascii) const {
-        if (ascii.size() != 1) return false;
-        const char mark = ascii[0];
-
-        // @ and # belong to emails/mentions, hashtags, C# and hex colours;
-        // their full-width forms are almost never wanted.
-        if (mark == '@' || mark == '#') return true;
-
-        // A separator continuing a number or expression ("2026-11-29",
-        // "100%", "1+2") is half-width. Sentence marks after a bare number
-        // (".", ":", ",", "!", "?") stay with the context prediction.
-        if (!context_before_.empty()) {
-            const wchar_t prev = context_before_.back();
-            if (prev >= L'0' && prev <= L'9') {
-                switch (mark) {
-                    case '-': case '/': case '+': case '*': case '=':
-                    case '%': case '&': case '|': case '^': case '~':
-                    case '_': case '$': case '<': case '>':
-                        return true;
-                    default:
-                        break;
-                }
-            }
-        }
-
-        // A path may contain Chinese segments ("C:\工具\张"): while the word
-        // before the caret already looks like a path its separators stay
-        // ASCII, so a backslash after a Chinese folder is not "、".
-        if (mark == '\\' || mark == '/') {
-            size_t start = context_before_.size();
-            while (start > 0 && context_before_[start - 1] > 0x20) --start;
-            const std::wstring word = context_before_.substr(start);
-            const bool drive = word.size() >= 2 && word[1] == L':' &&
-                               ((word[0] >= L'a' && word[0] <= L'z') ||
-                                (word[0] >= L'A' && word[0] <= L'Z'));
-            if (drive || word.find(L":\\") != std::wstring::npos ||
-                word.find(L":/") != std::wstring::npos ||
-                word.find(L"\\\\") != std::wstring::npos ||
-                word.find(L"/") != std::wstring::npos) {
-                return true;
-            }
-        }
-
-        // The printable-ASCII run touching the caret. CJK and spaces end it,
-        // so this looks only at the token the mark belongs to.
-        auto token_char = [](wchar_t c) { return c > 0x20 && c < 0x7F; };
-        size_t left = context_before_.size();
-        while (left > 0 && token_char(context_before_[left - 1])) --left;
-        std::wstring token = context_before_.substr(left);
-        size_t right = 0;
-        while (right < context_after_.size() &&
-               token_char(context_after_[right])) {
-            ++right;
-        }
-        token.append(context_after_, 0, right);
-        if (token.empty()) return false;
-
-        bool digit = false, letter = false, colon = false, slash = false;
-        bool at = false, hash = false, op = false;
-        int dots = 0, dashes = 0;
-        for (wchar_t c : token) {
-            if (c >= L'0' && c <= L'9') {
-                digit = true;
-            } else if ((c >= L'a' && c <= L'z') ||
-                       (c >= L'A' && c <= L'Z')) {
-                letter = true;
-            } else if (c == L'.') {
-                ++dots;
-            } else if (c == L'-') {
-                ++dashes;
-            } else if (c == L':') {
-                colon = true;
-            } else if (c == L'/' || c == L'\\') {
-                slash = true;
-            } else if (c == L'@') {
-                at = true;
-            } else if (c == L'#') {
-                hash = true;
-            } else if (c == L'=' || c == L'<' || c == L'>' || c == L'!' ||
-                       c == L'&' || c == L'|' || c == L'^' || c == L'~' ||
-                       c == L'+' || c == L'*' || c == L'$' || c == L'_' ||
-                       c == L'(' || c == L')' || c == L'[' || c == L']' ||
-                       c == L'{' || c == L'}') {
-                op = true;
-            }
-        }
-        if (!digit && !letter && !at && !hash) return false;
-        if (token.find(L"://") != std::wstring::npos) return true;
-        if (token.size() >= 4) {
-            std::wstring head = token.substr(0, 4);
-            for (wchar_t& c : head) {
-                if (c >= L'A' && c <= L'Z') c = static_cast<wchar_t>(c - L'A' + L'a');
-            }
-            if (head == L"www.") return true;
-        }
-        if (at || hash || slash) return true;
-        if (colon && digit) return true;                       // 12:30
-        if ((dots >= 2 || dashes >= 2) && !letter) return true;  // IP / date
-        if (dashes >= 1 && digit && !letter && token.size() >= 6) {
-            return true;                                       // 2026-11
-        }
-        if (!token.empty() && (token[0] == L'v' || token[0] == L'V') &&
-            digit && dots >= 1) {
-            return true;                                       // v1.2.3
-        }
-        return op;                                             // x=1, a_b, C++
-    }
 
     HRESULT RequestEdit(const std::function<void(TfEditCookie)>& body,
                         bool read_only = false) {
@@ -1259,12 +1078,10 @@ private:
         // virtualized, empty copy, so the shell takes settings from the
         // engine.
         settings_ = IpcClient::Instance().settings();
-        chinese_ = settings_.chinese != 0;
         SetOpenClose(chinese_);
         UpdateLangBar();
         WriteLog(LogLevel::Info, "tsf",
-                 "mode from engine: chinese=" + std::to_string(settings_.chinese) +
-                     " page=" + std::to_string(settings_.page_size));
+                 "settings from engine: chain=" + ToUtf8(settings_.chain));
         if (thread_focused_ && context_ && !session_) StartSession();
     }
 
@@ -1287,9 +1104,10 @@ private:
         // engine resolves it: a packaged host's own HKCU read is virtualized
         // and would always miss.
         bool chinese = chinese_;
+        // Page size comes from the chain (the format plugin declares it), so
+        // the shell asks for the engine's effective value.
         session_ = IpcClient::Instance().OpenSession(
-            notify_hwnd_, app_, PIME_FIELD_TEXT, kHostCaps, settings_.page_size,
-            &chinese);
+            notify_hwnd_, app_, PIME_FIELD_TEXT, kHostCaps, 0, &chinese);
         chinese_ = chinese;
         SetOpenClose(chinese_);
         UpdateLangBar();
@@ -1696,7 +1514,6 @@ private:
             if (!committed) DropPreedit();
         }
         chinese_ = chinese;
-        settings_.chinese = chinese_ ? 1 : 0;
         if (composition_) CancelComposition();
         candidates_up_ = false;
         if (session_) IpcClient::Instance().Reset(session_);
@@ -1733,7 +1550,6 @@ private:
         bool chinese = false;
         if (IpcClient::Instance().TakeModeChange(session_, &chinese)) {
             chinese_ = chinese;
-            settings_.chinese = chinese_ ? 1 : 0;
             candidates_up_ = false;
             if (composition_) CancelComposition();
             SetOpenClose(chinese_);
@@ -1753,26 +1569,14 @@ private:
         if (IpcClient::Instance().RefreshSettings()) {
             next = IpcClient::Instance().settings();
         }
-        const bool page_changed = next.page_size != settings_.page_size;
         const bool chain_changed = next.chain != settings_.chain;
-        // Keep this app's 中/英: a page-size or theme change must not snap the
-        // session back to the global default.
-        next.chinese = chinese_ ? 1 : 0;
+        // Keep this app's 中/英: a theme change must not snap the session back
+        // to the global default.
         settings_ = next;
         WriteLog(LogLevel::Info, "tsf",
-                 "settings reloaded page=" + std::to_string(settings_.page_size) +
-                     " chain=" + ToUtf8(settings_.chain));
+                 "settings reloaded chain=" + ToUtf8(settings_.chain));
         if (engine_ready_ && chain_changed) {
             IpcClient::Instance().SwitchChain(ToUtf8(settings_.chain));
-        }
-        if (page_changed) {
-            if (composition_) CancelComposition();
-            candidates_up_ = false;
-            if (session_) {
-                IpcClient::Instance().CloseSession(session_);
-                session_ = 0;
-                StartSession();
-            }
         }
         UpdateLangBar();
     }
@@ -1819,9 +1623,6 @@ private:
     bool chinese_ = true;
     bool shift_down_ = false;
     bool shift_used_ = false;
-    // Alternating curly quotes (“ ” / ‘ ’), flipped as each one is typed.
-    bool double_quote_open_ = true;
-    bool single_quote_open_ = true;
 
     HWND notify_hwnd_ = nullptr;
     UINT config_message_ = 0;

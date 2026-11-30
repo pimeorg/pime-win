@@ -20,7 +20,7 @@
 namespace pimewin {
 
 constexpr uint32_t kIpcMagic = 0x50494D45;  // 'PIME'
-constexpr uint32_t kIpcVersion = 1;
+constexpr uint32_t kIpcVersion = 2;
 constexpr size_t kIpcHeaderSize = 32;
 
 enum class MsgKind : uint32_t {
@@ -212,17 +212,13 @@ inline bool DecodeUserDictReply(ByteReader& r, UserDictReply* reply) {
 inline void EncodeSettings(ByteWriter& w, const Settings& s) {
     w.Str(ToUtf8(s.chain));
     w.U32(s.theme);
-    w.U32(s.page_size);
-    w.U32(s.chinese);
-    w.U32(s.punctuation);
     w.U32(s.candidate_vertical);
     w.U32(s.candidate_font);
 }
 
 inline bool DecodeSettings(ByteReader& r, Settings* s) {
     std::string chain;
-    if (!r.Str(&chain) || !r.U32(&s->theme) || !r.U32(&s->page_size) ||
-        !r.U32(&s->chinese) || !r.U32(&s->punctuation) ||
+    if (!r.Str(&chain) || !r.U32(&s->theme) ||
         !r.U32(&s->candidate_vertical) || !r.U32(&s->candidate_font)) {
         return false;
     }

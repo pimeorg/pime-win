@@ -371,8 +371,9 @@ Message HelloReply(const Message& request) {
     {
         std::lock_guard<std::mutex> lock(g_state_mutex);
         g_settings = settings;
+        const uint32_t page_size = CoreEngine::Instance().page_size();
         for (auto& entry : g_ui) {
-            entry.second.page_size = settings.page_size;
+            entry.second.page_size = page_size;
         }
     }
     ByteWriter writer;
@@ -436,8 +437,8 @@ void HandleMessage(Client* client, const Message& request) {
             }
             const SessionId id = CoreEngine::Instance().OpenSession(
                 g_wake, ToWide(app), field_type, host_caps, page_size);
-            const Settings settings = CurrentSettings();
-            const bool chinese = LoadAppMode(ToWide(app), settings.chinese != 0);
+            const bool chinese =
+                LoadAppMode(ToWide(app), CoreEngine::Instance().default_chinese());
             WriteLog(LogLevel::Info, "ipc",
                      "open session " + std::to_string(id) + " page=" +
                          std::to_string(page_size) + " chinese=" +
@@ -448,7 +449,8 @@ void HandleMessage(Client* client, const Message& request) {
                 SessionUi ui;
                 ui.app = app;
                 ui.chinese = chinese;
-                ui.page_size = page_size ? page_size : settings.page_size;
+                ui.page_size =
+                    page_size ? page_size : CoreEngine::Instance().page_size();
                 g_ui[id] = std::move(ui);
             }
             Message reply = Reply(MsgKind::OpenSessionReply, request);
@@ -477,8 +479,11 @@ void HandleMessage(Client* client, const Message& request) {
         }
         case MsgKind::Key: {
             KeyEvent event;
+            std::string before;
+            std::string after;
             if (!reader.U32(&event.keycode) || !reader.U32(&event.modifiers) ||
-                !reader.U32(&event.action) || !reader.Str(&event.text)) {
+                !reader.U32(&event.action) || !reader.Str(&event.text) ||
+                !reader.Str(&before) || !reader.Str(&after)) {
                 return;
             }
             // Left/right walk the visible page and space commits the picked
@@ -526,7 +531,9 @@ void HandleMessage(Client* client, const Message& request) {
                 PostUi([session = request.session] { Render(session); });
                 return;
             }
-            const KeyResult result = CoreEngine::Instance().Key(request.session, event);
+            const KeyResult result = CoreEngine::Instance().Key(
+                request.session, event, before, after,
+                (request.flags & 1u) != 0);
             const std::vector<UiCommand> host = ApplyCommands(request.session, result.commands);
             Message reply = Reply(MsgKind::KeyReply, request);
             reply.flags = result.handled ? 1 : 0;
@@ -614,6 +621,10 @@ void HandleMessage(Client* client, const Message& request) {
             if (reader.Str(&chain) && reader.U32(&page_size) && !chain.empty()) {
                 CoreEngine::Instance().SwitchChain(chain);
             }
+            // Plugin settings live in the chain overlay (custom.cbor); the
+            // scheme id does not change when they are edited, so always
+            // re-read the chain file before answering with fresh settings.
+            CoreEngine::Instance().ReloadActiveChain();
             SendTo(client, HelloReply(request));
             return;
         }
@@ -795,7 +806,6 @@ void RunServer() {
     config.resources_dir = ModuleDirectory(nullptr);
     config.data_dir = DataDirectory();
     config.chain = ToUtf8(g_settings.chain);
-    config.page_size = g_settings.page_size;
     if (!CoreEngine::Instance().Start(config)) {
         WriteLog(LogLevel::Error, "engine", "pime-core failed to start");
         ExitProcess(1);
