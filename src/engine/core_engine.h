@@ -60,7 +60,10 @@ struct EngineConfig {
     std::wstring data_dir;       // writable per-user directory
     std::string chain = "pinyin.cbor";
     uint32_t page_size = 6;
-    uint32_t candidate_budget = 96;
+    // Per-key candidate ceiling handed to the chain (frame.context
+    // max_candidates). Kept at the plugin maximum so rare characters are not
+    // truncated out of the list before the user can page to them.
+    uint32_t candidate_budget = 640;
 };
 
 // Result of a user-dictionary operation. `status` is a pime_status value;
