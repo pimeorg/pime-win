@@ -46,7 +46,7 @@ struct SessionUi {
     uint32_t page = 0;
     uint32_t page_size = 6;
     bool candidates_up = false;
-    uint32_t selected = 0;     // slot space commits; moved with left/right
+    uint32_t selected = 0;     // slot space commits; moved with up/down
     std::string composition;   // UTF-8 preedit, also tells v-mode apart
     std::vector<CandidateItem> items;
     // A URL typed in Chinese mode lives in the strip instead of the document
@@ -499,8 +499,9 @@ void HandleMessage(Client* client, const Message& request) {
                 !reader.Str(&before) || !reader.Str(&after)) {
                 return;
             }
-            // Left/right walk the visible page and space commits the picked
-            // slot; both are local, the chain never sees them.
+            // Up/down move the highlighted slot and space commits it; both are
+            // local, the chain never sees them. Left/right are forwarded to the
+            // chain: the parse plugin owns the pinyin caret and moves it.
             bool handled_locally = false;
             {
                 std::lock_guard<std::mutex> lock(g_state_mutex);
@@ -511,16 +512,15 @@ void HandleMessage(Client* client, const Message& request) {
                     const bool list_up =
                         composing && ui.candidates_up && !ui.items.empty() &&
                         !IsVMode(ui.composition);
-                    if (event.keycode == VK_LEFT || event.keycode == VK_RIGHT) {
-                        if (list_up) {
-                            if (event.keycode == VK_LEFT && ui.selected > 0) {
-                                --ui.selected;
-                            } else if (event.keycode == VK_RIGHT &&
-                                       ui.selected + 1 < ui.items.size()) {
-                                ++ui.selected;
-                            }
+                    if ((event.keycode == VK_UP || event.keycode == VK_DOWN) &&
+                        list_up) {
+                        if (event.keycode == VK_UP && ui.selected > 0) {
+                            --ui.selected;
+                        } else if (event.keycode == VK_DOWN &&
+                                   ui.selected + 1 < ui.items.size()) {
+                            ++ui.selected;
                         }
-                        handled_locally = composing;
+                        handled_locally = true;
                     } else if (event.keycode == VK_SPACE && list_up &&
                                ui.selected > 0) {
                         // The format plugin picks by digit on its own page, so
@@ -529,6 +529,10 @@ void HandleMessage(Client* client, const Message& request) {
                         event.keycode = static_cast<uint32_t>(L'1' + ui.selected);
                         event.text.assign(
                             1, static_cast<char>('1' + ui.selected));
+                    } else if (event.keycode == VK_LEFT ||
+                               event.keycode == VK_RIGHT) {
+                        // Leave the page alone; the chain moves the pinyin
+                        // caret and reports a new composition cursor.
                     } else {
                         ui.page = PageAfter(ui.page, event.keycode);
                     }

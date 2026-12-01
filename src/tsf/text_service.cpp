@@ -1351,7 +1351,8 @@ private:
         ending_composition_ = false;
     }
 
-    void UpdateCompositionInContext(TfEditCookie ec, const std::wstring& text) {
+    void UpdateCompositionInContext(TfEditCookie ec, const std::wstring& text,
+                                    uint32_t cursor) {
         if (!context_) return;
         if (!composition_) {
             ComPtr<ITfContextComposition> owner;
@@ -1421,12 +1422,21 @@ private:
                 value.lVal = static_cast<LONG>(attr_atom_);
                 property->SetValue(ec, composition_range_.Get(), &value);
             }
-            // RichEdit keeps its caret where the composition started, so the
-            // insertion point would blink under the first letter of the
-            // pinyin instead of after the last one.
+            // The insertion point sits at the engine's cursor, not always at
+            // the end: left/right move it inside the pinyin so the user can
+            // edit mid-string. RichEdit keeps the caret at the composition
+            // start by default, so it has to be repositioned every update.
             ComPtr<ITfRange> caret;
             if (SUCCEEDED(composition_range_->Clone(&caret)) && caret &&
-                SUCCEEDED(caret->Collapse(ec, TF_ANCHOR_END))) {
+                SUCCEEDED(caret->Collapse(ec, TF_ANCHOR_START))) {
+                // Extend the collapsed range to the cursor, then collapse it
+                // onto its end so it is a caret rather than a selection.
+                LONG shifted = 0;
+                if (cursor > 0) {
+                    caret->ShiftEnd(ec, static_cast<LONG>(cursor), &shifted,
+                                    nullptr);
+                    caret->Collapse(ec, TF_ANCHOR_END);
+                }
                 TF_SELECTION selection{};
                 selection.range = caret.Get();
                 selection.style.ase = TF_AE_NONE;
@@ -1532,6 +1542,7 @@ private:
     // Chinese-mode session ends up with every key dead.
     bool ApplyCommands(const std::vector<UiCommand>& commands) {
         std::wstring composition_text;
+        uint32_t composition_cursor = 0;
         bool update_composition = false;
         std::wstring commit_text;
         bool commit = false;
@@ -1540,10 +1551,19 @@ private:
 
         for (const UiCommand& command : commands) {
             switch (command.kind) {
-                case UiKind::Composition:
+                case UiKind::Composition: {
                     composition_text = ToWide(command.text);
+                    // The engine's cursor is a UTF-8 byte offset; turn it into
+                    // a UTF-16 code-unit offset so the caret lands between the
+                    // same characters (equal for ASCII pinyin).
+                    const size_t bytes =
+                        command.cursor < command.text.size() ? command.cursor
+                                                             : command.text.size();
+                    composition_cursor = static_cast<uint32_t>(
+                        ToWide(command.text.substr(0, bytes)).size());
                     update_composition = true;
                     break;
+                }
                 case UiKind::Commit:
                     commit_text = ToWide(command.text);
                     commit = true;
@@ -1579,7 +1599,8 @@ private:
                         composition_range_.Reset();
                         composition_text_.clear();
                     } else {
-                        UpdateCompositionInContext(ec, composition_text);
+                        UpdateCompositionInContext(ec, composition_text,
+                                                   composition_cursor);
                     }
                 }
                 have_caret = CaretRect(ec, &caret);

@@ -36,7 +36,8 @@ void Print(const std::wstring& text) {
 std::wstring Describe(const pimewin::UiCommand& command) {
     switch (command.kind) {
         case pimewin::UiKind::Composition:
-            return L"[composition] " + ToWide(command.text) + L"\n";
+            return L"[composition] " + ToWide(command.text) + L" @" +
+                   std::to_wstring(command.cursor) + L"\n";
         case pimewin::UiKind::Commit:
             return L"[commit] " + ToWide(command.text) + L"\n";
         case pimewin::UiKind::Candidates: {
@@ -62,17 +63,48 @@ std::wstring Describe(const pimewin::UiCommand& command) {
     return {};
 }
 
-std::vector<std::string> SplitScalars(const std::string& text) {
-    std::vector<std::string> out;
+uint32_t ScalarValue(const std::string& utf8);
+
+// One probe keystroke: either a typed scalar or a named navigation key. Named
+// keys use `{LEFT}` / `{RIGHT}` / `{BKSP}` / ... so a run can move the pinyin
+// caret between typed letters.
+struct ProbeKey {
+    std::string text;
+    uint32_t keycode = 0;
+};
+
+std::vector<ProbeKey> ParseKeys(const std::string& text) {
+    std::vector<ProbeKey> out;
     size_t i = 0;
     while (i < text.size()) {
+        if (text[i] == '{') {
+            const size_t close = text.find('}', i + 1);
+            if (close != std::string::npos) {
+                const std::string name = text.substr(i + 1, close - i - 1);
+                uint32_t vkey = 0;
+                if (name == "LEFT") vkey = VK_LEFT;
+                else if (name == "RIGHT") vkey = VK_RIGHT;
+                else if (name == "UP") vkey = VK_UP;
+                else if (name == "DOWN") vkey = VK_DOWN;
+                else if (name == "BKSP") vkey = VK_BACK;
+                else if (name == "DEL") vkey = VK_DELETE;
+                else if (name == "HOME") vkey = VK_HOME;
+                else if (name == "END") vkey = VK_END;
+                if (vkey) {
+                    out.push_back({std::string(), vkey});
+                    i = close + 1;
+                    continue;
+                }
+            }
+        }
         unsigned char lead = static_cast<unsigned char>(text[i]);
         size_t length = 1;
         if ((lead & 0xE0) == 0xC0) length = 2;
         else if ((lead & 0xF0) == 0xE0) length = 3;
         else if ((lead & 0xF8) == 0xF0) length = 4;
         if (i + length > text.size()) length = 1;
-        out.push_back(text.substr(i, length));
+        const std::string scalar = text.substr(i, length);
+        out.push_back({scalar, ScalarValue(scalar)});
         i += length;
     }
     return out;
@@ -178,14 +210,15 @@ int Run(const Options& options) {
     engine.Focus(session, true);
 
     bool saw_output = false;
-    for (const std::string& scalar : SplitScalars(options.keys)) {
+    for (const ProbeKey& key : ParseKeys(options.keys)) {
         KeyEvent event;
-        event.keycode = ScalarValue(scalar);
-        event.text = scalar;
+        event.keycode = key.keycode;
+        event.text = key.text;
         event.action = PIME_KEY_DOWN;
         KeyResult result = engine.Key(session, event);
         if (!result.handled) {
-            Print(L"[pass] " + ToWide(scalar) + L"\n");
+            Print(L"[pass] " +
+                  (key.text.empty() ? L"{key}" : ToWide(key.text)) + L"\n");
         }
         for (const auto& command : result.commands) {
             if (command.kind == UiKind::Commit) saw_output = true;
