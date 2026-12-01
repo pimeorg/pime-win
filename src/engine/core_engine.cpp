@@ -142,6 +142,7 @@ struct Session {
     pime_session* session = nullptr;
     HWND notify = nullptr;
     bool focused = false;
+    bool browsing = false;  // true once the user pages; drives the full budget
     std::wstring app;
     uint32_t field_type = PIME_FIELD_TEXT;
     uint32_t host_caps = 0;
@@ -668,7 +669,7 @@ SessionId CoreEngine::OpenSession(HWND notify, const std::wstring& app,
         context.host_caps = host_caps;
         context.max_candidates = 0;
         pime_core_context(session, &context);
-        pime_core_candidate_budget(session, impl_->config.candidate_budget);
+        pime_core_candidate_budget(session, impl_->config.prefetch_budget);
         impl_->sessions.emplace(id, std::move(storage));
     });
     return id;
@@ -711,6 +712,20 @@ KeyResult CoreEngine::Key(SessionId id, const KeyEvent& event,
             pime_core_surrounding_hint(session->session, &hint_before,
                                        &hint_after);
         }
+        if (event.keycode == VK_UP || event.keycode == VK_DOWN ||
+            event.keycode == VK_PRIOR || event.keycode == VK_NEXT) {
+            session->browsing = true;
+        } else if (event.keycode == VK_BACK ||
+                   event.keycode == VK_DELETE ||
+                   (event.text.size() == 1 &&
+                    ((event.text[0] >= 'a' && event.text[0] <= 'z') ||
+                     (event.text[0] >= 'A' && event.text[0] <= 'Z')))) {
+            session->browsing = false;
+        }
+        pime_core_candidate_budget(
+            session->session,
+            session->browsing ? impl_->config.candidate_budget
+                              : impl_->config.prefetch_budget);
         pime_key_event key{};
         key.size = sizeof(key);
         key.version = PIME_ABI_MAJOR;
@@ -749,6 +764,10 @@ KeyResult CoreEngine::Select(SessionId id, uint32_t index) {
     impl_->Run([&] {
         Session* session = impl_->Find(id);
         if (!session) return;
+        pime_core_candidate_budget(
+            session->session,
+            session->browsing ? impl_->config.candidate_budget
+                              : impl_->config.prefetch_budget);
         pime_candidate_event event{};
         event.size = sizeof(event);
         event.version = PIME_ABI_MAJOR;

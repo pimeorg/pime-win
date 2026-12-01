@@ -60,9 +60,12 @@ struct EngineConfig {
     std::wstring data_dir;       // writable per-user directory
     std::string chain = "pinyin.cbor";
     uint32_t page_size = 6;
-    // Per-key candidate ceiling handed to the chain (frame.context
-    // max_candidates). Kept at the plugin maximum so rare characters are not
-    // truncated out of the list before the user can page to them.
+    // Candidate ceiling handed to the chain (frame.context max_candidates).
+    // While composing we only build/ship `prefetch_budget` candidates, which
+    // makes each keystroke cheap regardless of how many the dictionary could
+    // produce. Once the user navigates (pages) we switch to the full
+    // `candidate_budget` so every candidate stays reachable.
+    uint32_t prefetch_budget = 64;
     uint32_t candidate_budget = 4096;
 };
 
