@@ -480,6 +480,14 @@ public:
         // or the app typed on its own without going through the IME.
         context_before_ = before;
         context_after_ = after;
+        // A URL typed in URL mode is the app's own text: keep the cached
+        // context in step, but do not let the chain predict from a half-typed
+        // address (and do not report it when the mode ends).
+        if (url_mode_) {
+            reported_before_ = before;
+            reported_valid_ = true;
+            return;
+        }
         // Focusing a field must not pop a strip on its own: the first read is
         // only the baseline the next ones compare against.
         const bool baseline = !reported_valid_;
@@ -531,6 +539,7 @@ public:
     STDMETHODIMP OnKillThreadFocus() override {
         shift_down_ = shift_used_ = false;
         thread_focused_ = false;
+        url_mode_ = false;
         if (composition_) CancelComposition();
         if (session_) {
             IpcClient::Instance().HideCandidates(session_);
@@ -547,6 +556,9 @@ public:
         // Runs for every key, including ones we do not claim: Shift + letter
         // must type an uppercase letter, not toggle the input mode.
         if (vkey != VK_SHIFT && shift_down_) shift_used_ = true;
+        // A URL typed after "www." or a scheme goes straight to the app, so
+        // this is the only place that sees the key ending it.
+        if (url_mode_ && EndsUrlInput(vkey)) url_mode_ = false;
         *eaten = ShouldClaim(vkey, lparam) ? TRUE : FALSE;
         return S_OK;
     }
@@ -678,6 +690,11 @@ public:
                 ApplyCommands(result.commands);
                 return true;
             }
+            // The chain may have taken the mark into its buffer (an apostrophe
+            // is a syllable separator); the host types it itself below, so drop
+            // that copy or the next surrounding push commits it again.
+            IpcClient::Instance().HideCandidates(session_);
+            IpcClient::Instance().Reset(session_);
             bool committed = false;
             if (context_) {
                 committed = SUCCEEDED(RequestEdit([&](TfEditCookie ec) {
@@ -687,6 +704,13 @@ public:
             return committed;
         };
         if (is_mark && !(v_mode && IsVModeOperator(ascii)) && !paging_mark) {
+            // "www." and "scheme:" start a URL: the pinyin buffer so far is
+            // committed as typed, not as a candidate, and the rest of the
+            // address bypasses the chain until a terminator key.
+            if (StartsUrlInput(ascii)) {
+                *eaten = TRUE;
+                return S_OK;
+            }
             // A mark that could not be delivered must not vanish with the key:
             // let it reach the app as typed instead of swallowing it.
             if (type_mark()) {
@@ -834,6 +858,9 @@ private:
     bool ShouldClaim(WPARAM vkey, LPARAM lparam) {
         if (vkey == VK_SHIFT) return true;
         if (!engine_ready_ || !session_ || !chinese_) return false;
+        // The URL typed after "www." / "scheme:" is the app's text: claiming
+        // it would turn the letters back into pinyin.
+        if (url_mode_) return false;
         if (ModifierDown(VK_CONTROL) || ModifierDown(VK_MENU) ||
             ModifierDown(VK_LWIN) || ModifierDown(VK_RWIN)) {
             return false;
@@ -857,6 +884,61 @@ private:
 
     static bool IsPunctuationKey(const std::string& text) {
         return FullWidthMark(text) != nullptr || text == "\"" || text == "'";
+    }
+
+    // A URL is typed in Chinese mode by starting it with "www." or a scheme:
+    // the letters typed so far are committed as-is instead of being picked
+    // as a candidate, and the rest of the address goes to the app untouched
+    // until a key that cannot be part of it.
+    bool StartsUrlInput(const std::string& ascii) {
+        if (composition_text_.empty() || ascii.size() != 1) return false;
+        const bool www = composition_text_ == L"www" && ascii == ".";
+        const bool scheme =
+            ascii == ":" &&
+            (composition_text_ == L"http" || composition_text_ == L"https" ||
+             composition_text_ == L"ftp" || composition_text_ == L"ftps" ||
+             composition_text_ == L"file");
+        if (!www && !scheme) return false;
+        bool committed = false;
+        if (context_) {
+            committed = SUCCEEDED(RequestEdit([&](TfEditCookie ec) {
+                CommitInContext(ec, composition_text_ + ToWide(ascii));
+            }));
+        }
+        if (!committed) {
+            DropPreedit();
+            return false;
+        }
+        candidates_up_ = false;
+        if (session_) {
+            IpcClient::Instance().HideCandidates(session_);
+            IpcClient::Instance().Reset(session_);
+        }
+        url_mode_ = true;
+        return true;
+    }
+
+    // Keys that cannot extend a URL typed in URL mode. Backspace is absent on
+    // purpose: correcting the address keeps the mode.
+    static bool EndsUrlInput(WPARAM vkey) {
+        switch (vkey) {
+            case VK_SPACE:
+            case VK_RETURN:
+            case VK_ESCAPE:
+            case VK_TAB:
+            case VK_PRIOR:
+            case VK_NEXT:
+            case VK_HOME:
+            case VK_END:
+            case VK_UP:
+            case VK_DOWN:
+            case VK_LEFT:
+            case VK_RIGHT:
+            case VK_DELETE:
+                return true;
+            default:
+                return false;
+        }
     }
 
     // Single ASCII letter. Everything the chain can put into a pinyin buffer.
@@ -1128,6 +1210,7 @@ private:
     void LeaveDocument() {
         if (composition_) CancelComposition();
         candidates_up_ = false;
+        url_mode_ = false;
         if (notify_hwnd_) KillTimer(notify_hwnd_, kSurroundingTimer);
         if (session_) {
             IpcClient::Instance().HideCandidates(session_);
@@ -1514,6 +1597,7 @@ private:
             if (!committed) DropPreedit();
         }
         chinese_ = chinese;
+        url_mode_ = false;
         if (composition_) CancelComposition();
         candidates_up_ = false;
         if (session_) IpcClient::Instance().Reset(session_);
@@ -1614,6 +1698,10 @@ private:
     // The engine draws the strip; this only remembers whether one is up so
     // ShouldClaim can claim editing keys while candidates are showing.
     bool candidates_up_ = false;
+
+    // A URL is being typed after "www." or a scheme: the keys go to the app
+    // as typed until space/enter/navigation ends it.
+    bool url_mode_ = false;
 
     SessionId session_ = 0;
     bool engine_ready_ = false;
