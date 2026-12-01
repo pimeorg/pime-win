@@ -61,6 +61,9 @@ public:
     // continuations. Fire-and-forget: the engine draws the resulting strip.
     void Surrounding(SessionId session, const std::string& before,
                      const std::string& after);
+    // The address typed in URL mode lives in the strip, not the document:
+    // the engine draws it at `caret`. An empty text hides the strip.
+    void UrlMode(SessionId session, const std::wstring& text, const RECT& caret);
     bool TakeAsync(SessionId session, std::vector<UiCommand>* out);
     // A mode the engine switched on its own (chip click); cleared on read.
     bool TakeModeChange(SessionId session, bool* chinese);

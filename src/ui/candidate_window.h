@@ -46,6 +46,9 @@ public:
     void ShowCandidates(const std::vector<CandidateItem>& items, int page,
                         bool has_prev, bool has_next, const RECT& caret,
                         int selected = -1);
+    // The address being typed in URL mode: a non-interactive strip labelled
+    // 网址, showing the tail of a long address.
+    void ShowUrl(const std::wstring& text, const RECT& caret);
     void ShowModeBadge(bool chinese, const RECT& caret);
     void Hide();
 
@@ -83,6 +86,8 @@ private:
     bool visible_ = false;
     bool dark_ = false;
     bool badge_ = false;
+    bool url_ = false;
+    std::wstring url_text_;
     bool chinese_ = true;
     bool vertical_ = false;
     uint32_t font_dip_ = 15;

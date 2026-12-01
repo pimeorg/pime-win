@@ -23,6 +23,8 @@ constexpr float kShadowMargin = 12.0f;
 constexpr float kChipWidth = 32.0f;
 constexpr float kChipHeight = 26.0f;
 constexpr float kArrowWidth = 22.0f;
+// A URL strip stops growing here; longer addresses show their tail.
+constexpr float kMaxUrlWidth = 560.0f;
 
 struct Palette {
     D2D1_COLOR_F card;
@@ -220,6 +222,8 @@ void CandidateWindow::SetStyle(bool vertical, uint32_t font_dip) {
     if (!visible_) return;
     if (badge_) {
         ShowModeBadge(chinese_, caret_);
+    } else if (url_) {
+        ShowUrl(url_text_, caret_);
     } else {
         LayoutCandidates();
         ShowAt(caret_);
@@ -248,6 +252,7 @@ void CandidateWindow::ShowCandidates(const std::vector<CandidateItem>& items,
                                      const RECT& caret, int selected) {
     if (!hwnd_) return;
     badge_ = false;
+    url_ = false;
     page_ = page;
     selected_ = selected;
     has_prev_ = has_prev;
@@ -259,6 +264,47 @@ void CandidateWindow::ShowCandidates(const std::vector<CandidateItem>& items,
     }
 
     raw_items_ = items;
+    LayoutCandidates();
+    ShowAt(caret);
+}
+
+void CandidateWindow::ShowUrl(const std::wstring& text, const RECT& caret) {
+    if (!hwnd_) return;
+    badge_ = false;
+    url_ = true;
+    url_text_ = text;
+    caret_ = caret;
+    if (badge_timer_) {
+        KillTimer(hwnd_, kBadgeTimer);
+        badge_timer_ = 0;
+    }
+    // Keep the strip on screen for a long address: show its tail, which is
+    // what is being typed.
+    std::wstring shown = text;
+    if (MeasureText(dwrite_.Get(), text_format_.Get(), shown) > kMaxUrlWidth) {
+        size_t lo = 0;
+        size_t hi = shown.size();
+        while (lo < hi) {
+            const size_t mid = (lo + hi) / 2;
+            if (MeasureText(dwrite_.Get(), text_format_.Get(),
+                            shown.substr(mid)) <= kMaxUrlWidth - 16.0f) {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        shown = L"…" + shown.substr(lo);
+    }
+    CandidateItem item;
+    item.text = std::move(shown);
+    item.label = L"网址";
+    raw_items_.clear();
+    raw_items_.push_back(std::move(item));
+    page_ = 0;
+    selected_ = -1;
+    has_prev_ = false;
+    has_next_ = false;
+    hot_ = -1000;
     LayoutCandidates();
     ShowAt(caret);
 }
@@ -364,6 +410,7 @@ void CandidateWindow::LayoutCandidates() {
 void CandidateWindow::ShowModeBadge(bool chinese, const RECT& caret) {
     if (!hwnd_) return;
     badge_ = true;
+    url_ = false;
     chinese_ = chinese;
     items_.clear();
     hits_.clear();
@@ -661,6 +708,8 @@ void CandidateWindow::Paint() {
 }
 
 int CandidateWindow::HitTest(int x, int y) const {
+    // The URL strip is a status display: nothing in it is clickable.
+    if (url_) return -1000;
     const float scale = Scale();
     const D2D1_POINT_2F point{static_cast<float>(x) / scale,
                               static_cast<float>(y) / scale};
@@ -692,6 +741,7 @@ void CandidateWindow::Hide() {
     }
     visible_ = false;
     badge_ = false;
+    url_ = false;
     hot_ = -1000;
     ShowWindow(hwnd_, SW_HIDE);
 }

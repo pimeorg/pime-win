@@ -436,6 +436,14 @@ void IpcClient::Surrounding(SessionId session, const std::string& before,
     Send(MsgKind::Surrounding, session, 0, writer.data());
 }
 
+void IpcClient::UrlMode(SessionId session, const std::wstring& text,
+                        const RECT& caret) {
+    ByteWriter writer;
+    writer.Str(ToUtf8(text));
+    WriteCaret(writer, caret);
+    Send(MsgKind::UrlMode, session, text.empty() ? 0 : 1, writer.data());
+}
+
 bool IpcClient::RefreshSettings() {
     ByteWriter writer;
     writer.Str(std::string());

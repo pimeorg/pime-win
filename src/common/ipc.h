@@ -46,6 +46,7 @@ enum class MsgKind : uint32_t {
     UserDict = 20,        // shell -> engine: read/write the user dictionary
     UserDictReply = 21,
     Surrounding = 22,     // shell -> engine: text around the caret
+    UrlMode = 23,         // shell -> engine: address held in the strip
 };
 
 enum class UserDictOp : uint32_t {

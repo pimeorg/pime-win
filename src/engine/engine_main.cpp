@@ -49,6 +49,10 @@ struct SessionUi {
     uint32_t selected = 0;     // slot space commits; moved with left/right
     std::string composition;   // UTF-8 preedit, also tells v-mode apart
     std::vector<CandidateItem> items;
+    // A URL typed in Chinese mode lives in the strip instead of the document
+    // until a key that cannot be part of it ends the address.
+    bool url_mode = false;
+    std::wstring url_text;
     RECT caret{};
     // Set when a pick commits: the shell reports the new surrounding right
     // after, which re-runs the predict chain and pops a fresh prediction-only
@@ -236,6 +240,8 @@ void HideStrip(SessionId session) {
             it->second.page = 0;
             it->second.selected = 0;
             it->second.composition.clear();
+            it->second.url_mode = false;
+            it->second.url_text.clear();
         }
     }
     PostUi([session] {
@@ -267,18 +273,25 @@ void Render(SessionId session, bool badge = false) {
         g_shown = 0;
         return;
     }
+    RECT caret = ui.caret;
+    if (!caret.right && !caret.bottom) {
+        POINT point{};
+        GetCursorPos(&point);
+        caret = RECT{point.x, point.y, point.x, point.y};
+    }
+    // The address in URL mode owns the strip: candidates from a stale batch
+    // must not cover it.
+    if (ui.url_mode) {
+        g_window.ShowUrl(ui.url_text, caret);
+        g_shown = session;
+        return;
+    }
     if (!ui.candidates_up || ui.items.empty()) {
         if (g_shown == session) {
             g_window.Hide();
             g_shown = 0;
         }
         return;
-    }
-    RECT caret = ui.caret;
-    if (!caret.right && !caret.bottom) {
-        POINT point{};
-        GetCursorPos(&point);
-        caret = RECT{point.x, point.y, point.x, point.y};
     }
     const int selected =
         ui.composition.empty() || IsVMode(ui.composition)
@@ -609,6 +622,31 @@ void HandleMessage(Client* client, const Message& request) {
                 CoreEngine::Instance().Surrounding(request.session, before, after);
             PushHostCommands(request.session,
                              ApplyCommands(request.session, result.commands));
+            PostUi([session = request.session] { Render(session); });
+            return;
+        }
+        case MsgKind::UrlMode: {
+            // The address being typed in URL mode lives in the strip until
+            // the shell commits it; an empty text ends the mode.
+            std::string text;
+            RECT caret{};
+            if (!reader.Str(&text) || !ReadCaret(reader, &caret)) return;
+            {
+                std::lock_guard<std::mutex> lock(g_state_mutex);
+                const auto it = g_ui.find(request.session);
+                if (it == g_ui.end()) return;
+                SessionUi& ui = it->second;
+                const bool show = request.flags != 0;
+                ui.url_mode = show;
+                ui.url_text = ToWide(text);
+                if (show) ui.caret = caret;
+                // The address owns the strip; a list the chain left up (or a
+                // stale batch that arrives meanwhile) must not survive it.
+                ui.items.clear();
+                ui.candidates_up = false;
+                ui.page = 0;
+                ui.selected = 0;
+            }
             PostUi([session = request.session] { Render(session); });
             return;
         }
