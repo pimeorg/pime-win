@@ -908,19 +908,21 @@ private:
         return FullWidthMark(text) != nullptr || text == "\"" || text == "'";
     }
 
-    // A URL is typed in Chinese mode by starting it with "www." or a scheme:
-    // the text so far leaves the preedit and moves into the candidate strip,
-    // where the rest of the address is collected until a key that cannot be
-    // part of it ends the mode.
+    // A URL starts whenever uncommitted text is followed by ".": nothing was
+    // chosen as Chinese yet, so the dot is address syntax rather than a full
+    // stop. A scheme name followed by ":" works the same way. The text so far
+    // leaves the preedit and moves into the candidate strip, where the rest of
+    // the address is collected until a key that cannot be part of it ends the
+    // mode.
     bool StartsUrlInput(const std::string& ascii) {
         if (composition_text_.empty() || ascii.size() != 1) return false;
-        const bool www = composition_text_ == L"www" && ascii == ".";
+        const bool dot = ascii == ".";
         const bool scheme =
             ascii == ":" &&
             (composition_text_ == L"http" || composition_text_ == L"https" ||
              composition_text_ == L"ftp" || composition_text_ == L"ftps" ||
              composition_text_ == L"file");
-        if (!www && !scheme) return false;
+        if (!dot && !scheme) return false;
         const std::wstring text = composition_text_ + ToWide(ascii);
         RECT caret{};
         bool have_caret = false;
