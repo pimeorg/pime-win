@@ -63,7 +63,7 @@ struct EngineConfig {
     // Per-key candidate ceiling handed to the chain (frame.context
     // max_candidates). Kept at the plugin maximum so rare characters are not
     // truncated out of the list before the user can page to them.
-    uint32_t candidate_budget = 640;
+    uint32_t candidate_budget = 4096;
 };
 
 // Result of a user-dictionary operation. `status` is a pime_status value;
