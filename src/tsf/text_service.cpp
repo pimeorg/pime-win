@@ -1390,6 +1390,16 @@ private:
             // still empty. It is reported after the commit with the committed
             // word appended.
             ReadSurrounding(ec, &context_before_, &context_after_);
+            // Push it to the engine now, too: an idle poll skips while a
+            // composition is up, so without this the pinyin rank plugins would
+            // see a stale (or empty) prefix for the whole composition and the
+            // context n-gram LM could not use the text before the caret.
+            if (session_) {
+                reported_before_ = context_before_;
+                reported_valid_ = true;
+                IpcClient::Instance().Surrounding(
+                    session_, ToUtf8(context_before_), ToUtf8(context_after_));
+            }
         }
         if (composition_range_) {
             const HRESULT set = composition_range_->SetText(
