@@ -607,13 +607,17 @@ void HandleMessage(Client* client, const Message& request) {
                 !reader.Str(&before) || !reader.Str(&after)) {
                 return;
             }
-            // Up/down move the highlighted slot. Space and a number pick it, which
-            // the engine turns into an absolute candidate index because the
-            // page is cut here, not by the format plugin. Left/right are
-            // forwarded to the chain: the parse plugin owns the pinyin caret.
+            // Left/right step the highlight through the visible page and roll
+            // over to the neighbouring page at either edge. Up/down are just
+            // the page keys. Space and a number pick the slot, which the
+            // engine turns into an absolute index because the page is cut
+            // here, not by the format plugin.
             bool handled_locally = false;
             bool pick = false;
             uint32_t pick_index = 0;
+            int page_step = 0;       // left/right rolled over a page edge
+            bool page_last = false;  // rolling back selects the previous tail
+            uint32_t old_start = 0;
             {
                 std::lock_guard<std::mutex> lock(g_state_mutex);
                 const auto it = g_ui.find(request.session);
@@ -623,6 +627,7 @@ void HandleMessage(Client* client, const Message& request) {
                     const bool list_up =
                         composing && ui.candidates_up && !ui.items.empty() &&
                         !IsVMode(ui.composition);
+                    old_start = ui.page_start;
                     int digit = 0;
                     if (event.text.size() == 1 && event.text[0] >= '1' &&
                         event.text[0] <= '9') {
@@ -631,15 +636,23 @@ void HandleMessage(Client* client, const Message& request) {
                                event.keycode <= VK_NUMPAD9) {
                         digit = static_cast<int>(event.keycode - VK_NUMPAD1) + 1;
                     }
-                    if ((event.keycode == VK_UP || event.keycode == VK_DOWN) &&
-                        list_up) {
-                        if (event.keycode == VK_UP && ui.selected > 0) {
-                            --ui.selected;
-                        } else if (event.keycode == VK_DOWN &&
-                                   ui.selected + 1 < ui.items.size()) {
+                    if (list_up && (event.keycode == VK_LEFT ||
+                                    event.keycode == VK_RIGHT)) {
+                        const bool forward = event.keycode == VK_RIGHT;
+                        if (forward && ui.selected + 1 < ui.items.size()) {
                             ++ui.selected;
+                            handled_locally = true;
+                        } else if (!forward && ui.selected > 0) {
+                            --ui.selected;
+                            handled_locally = true;
+                        } else if (forward || ui.page > 0) {
+                            page_step = forward ? 1 : -1;
+                            ui.page = static_cast<uint32_t>(
+                                static_cast<int>(ui.page) + page_step);
+                            page_last = !forward;
+                        } else {
+                            handled_locally = true;  // first slot, first page
                         }
-                        handled_locally = true;
                     } else if (event.keycode == VK_SPACE && list_up) {
                         pick = true;
                         pick_index = ui.page_start + ui.selected;
@@ -651,10 +664,6 @@ void HandleMessage(Client* client, const Message& request) {
                         } else {
                             handled_locally = true;  // no such slot on this page
                         }
-                    } else if (event.keycode == VK_LEFT ||
-                               event.keycode == VK_RIGHT) {
-                        // Leave the page alone; the chain moves the pinyin
-                        // caret and reports a new composition cursor.
                     } else {
                         ui.page = PageAfter(ui.page, event.keycode);
                     }
@@ -670,11 +679,30 @@ void HandleMessage(Client* client, const Message& request) {
                 PostUi([session = request.session] { Render(session); });
                 return;
             }
+            KeyEvent page_event;
+            page_event.keycode = page_step > 0 ? VK_NEXT : VK_PRIOR;
+            page_event.action = PIME_KEY_DOWN;
             const KeyResult result =
-                pick ? CoreEngine::Instance().Select(request.session, pick_index)
-                     : CoreEngine::Instance().Key(request.session, event, before,
-                                                  after, (request.flags & 1u) != 0);
+                page_step != 0
+                    ? CoreEngine::Instance().Key(request.session, page_event)
+                : pick ? CoreEngine::Instance().Select(request.session, pick_index)
+                       : CoreEngine::Instance().Key(
+                             request.session, event, before, after,
+                             (request.flags & 1u) != 0);
             const std::vector<UiCommand> host = ApplyCommands(request.session, result.commands);
+            if (page_step != 0) {
+                std::lock_guard<std::mutex> lock(g_state_mutex);
+                const auto it = g_ui.find(request.session);
+                if (it != g_ui.end() && it->second.candidates_up &&
+                    !it->second.items.empty()) {
+                    SessionUi& ui = it->second;
+                    // Rolling back lands on the previous page's tail. If a
+                    // forward roll found no next page, stay on the last slot.
+                    if (page_last || ui.page_start == old_start) {
+                        ui.selected = static_cast<uint32_t>(ui.items.size() - 1);
+                    }
+                }
+            }
             Message reply = Reply(MsgKind::KeyReply, request);
             reply.flags = result.handled ? 1 : 0;
             ByteWriter writer;
