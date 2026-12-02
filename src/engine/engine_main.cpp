@@ -155,8 +155,9 @@ void ClearCandidates(SessionUi& ui) {
 // Cuts the visible page out of the chain's full batch. A row holds as many
 // candidates as fit in its length budget; the chain's page-size setting is
 // the reference count of two-character words (nine by default), so the count
-// itself is never fixed. However long the candidates are, a row still shows
-// at least four of them.
+// itself is never fixed. Every shown candidate must carry a number, so the
+// row never exceeds the page-size setting (the number-key ceiling), and
+// however long the candidates are it still shows at least four.
 void SlicePage(SessionUi& ui) {
     ui.items.clear();
     ui.page_start = 0;
@@ -166,18 +167,16 @@ void SlicePage(SessionUi& ui) {
         ui.page = 0;
         return;
     }
+    constexpr uint32_t kMinCandidates = 4;
     const uint32_t reference = ui.page_size ? ui.page_size : 9;
     const uint32_t row_cells = reference * 4u;
+    const uint32_t cap =
+        reference < kMinCandidates ? kMinCandidates : reference;
     uint32_t start = 0;
     uint32_t page = 0;
     for (;;) {
-        constexpr uint32_t kMinCandidates = 4;
         uint32_t count = 0;
         uint32_t cells = 0;
-        const uint32_t cap =
-            ui.vertical ? (ui.page_size < kMinCandidates ? kMinCandidates
-                                                         : ui.page_size)
-                        : total;
         while (start + count < total && count < cap) {
             const uint32_t width =
                 DisplayCells(ui.all_items[start + count].text);
