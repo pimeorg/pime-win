@@ -44,11 +44,18 @@ struct SessionUi {
     std::string app;
     bool chinese = true;
     uint32_t page = 0;
-    uint32_t page_size = 6;
+    uint32_t page_size = 9;
+    bool vertical = false;  // vertical lists keep the count cap: one per row
     bool candidates_up = false;
     uint32_t selected = 0;     // slot space commits; moved with up/down
     std::string composition;   // UTF-8 preedit, also tells v-mode apart
-    std::vector<CandidateItem> items;
+    // The chain hands over the whole batch; a page is cut from it by the
+    // row's approximate length, not by a fixed count.
+    std::vector<CandidateItem> all_items;
+    std::vector<CandidateItem> items;  // the visible page
+    uint32_t page_start = 0;           // global index of items[0]
+    bool has_next = false;
+    bool show_labels = true;
     // A URL typed in Chinese mode lives in the strip instead of the document
     // until a key that cannot be part of it ends the address.
     bool url_mode = false;
@@ -105,6 +112,96 @@ uint32_t PageAfter(uint32_t page, uint32_t vkey) {
             return page + 1;
         default:
             return 0;
+    }
+}
+
+bool IsWideChar(wchar_t c) {
+    const uint32_t v = static_cast<uint32_t>(c);
+    return (v >= 0x1100 && v <= 0x115F) || (v >= 0x2E80 && v <= 0x303E) ||
+           (v >= 0x3041 && v <= 0x33FF) || (v >= 0x3400 && v <= 0x4DBF) ||
+           (v >= 0x4E00 && v <= 0x9FFF) || (v >= 0xA000 && v <= 0xA4CF) ||
+           (v >= 0xAC00 && v <= 0xD7A3) || (v >= 0xF900 && v <= 0xFAFF) ||
+           (v >= 0xFE30 && v <= 0xFE4F) || (v >= 0xFF00 && v <= 0xFF60) ||
+           (v >= 0xFFE0 && v <= 0xFFE6);
+}
+
+// Rough display width in half-width cells: a CJK/full-width glyph counts as
+// two, everything else as one. The strip budget is 36 cells, i.e. the width
+// of nine two-character words.
+uint32_t DisplayCells(const std::wstring& text) {
+    uint32_t cells = 0;
+    for (size_t i = 0; i < text.size(); ++i) {
+        const wchar_t c = text[i];
+        if (c >= 0xD800 && c <= 0xDBFF && i + 1 < text.size()) {
+            ++i;  // a surrogate pair is one wide glyph
+            cells += 2;
+        } else {
+            cells += IsWideChar(c) ? 2 : 1;
+        }
+    }
+    return cells ? cells : 1;
+}
+
+void ClearCandidates(SessionUi& ui) {
+    ui.items.clear();
+    ui.all_items.clear();
+    ui.candidates_up = false;
+    ui.page = 0;
+    ui.page_start = 0;
+    ui.has_next = false;
+    ui.selected = 0;
+}
+
+// Cuts the visible page out of the chain's full batch. A row holds as many
+// candidates as fit in its length budget; the chain's page-size setting is
+// the reference count of two-character words (nine by default), so the count
+// itself is never fixed.
+void SlicePage(SessionUi& ui) {
+    ui.items.clear();
+    ui.page_start = 0;
+    ui.has_next = false;
+    const uint32_t total = static_cast<uint32_t>(ui.all_items.size());
+    if (total == 0) {
+        ui.page = 0;
+        return;
+    }
+    const uint32_t reference = ui.page_size ? ui.page_size : 9;
+    const uint32_t row_cells = reference * 4u;
+    uint32_t start = 0;
+    uint32_t page = 0;
+    for (;;) {
+        uint32_t count = 0;
+        uint32_t cells = 0;
+        const uint32_t cap = ui.vertical ? ui.page_size : total;
+        while (start + count < total && count < cap) {
+            const uint32_t width =
+                DisplayCells(ui.all_items[start + count].text);
+            if (!ui.vertical && count > 0 && cells + width > row_cells) break;
+            cells += width;
+            ++count;
+        }
+        const bool last = start + count >= total;
+        if (page == ui.page || last) {
+            ui.page = page;
+            ui.page_start = start;
+            ui.items.assign(ui.all_items.begin() + start,
+                            ui.all_items.begin() + start + count);
+            if (ui.show_labels) {
+                for (size_t i = 0; i < ui.items.size(); ++i) {
+                    ui.items[i].label =
+                        i < 9u ? std::to_wstring(i + 1) : std::wstring();
+                }
+            }
+            ui.has_next = !last;
+            if (ui.selected >= ui.items.size()) {
+                ui.selected = ui.items.empty()
+                                  ? 0
+                                  : static_cast<uint32_t>(ui.items.size() - 1);
+            }
+            return;
+        }
+        start += count;
+        ++page;
     }
 }
 
@@ -215,15 +312,15 @@ std::vector<UiCommand> ApplyCommands(SessionId session, const std::vector<UiComm
         // blocks the composition's own list.
         if (committed || hide || !show || items.empty() ||
             (ui.suppress_prediction && ui.composition.empty())) {
-            ui.items.clear();
-            ui.candidates_up = false;
-            ui.page = 0;
-            ui.selected = 0;
+            ClearCandidates(ui);
         } else {
-            ui.items = std::move(items);
+            ui.all_items = std::move(items);
+            ui.show_labels =
+                !ui.all_items.empty() && !ui.all_items[0].label.empty();
             ui.candidates_up = true;
             ui.selected = 0;
             ui.suppress_prediction = false;
+            SlicePage(ui);
         }
         if (committed) ui.suppress_prediction = true;
     }
@@ -235,10 +332,7 @@ void HideStrip(SessionId session) {
         std::lock_guard<std::mutex> lock(g_state_mutex);
         const auto it = g_ui.find(session);
         if (it != g_ui.end()) {
-            it->second.items.clear();
-            it->second.candidates_up = false;
-            it->second.page = 0;
-            it->second.selected = 0;
+            ClearCandidates(it->second);
             it->second.composition.clear();
             it->second.url_mode = false;
             it->second.url_text.clear();
@@ -298,7 +392,7 @@ void Render(SessionId session, bool badge = false) {
             ? -1
             : static_cast<int>(ui.selected);
     g_window.ShowCandidates(ui.items, static_cast<int>(ui.page), ui.page > 0,
-                            ui.items.size() >= ui.page_size, caret, selected);
+                            ui.has_next, caret, selected);
     g_shown = session;
 }
 
@@ -313,10 +407,16 @@ struct EngineUi final : CandidateWindow::Delegate {
     void OnCandidatePicked(int slot) override {
         if (!g_shown || slot < 0) return;
         const SessionId session = g_shown;
-        KeyEvent event;
-        event.keycode = static_cast<uint32_t>('1' + slot);
-        event.action = PIME_KEY_DOWN;
-        ApplyLocal(session, CoreEngine::Instance().Key(session, event));
+        uint32_t index = 0;
+        {
+            std::lock_guard<std::mutex> lock(g_state_mutex);
+            const auto it = g_ui.find(session);
+            if (it == g_ui.end()) return;
+            const SessionUi& ui = it->second;
+            if (static_cast<size_t>(slot) >= ui.items.size()) return;
+            index = ui.page_start + static_cast<uint32_t>(slot);
+        }
+        ApplyLocal(session, CoreEngine::Instance().Select(session, index));
     }
     void OnPageRequested(int direction) override {
         if (!g_shown || direction == 0) return;
@@ -340,10 +440,7 @@ struct EngineUi final : CandidateWindow::Delegate {
             std::lock_guard<std::mutex> lock(g_state_mutex);
             SessionUi& ui = g_ui[session];
             ui.chinese = !ui.chinese;
-            ui.items.clear();
-            ui.candidates_up = false;
-            ui.page = 0;
-            ui.selected = 0;
+            ClearCandidates(ui);
             ui.composition.clear();
             chinese = ui.chinese;
             app = ui.app;
@@ -387,6 +484,8 @@ Message HelloReply(const Message& request) {
         const uint32_t page_size = CoreEngine::Instance().page_size();
         for (auto& entry : g_ui) {
             entry.second.page_size = page_size;
+            entry.second.vertical = settings.candidate_vertical != 0;
+            if (entry.second.candidates_up) SlicePage(entry.second);
         }
     }
     ByteWriter writer;
@@ -464,6 +563,7 @@ void HandleMessage(Client* client, const Message& request) {
                 ui.chinese = chinese;
                 ui.page_size =
                     page_size ? page_size : CoreEngine::Instance().page_size();
+                ui.vertical = g_settings.candidate_vertical != 0;
                 g_ui[id] = std::move(ui);
             }
             Message reply = Reply(MsgKind::OpenSessionReply, request);
@@ -499,10 +599,13 @@ void HandleMessage(Client* client, const Message& request) {
                 !reader.Str(&before) || !reader.Str(&after)) {
                 return;
             }
-            // Up/down move the highlighted slot and space commits it; both are
-            // local, the chain never sees them. Left/right are forwarded to the
-            // chain: the parse plugin owns the pinyin caret and moves it.
+            // Up/down move the highlighted slot. Space and a number pick it, which
+            // the engine turns into an absolute candidate index because the
+            // page is cut here, not by the format plugin. Left/right are
+            // forwarded to the chain: the parse plugin owns the pinyin caret.
             bool handled_locally = false;
+            bool pick = false;
+            uint32_t pick_index = 0;
             {
                 std::lock_guard<std::mutex> lock(g_state_mutex);
                 const auto it = g_ui.find(request.session);
@@ -512,6 +615,14 @@ void HandleMessage(Client* client, const Message& request) {
                     const bool list_up =
                         composing && ui.candidates_up && !ui.items.empty() &&
                         !IsVMode(ui.composition);
+                    int digit = 0;
+                    if (event.text.size() == 1 && event.text[0] >= '1' &&
+                        event.text[0] <= '9') {
+                        digit = event.text[0] - '0';
+                    } else if (event.keycode >= VK_NUMPAD1 &&
+                               event.keycode <= VK_NUMPAD9) {
+                        digit = static_cast<int>(event.keycode - VK_NUMPAD1) + 1;
+                    }
                     if ((event.keycode == VK_UP || event.keycode == VK_DOWN) &&
                         list_up) {
                         if (event.keycode == VK_UP && ui.selected > 0) {
@@ -521,14 +632,17 @@ void HandleMessage(Client* client, const Message& request) {
                             ++ui.selected;
                         }
                         handled_locally = true;
-                    } else if (event.keycode == VK_SPACE && list_up &&
-                               ui.selected > 0) {
-                        // The format plugin picks by digit on its own page, so
-                        // replay the pick as the digit key rather than guessing
-                        // an absolute index.
-                        event.keycode = static_cast<uint32_t>(L'1' + ui.selected);
-                        event.text.assign(
-                            1, static_cast<char>('1' + ui.selected));
+                    } else if (event.keycode == VK_SPACE && list_up) {
+                        pick = true;
+                        pick_index = ui.page_start + ui.selected;
+                    } else if (list_up && digit > 0) {
+                        const uint32_t slot = static_cast<uint32_t>(digit) - 1;
+                        if (slot < ui.items.size()) {
+                            pick = true;
+                            pick_index = ui.page_start + slot;
+                        } else {
+                            handled_locally = true;  // no such slot on this page
+                        }
                     } else if (event.keycode == VK_LEFT ||
                                event.keycode == VK_RIGHT) {
                         // Leave the page alone; the chain moves the pinyin
@@ -548,9 +662,10 @@ void HandleMessage(Client* client, const Message& request) {
                 PostUi([session = request.session] { Render(session); });
                 return;
             }
-            const KeyResult result = CoreEngine::Instance().Key(
-                request.session, event, before, after,
-                (request.flags & 1u) != 0);
+            const KeyResult result =
+                pick ? CoreEngine::Instance().Select(request.session, pick_index)
+                     : CoreEngine::Instance().Key(request.session, event, before,
+                                                  after, (request.flags & 1u) != 0);
             const std::vector<UiCommand> host = ApplyCommands(request.session, result.commands);
             Message reply = Reply(MsgKind::KeyReply, request);
             reply.flags = result.handled ? 1 : 0;
@@ -646,10 +761,7 @@ void HandleMessage(Client* client, const Message& request) {
                 if (show) ui.caret = caret;
                 // The address owns the strip; a list the chain left up (or a
                 // stale batch that arrives meanwhile) must not survive it.
-                ui.items.clear();
-                ui.candidates_up = false;
-                ui.page = 0;
-                ui.selected = 0;
+                ClearCandidates(ui);
             }
             PostUi([session = request.session] { Render(session); });
             return;
@@ -684,9 +796,7 @@ void HandleMessage(Client* client, const Message& request) {
                 if (it == g_ui.end()) return;
                 it->second.chinese = chinese;
                 it->second.caret = caret;
-                it->second.items.clear();
-                it->second.candidates_up = false;
-                it->second.page = 0;
+                ClearCandidates(it->second);
             }
             PostUi([session = request.session] { Render(session, true); });
             return;

@@ -59,7 +59,9 @@ struct EngineConfig {
     std::wstring resources_dir;  // contains schemes/ (bundled packages)
     std::wstring data_dir;       // writable per-user directory
     std::string chain = "pinyin.cbor";
-    uint32_t page_size = 6;
+    // Reference count of two-character words in one row; the engine cuts the
+    // visible page by length, so the actual candidate count varies.
+    uint32_t page_size = 9;
     // Candidate ceiling handed to the chain (frame.context max_candidates).
     // While composing we only build/ship `prefetch_budget` candidates, which
     // makes each keystroke cheap regardless of how many the dictionary could

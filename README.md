@@ -10,7 +10,8 @@ Windows 平台的拼音输入法：输入法内核直接复用 `pime-core`（WAM
   由插件链（`keymap` / `parse` / `translate` / `rank` / `format`）拼装。
 - 候选条 / 模式气泡：单窗口分层窗口（`WS_EX_LAYERED` + `UpdateLayeredWindow`），
   Direct2D + DirectWrite 绘制，支持高 DPI、浅色/深色、悬停、鼠标点选；
-  候选条可横排或竖排，字号分小 / 中 / 大三档。
+  候选条可横排或竖排，字号分小 / 中 / 大三档；每页的候选个数按这一行的
+  大致总长度切分（九个二字词为准），不是固定几个。
 - Shift 轻按切换中英文并弹出 `中` / `英` 气泡；PageUp/PageDown、上下键、
   `-` / `=`（含数字键盘）翻页；左右键在候选条上移动选中项（高亮显示），
   空格上屏选中项；数字键、鼠标也可选词。

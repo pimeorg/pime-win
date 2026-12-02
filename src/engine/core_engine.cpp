@@ -171,7 +171,7 @@ struct CoreEngine::Impl {
     // edit from a no-op without rebuilding the generation.
     std::vector<uint8_t> active_chain_bytes;
     // Effective values owned by the plugins (read from the active generation).
-    uint32_t page_size = 6;
+    uint32_t page_size = 9;
     bool default_chinese = true;
     SessionId next_session = 1;
     std::unordered_map<SessionId, std::unique_ptr<Session>> sessions;
@@ -665,7 +665,12 @@ SessionId CoreEngine::OpenSession(HWND notify, const std::wstring& app,
         context.input_type = PIME_INPUT_KEYBOARD;
         context.locale = locale;
         context.locale_len = static_cast<uint32_t>(std::strlen(locale));
-        context.page_size = page_size ? page_size : impl_->config.page_size;
+        // The engine cuts the visible page by length, so ask the format plugin
+        // for the whole batch (the chain still caps it at the per-key
+        // candidate budget). The plugin's declared page size is read
+        // separately and used as the row's two-character-word reference.
+        context.page_size =
+            page_size ? page_size : impl_->config.candidate_budget;
         context.host_caps = host_caps;
         context.max_candidates = 0;
         pime_core_context(session, &context);
@@ -881,7 +886,9 @@ void CoreEngine::UpdateContext(SessionId id, const std::wstring& app,
         context.input_type = PIME_INPUT_KEYBOARD;
         context.locale = locale;
         context.locale_len = static_cast<uint32_t>(std::strlen(locale));
-        context.page_size = impl_->config.page_size;
+        // Same as OpenSession: the engine pages by length itself, so the
+        // plugin must hand over the whole batch.
+        context.page_size = impl_->config.candidate_budget;
         context.host_caps = host_caps;
         context.max_candidates = 0;
         pime_core_context(session->session, &context);

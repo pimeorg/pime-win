@@ -23,6 +23,7 @@ constexpr float kShadowMargin = 12.0f;
 constexpr float kChipWidth = 32.0f;
 constexpr float kChipHeight = 26.0f;
 constexpr float kArrowWidth = 22.0f;
+constexpr float kItemGap = 2.0f;
 // A URL strip stops growing here; longer addresses show their tail.
 constexpr float kMaxUrlWidth = 560.0f;
 
@@ -370,6 +371,8 @@ void CandidateWindow::LayoutCandidates() {
             }
         }
     } else {
+        // One row: the page the engine hands over is already cut to the
+        // length budget, so the strip just lays it out left to right.
         const float bottom = top + row;
         float x = kShadowMargin + 8.0f;
         for (const auto& item : raw_items_) {
@@ -378,7 +381,7 @@ void CandidateWindow::LayoutCandidates() {
             box.rect = D2D1::RectF(x, top + 3.0f, x + width, bottom - 3.0f);
             box.item = item;
             items_.push_back(std::move(box));
-            x += width + 2.0f;
+            x += width + kItemGap;
         }
         if (!raw_items_.empty()) {
             x += 4.0f;
