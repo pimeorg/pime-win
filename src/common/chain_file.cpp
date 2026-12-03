@@ -10,6 +10,7 @@
 #include <utility>
 
 #include <pime/manifest.h>
+#include <pime/settings.h>
 
 #include "common/win_util.h"
 
@@ -361,60 +362,65 @@ std::vector<std::string> SplitFlow(std::string_view body) {
     return parts;
 }
 
-bool ReadTextArray(Cursor* c, std::vector<std::string>* out) {
-    uint8_t major = 0;
-    uint64_t count = 0;
-    if (!c->Head(&major, &count) || major != 4) return false;
-    for (uint64_t i = 0; i < count; ++i) {
-        std::string text;
-        if (!c->Text(&text)) return false;
-        out->push_back(std::move(text));
+const char* SettingTypeName(uint32_t type) {
+    switch (type) {
+        case PIME_SETTING_INT:
+            return "int";
+        case PIME_SETTING_ENUM:
+            return "enum";
+        case PIME_SETTING_STRING:
+            return "string";
+        case PIME_SETTING_SECRET:
+            return "secret";
+        default:
+            return "bool";
     }
-    return true;
 }
 
-bool ReadManifestSetting(Cursor* c, PluginSettingSpec* spec) {
-    uint8_t major = 0;
-    uint64_t fields = 0;
-    if (!c->Head(&major, &fields) || major != 5) return false;
-    for (uint64_t f = 0; f < fields; ++f) {
-        std::string key;
-        if (!c->Text(&key)) return false;
-        if (key == "key") {
-            if (!c->Text(&spec->key)) return false;
-        } else if (key == "type") {
-            if (!c->Text(&spec->type)) return false;
-        } else if (key == "default") {
-            ChainValue value;
-            if (c->Scalar(&value)) {
-                spec->def = value;
-                spec->has_default = true;
-            }
-        } else if (key == "min" || key == "max" || key == "order") {
-            ChainValue value;
-            if (!c->Scalar(&value)) return false;
-            if (key == "min") {
-                spec->min = value.integer;
-            } else if (key == "max") {
-                spec->max = value.integer;
-            } else {
-                spec->order = value.integer;
-            }
-        } else if (key == "values") {
-            if (!ReadTextArray(c, &spec->values)) return false;
-        } else if (key == "value_labels") {
-            if (!ReadTextArray(c, &spec->value_labels)) return false;
-        } else if (key == "label") {
-            if (!c->Text(&spec->label)) return false;
-        } else if (key == "description") {
-            if (!c->Text(&spec->description)) return false;
-        } else if (key == "scope") {
-            if (!c->Text(&spec->scope)) return false;
-        } else if (!c->Skip(0)) {
-            return false;
-        }
+ChainValue ChainValueFrom(const pime_setting_value& value) {
+    ChainValue out;
+    if (value.type == PIME_SETTING_BOOL) {
+        out.kind = ChainValue::Kind::Bool;
+        out.boolean = value.boolean != 0;
+    } else if (value.type == PIME_SETTING_INT) {
+        out.kind = ChainValue::Kind::Int;
+        out.integer = value.integer;
+    } else {
+        out.kind = ChainValue::Kind::Text;
+        out.text.assign(value.text ? value.text : "", value.text_len);
     }
-    return !spec->key.empty();
+    return out;
+}
+
+std::vector<std::string> TextList(const pime_text* items, uint32_t count) {
+    std::vector<std::string> out;
+    out.reserve(count);
+    for (uint32_t i = 0; i < count; ++i)
+        out.emplace_back(items[i].text ? items[i].text : "", items[i].text_len);
+    return out;
+}
+
+// pime_manifest_settings hands each declared setting back as a descriptor; copy
+// the fields the settings UI needs into its own PluginSettingSpec, so the host
+// never decodes the schema CBOR itself.
+void CaptureManifestSetting(void* ud, const pime_setting_desc* desc) {
+    auto* meta = static_cast<PluginMeta*>(ud);
+    PluginSettingSpec spec;
+    spec.key.assign(desc->key ? desc->key : "", desc->key_len);
+    spec.type = SettingTypeName(desc->type);
+    spec.scope =
+        desc->scope == PIME_SETTING_SCOPE_GENERAL ? "general" : "advanced";
+    spec.order = desc->order;
+    spec.min = desc->min_value;
+    spec.max = desc->max_value;
+    spec.values = TextList(desc->values, desc->value_count);
+    spec.value_labels = TextList(desc->value_labels, desc->value_label_count);
+    spec.label.assign(desc->label ? desc->label : "", desc->label_len);
+    spec.description.assign(desc->description ? desc->description : "",
+                            desc->description_len);
+    spec.has_default = desc->has_default != 0;
+    if (spec.has_default) spec.def = ChainValueFrom(desc->default_value);
+    meta->settings.push_back(std::move(spec));
 }
 
 // pime_manifest_describe emits a flat CBOR map; this reads it back into the
@@ -445,14 +451,9 @@ bool ParseManifestCbor(const std::vector<uint8_t>& bytes, PluginMeta* meta) {
                 return false;
             }
         } else if (key == "settings") {
-            uint8_t array_major = 0;
-            uint64_t count = 0;
-            if (!c.Head(&array_major, &count) || array_major != 4) return false;
-            for (uint64_t i = 0; i < count; ++i) {
-                PluginSettingSpec spec;
-                if (!ReadManifestSetting(&c, &spec)) return false;
-                meta->settings.push_back(std::move(spec));
-            }
+            // Settings are read separately via pime_manifest_settings; skip the
+            // CBOR copy that pime_manifest_describe still includes.
+            if (!c.Skip(0)) return false;
         } else if (!c.Skip(0)) {
             return false;
         }
@@ -699,6 +700,13 @@ bool ReadPluginManifest(const std::wstring& path, PluginMeta* out,
     if (!ParseManifestCbor(encoded, &meta) || meta.id.empty() ||
         meta.role.empty()) {
         if (error) *error = "manifest lacks id or role";
+        return false;
+    }
+    status = pime_manifest_settings(file.data(),
+                                   static_cast<uint32_t>(file.size()),
+                                   &CaptureManifestSetting, &meta);
+    if (status != PIME_OK) {
+        if (error) *error = "cannot parse manifest settings";
         return false;
     }
     *out = std::move(meta);
