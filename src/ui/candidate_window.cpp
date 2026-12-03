@@ -556,19 +556,13 @@ void CandidateWindow::Paint() {
     brush->SetColor(palette.border);
     target_->DrawRoundedRectangle(card, brush.Get(), 1.0f);
 
-    // Mode chip (badge only).
+    // Mode chip (badge only). Both modes use the accent fill so the 中/英
+    // badge always reads as the same chip.
     if (badge_) {
         D2D1_ROUNDED_RECT chip =
             D2D1::RoundedRect(chip_rect_, 7.0f, 7.0f);
-        if (chinese_) {
-            brush->SetColor(palette.accent);
-            target_->FillRoundedRectangle(chip, brush.Get());
-        } else {
-            brush->SetColor(palette.hover);
-            target_->FillRoundedRectangle(chip, brush.Get());
-            brush->SetColor(palette.border);
-            target_->DrawRoundedRectangle(chip, brush.Get(), 1.0f);
-        }
+        brush->SetColor(palette.accent);
+        target_->FillRoundedRectangle(chip, brush.Get());
     }
 
     auto draw_text = [&](const std::wstring& text, IDWriteTextFormat* format,
@@ -587,7 +581,7 @@ void CandidateWindow::Paint() {
 
     if (badge_) {
         draw_text(chinese_ ? L"中" : L"英", chip_format_.Get(), chip_rect_,
-                  chinese_ ? palette.accent_text : palette.accent);
+                  palette.accent_text);
     }
 
     for (size_t i = 0; i < items_.size(); ++i) {
