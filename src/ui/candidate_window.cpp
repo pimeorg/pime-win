@@ -45,7 +45,8 @@ Palette PaletteFor(bool dark) {
         p.text = D2D1::ColorF(0xF2F2F5);
         p.secondary = D2D1::ColorF(0xA0A0A8);
         p.accent = D2D1::ColorF(0x4C8DFF);
-        p.accent_text = D2D1::ColorF(0x101216);
+        // The mode badge is always white on the accent fill, in both themes.
+        p.accent_text = D2D1::ColorF(0xFFFFFF);
         p.hover = D2D1::ColorF(0xFFFFFF, 0.08f);
     } else {
         p.card = D2D1::ColorF(0xFEFEFF);
