@@ -31,6 +31,12 @@ namespace {
 
 constexpr UINT kEngineUiMessage = WM_APP + 0x52;
 constexpr UINT kEngineQuitMessage = WM_APP + 0x53;
+// The clipboard hotkey. The shell's own Win+V handler must be disabled first
+// (Explorer Advanced\DisabledHotkeys = V, then restart Explorer); otherwise
+// RegisterHotKey fails with ERROR_HOTKEY_ALREADY_REGISTERED.
+constexpr int kClipboardHotkeyId = 0x5043;
+constexpr UINT kClipboardHotkeyMods = MOD_WIN;
+constexpr UINT kClipboardHotkeyVk = 'V';
 
 struct Client {
     HANDLE pipe = INVALID_HANDLE_VALUE;
@@ -47,6 +53,9 @@ struct SessionUi {
     uint32_t page_size = 9;
     bool vertical = false;  // vertical lists keep the count cap: one per row
     bool candidates_up = false;
+    // The clipboard list has no composition, so the engine treats digits,
+    // arrows, space and Enter as picks/paging even though composition is empty.
+    bool clipboard_mode = false;
     uint32_t selected = 0;     // slot space commits; moved with up/down
     std::string composition;   // UTF-8 preedit, also tells v-mode apart
     // The chain hands over the whole batch; a page is cut from it by the
@@ -84,6 +93,12 @@ Settings g_settings;
 HWND g_wake = nullptr;
 CandidateWindow g_window;
 SessionId g_shown = 0;  // session whose strip is up; UI thread only
+// The session the user is typing into. The clipboard hotkey is global, so it
+// needs a target; Focus(true) sets it and Focus(false) clears it.
+SessionId g_active_session = 0;
+// A session with no TSF owner used only to record clipboard updates through
+// the chain (the plugin keeps the history in its store, which is core-wide).
+SessionId g_clipboard_session = 0;
 
 Settings CurrentSettings() {
     std::lock_guard<std::mutex> lock(g_state_mutex);
@@ -260,6 +275,19 @@ void PushModeChanged(SessionId session, bool chinese) {
     SendTo(owner, message);
 }
 
+// Tells the shell whether the clipboard list is up. The shell has no
+// composition in this mode but must still claim digits, arrows, space and
+// Enter, and Enter must not take the empty-composition commit path.
+void PushClipboardMode(SessionId session, bool up) {
+    Client* owner = OwnerOf(session);
+    if (!owner) return;
+    Message message;
+    message.kind = MsgKind::ClipboardMode;
+    message.session = session;
+    message.flags = up ? 1 : 0;
+    SendTo(owner, message);
+}
+
 // Consumes the strip-driving commands, records what the window should show,
 // and returns the commands the host must still apply. Any thread.
 std::vector<UiCommand> ApplyCommands(SessionId session, const std::vector<UiCommand>& commands) {
@@ -305,11 +333,13 @@ std::vector<UiCommand> ApplyCommands(SessionId session, const std::vector<UiComm
     for (const UiCommand& command : host) {
         if (command.kind == UiKind::Commit) committed = true;
     }
+    bool clipboard_closed = false;
     {
         std::lock_guard<std::mutex> lock(g_state_mutex);
         const auto it = g_ui.find(session);
         if (it == g_ui.end()) return host;
         SessionUi& ui = it->second;
+        const bool clipboard_was = ui.clipboard_mode;
         if (composition_changed) ui.composition = std::move(composition);
         // Commit and hide end the strip even when the same batch also carries
         // fresh candidates: pime-core emits a commit followed by a candidates
@@ -323,6 +353,10 @@ std::vector<UiCommand> ApplyCommands(SessionId session, const std::vector<UiComm
         if (committed || hide || !show || items.empty() ||
             (ui.suppress_prediction && ui.composition.empty())) {
             ClearCandidates(ui);
+            if (clipboard_was) {
+                ui.clipboard_mode = false;
+                clipboard_closed = true;
+            }
         } else {
             ui.all_items = std::move(items);
             ui.show_labels =
@@ -330,10 +364,18 @@ std::vector<UiCommand> ApplyCommands(SessionId session, const std::vector<UiComm
             ui.candidates_up = true;
             ui.selected = 0;
             ui.suppress_prediction = false;
+            // A composition starting while the clipboard list was up means
+            // the user typed: the list is no longer the active mode, even
+            // though this batch carries the new pinyin candidates.
+            if (clipboard_was && composition_changed) {
+                ui.clipboard_mode = false;
+                clipboard_closed = true;
+            }
             SlicePage(ui);
         }
         if (committed) ui.suppress_prediction = true;
     }
+    if (clipboard_closed) PushClipboardMode(session, false);
     return host;
 }
 
@@ -343,6 +385,7 @@ void HideStrip(SessionId session) {
         const auto it = g_ui.find(session);
         if (it != g_ui.end()) {
             ClearCandidates(it->second);
+            it->second.clipboard_mode = false;
             it->second.composition.clear();
             it->second.url_mode = false;
             it->second.url_text.clear();
@@ -398,7 +441,8 @@ void Render(SessionId session, bool badge = false) {
         return;
     }
     const int selected =
-        ui.composition.empty() || IsVMode(ui.composition)
+        (ui.composition.empty() && !ui.clipboard_mode) ||
+                IsVMode(ui.composition)
             ? -1
             : static_cast<int>(ui.selected);
     g_window.ShowCandidates(ui.items, static_cast<int>(ui.page), ui.page > 0,
@@ -411,6 +455,102 @@ void Render(SessionId session, bool badge = false) {
 void ApplyLocal(SessionId session, const KeyResult& result) {
     PushHostCommands(session, ApplyCommands(session, result.commands));
     Render(session);
+}
+
+// Reads the clipboard's Unicode text. OpenClipboard can be held briefly by
+// the process that just wrote it, so retry a few times before giving up.
+bool ReadClipboardText(std::string* out) {
+    bool opened = false;
+    for (int attempt = 0; attempt < 3 && !opened; ++attempt) {
+        opened = OpenClipboard(g_wake) != FALSE;
+        if (!opened) Sleep(10);
+    }
+    if (!opened) return false;
+    bool ok = false;
+    if (HANDLE data = GetClipboardData(CF_UNICODETEXT)) {
+        if (const auto* text = static_cast<const wchar_t*>(GlobalLock(data))) {
+            size_t len = 0;
+            while (len < 65536 && text[len]) ++len;
+            *out = ToUtf8(std::wstring(text, len));
+            ok = true;
+            GlobalUnlock(data);
+        }
+    }
+    CloseClipboard();
+    return ok;
+}
+
+// Forwards a clipboard change to the hidden session. The plugin keeps the
+// history in its store, which every session of the chain shares.
+void OnClipboardUpdate() {
+    SessionId session = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        session = g_clipboard_session;
+    }
+    if (!session) return;
+    std::string text;
+    if (!ReadClipboardText(&text) || text.empty()) return;
+    CoreEngine::Instance().Clipboard(session, PIME_CLIPBOARD_UPDATE, text);
+}
+
+// The user pressed the clipboard hotkey: run the OPEN event on the session
+// they are typing into and show whatever the chain returns.
+void OpenClipboardList() {
+    SessionId session = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        session = g_active_session;
+        const auto it = g_ui.find(session);
+        // Never open the list on top of a live composition: the keys that
+        // follow belong to the pinyin buffer.
+        if (it == g_ui.end() || !it->second.composition.empty()) {
+            WriteLog(LogLevel::Info, "clipboard",
+                     "open ignored active=" + std::to_string(session) +
+                         (it == g_ui.end() ? " (no session)"
+                                           : " (composing)"));
+            return;
+        }
+        it->second.clipboard_mode = true;
+        it->second.selected = 0;
+    }
+    const KeyResult result = CoreEngine::Instance().Clipboard(
+        session, PIME_CLIPBOARD_OPEN, std::string());
+    PushHostCommands(session, ApplyCommands(session, result.commands));
+    bool up = false;
+    {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        const auto it = g_ui.find(session);
+        up = it != g_ui.end() && it->second.clipboard_mode &&
+             it->second.candidates_up && !it->second.items.empty();
+    }
+    if (!up) {
+        WriteLog(LogLevel::Info, "clipboard", "open empty");
+        return;
+    }
+    WriteLog(LogLevel::Info, "clipboard",
+             "open session=" + std::to_string(session));
+    PushClipboardMode(session, true);
+    Render(session);
+}
+
+void CloseClipboardList(SessionId session) {
+    bool was_up = false;
+    {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        const auto it = g_ui.find(session);
+        if (it != g_ui.end() && it->second.clipboard_mode) {
+            it->second.clipboard_mode = false;
+            ClearCandidates(it->second);
+            was_up = true;
+        }
+    }
+    if (!was_up) return;
+    WriteLog(LogLevel::Info, "clipboard",
+             "close session=" + std::to_string(session));
+    CoreEngine::Instance().Clipboard(session, PIME_CLIPBOARD_CLOSE, std::string());
+    PushClipboardMode(session, false);
+    PostUi([session] { Render(session); });
 }
 
 struct EngineUi final : CandidateWindow::Delegate {
@@ -451,6 +591,7 @@ struct EngineUi final : CandidateWindow::Delegate {
             SessionUi& ui = g_ui[session];
             ui.chinese = !ui.chinese;
             ClearCandidates(ui);
+            ui.clipboard_mode = false;
             ui.composition.clear();
             chinese = ui.chinese;
             app = ui.app;
@@ -534,8 +675,18 @@ LRESULT CALLBACK WakeProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
         DrainUi();
         return 0;
     }
+    if (msg == WM_HOTKEY && static_cast<int>(wparam) == kClipboardHotkeyId) {
+        OpenClipboardList();
+        return 0;
+    }
+    if (msg == WM_CLIPBOARDUPDATE) {
+        OnClipboardUpdate();
+        return 0;
+    }
     if (msg == kEngineQuitMessage) {
         WriteLog(LogLevel::Info, "engine", "shutting down for update");
+        UnregisterHotKey(hwnd, kClipboardHotkeyId);
+        RemoveClipboardFormatListener(hwnd);
         g_window.Hide();
         g_shown = 0;
         PostQuitMessage(0);
@@ -590,6 +741,8 @@ void HandleMessage(Client* client, const Message& request) {
                 std::lock_guard<std::mutex> lock(g_state_mutex);
                 g_session_owner.erase(request.session);
                 g_ui.erase(request.session);
+                if (g_active_session == request.session) g_active_session = 0;
+                if (g_clipboard_session == request.session) g_clipboard_session = 0;
             }
             CoreEngine::Instance().CloseSession(request.session);
             PostUi([session = request.session] {
@@ -622,13 +775,17 @@ void HandleMessage(Client* client, const Message& request) {
             uint32_t old_start = 0;
             {
                 std::lock_guard<std::mutex> lock(g_state_mutex);
+                g_active_session = request.session;
                 const auto it = g_ui.find(request.session);
                 if (it != g_ui.end()) {
                     SessionUi& ui = it->second;
                     const bool composing = !ui.composition.empty();
                     const bool v_mode = composing && IsVMode(ui.composition);
-                    const bool list_up = composing && ui.candidates_up &&
-                                         !ui.items.empty() && !v_mode;
+                    // A clipboard list behaves like a composition for paging
+                    // and picking, even though the preedit is empty.
+                    const bool list_up = (composing || ui.clipboard_mode) &&
+                                         ui.candidates_up && !ui.items.empty() &&
+                                         !v_mode;
                     old_start = ui.page_start;
                     int digit = 0;
                     if (event.text.size() == 1 && event.text[0] >= '1' &&
@@ -655,6 +812,13 @@ void HandleMessage(Client* client, const Message& request) {
                         } else {
                             handled_locally = true;  // first slot, first page
                         }
+                    } else if (event.keycode == VK_RETURN && ui.clipboard_mode &&
+                               list_up) {
+                        // Enter picks the highlighted clipboard entry; the
+                        // shell forwards it here instead of committing an
+                        // empty composition.
+                        pick = true;
+                        pick_index = ui.page_start + ui.selected;
                     } else if (event.keycode == VK_SPACE && list_up) {
                         pick = true;
                         pick_index = ui.page_start + ui.selected;
@@ -693,6 +857,10 @@ void HandleMessage(Client* client, const Message& request) {
                 SendTo(client, reply);
                 PostUi([session = request.session] { Render(session); });
                 return;
+            }
+            if (pick) {
+                WriteLog(LogLevel::Info, "clipboard",
+                         "pick index=" + std::to_string(pick_index));
             }
             KeyEvent page_event;
             page_event.keycode = page_step > 0 ? VK_NEXT : VK_PRIOR;
@@ -758,18 +926,34 @@ void HandleMessage(Client* client, const Message& request) {
             return;
         }
         case MsgKind::Focus: {
-            CoreEngine::Instance().Focus(request.session, request.flags != 0);
+            const bool focused = request.flags != 0;
+            CoreEngine::Instance().Focus(request.session, focused);
+            {
+                std::lock_guard<std::mutex> lock(g_state_mutex);
+                if (focused) {
+                    g_active_session = request.session;
+                } else if (g_active_session == request.session) {
+                    g_active_session = 0;
+                }
+            }
+            // A global hotkey must not leave the list floating over an app
+            // that no longer owns the input focus.
+            if (!focused) CloseClipboardList(request.session);
             return;
         }
         case MsgKind::Reset: {
             CoreEngine::Instance().Reset(request.session);
             // The chain dropped its buffer, so no preedit is left to select in.
-            std::lock_guard<std::mutex> lock(g_state_mutex);
-            const auto it = g_ui.find(request.session);
-            if (it != g_ui.end()) {
-                it->second.selected = 0;
-                it->second.composition.clear();
+            {
+                std::lock_guard<std::mutex> lock(g_state_mutex);
+                const auto it = g_ui.find(request.session);
+                if (it != g_ui.end()) {
+                    it->second.selected = 0;
+                    it->second.composition.clear();
+                    it->second.clipboard_mode = false;
+                }
             }
+            PushClipboardMode(request.session, false);
             return;
         }
         case MsgKind::UpdateContext: {
@@ -1022,6 +1206,27 @@ void RunServer() {
     RegisterClassExW(&wc);
     g_wake = CreateWindowExW(0, L"PimeEngineWake", L"", 0, 0, 0, 0, 0, HWND_MESSAGE,
                              nullptr, wc.hInstance, nullptr);
+
+    // Clipboard: the engine owns the platform side (read text, watch changes,
+    // Win+V); the chain's plugin keeps the history and builds the list. The
+    // hidden session has no TSF owner; its only job is running UPDATE events.
+    if (!AddClipboardFormatListener(g_wake)) {
+        WriteLog(LogLevel::Warn, "engine",
+                 "AddClipboardFormatListener failed err=" +
+                     std::to_string(GetLastError()));
+    }
+    if (RegisterHotKey(g_wake, kClipboardHotkeyId, kClipboardHotkeyMods,
+                       kClipboardHotkeyVk)) {
+        WriteLog(LogLevel::Info, "engine", "clipboard hotkey Win+V registered");
+    } else {
+        WriteLog(LogLevel::Warn, "engine",
+                 "clipboard hotkey Win+V unavailable err=" +
+                     std::to_string(GetLastError()) +
+                     "; set Explorer Advanced\\DisabledHotkeys=V and restart "
+                     "Explorer (pime.exe --clipboard-hotkey)");
+    }
+    g_clipboard_session = CoreEngine::Instance().OpenSession(
+        g_wake, L"pime-clipboard", 0, 0, 0);
 
     // The strip lives here now, not in the host: replacing this process is
     // what makes the candidate window hot-updatable.

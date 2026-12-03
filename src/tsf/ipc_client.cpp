@@ -191,7 +191,9 @@ Settings IpcClient::settings() const {
 void IpcClient::ReadLoop() {
     Message message;
     while (ReadMessage(pipe_, &message)) {
-        if (message.kind == MsgKind::UiCommands || message.kind == MsgKind::ModeChanged) {
+        if (message.kind == MsgKind::UiCommands ||
+            message.kind == MsgKind::ModeChanged ||
+            message.kind == MsgKind::ClipboardMode) {
             DispatchPush(message);
             continue;
         }
@@ -265,6 +267,8 @@ void IpcClient::DispatchPush(const Message& message) {
         if (it == remote_to_local_.end()) return;
         if (message.kind == MsgKind::ModeChanged) {
             mode_pending_[it->second] = message.flags != 0;
+        } else if (message.kind == MsgKind::ClipboardMode) {
+            clipboard_pending_[it->second] = message.flags != 0;
         } else {
             std::vector<UiCommand> commands;
             ByteReader reader(message.payload.data(), message.payload.size());
@@ -341,6 +345,7 @@ void IpcClient::CloseSession(SessionId session) {
     remote_to_local_.erase(it->second.remote);
     pending_.erase(session);
     mode_pending_.erase(session);
+    clipboard_pending_.erase(session);
     sessions_.erase(it);
 }
 
@@ -416,6 +421,15 @@ bool IpcClient::TakeModeChange(SessionId session, bool* chinese) {
     if (it == mode_pending_.end()) return false;
     *chinese = it->second;
     mode_pending_.erase(it);
+    return true;
+}
+
+bool IpcClient::TakeClipboardMode(SessionId session, bool* up) {
+    std::lock_guard<std::mutex> lock(sessions_mutex_);
+    const auto it = clipboard_pending_.find(session);
+    if (it == clipboard_pending_.end()) return false;
+    *up = it->second;
+    clipboard_pending_.erase(it);
     return true;
 }
 

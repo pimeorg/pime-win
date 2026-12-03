@@ -47,6 +47,7 @@ enum class MsgKind : uint32_t {
     UserDictReply = 21,
     Surrounding = 22,     // shell -> engine: text around the caret
     UrlMode = 23,         // shell -> engine: address held in the strip
+    ClipboardMode = 24,   // engine -> shell: clipboard list is up (flags=1)
 };
 
 enum class UserDictOp : uint32_t {

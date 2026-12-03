@@ -123,6 +123,20 @@ void ShowResult(HWND owner, const std::wstring& text, bool success) {
                 MB_OK | (success ? MB_ICONINFORMATION : MB_ICONERROR));
 }
 
+// Win+V belongs to Explorer while clipboard history is on. Adding V to the
+// Explorer hotkey blacklist frees the combination for RegisterHotKey; the
+// change takes effect when Explorer restarts (the engine registers it then).
+bool EnableClipboardHotkey() {
+    using namespace pimewin;
+    constexpr wchar_t kAdvanced[] =
+        L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Advanced";
+    std::wstring disabled =
+        RegistryGetString(HKEY_CURRENT_USER, kAdvanced, L"DisabledHotkeys", L"");
+    if (disabled.find_first_of(L"Vv") == std::wstring::npos) disabled += L"V";
+    return RegistrySetString(HKEY_CURRENT_USER, kAdvanced, L"DisabledHotkeys",
+                             disabled);
+}
+
 // input.dll ignores a profile that the calling process registered itself, so
 // the input-list update runs in a second, short-lived copy of this process.
 bool SyncInputListInFreshProcess() {
@@ -155,6 +169,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     const bool quiet = argv && WantsFlag(argc, argv, L"--quiet");
     const bool sync_input_list =
         argv && WantsFlag(argc, argv, L"--sync-input-list");
+    const bool clipboard_hotkey =
+        argv && WantsFlag(argc, argv, L"--clipboard-hotkey");
     const bool demo = argv && WantsFlag(argc, argv, L"--demo");
     const bool pime = argv && WantsFlag(argc, argv, L"--pime");
     // The GUI exe has no console of its own; attach to the caller's so the
@@ -162,7 +178,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     const bool keys = argv && WantsFlag(argc, argv, L"--keys");
     const bool dict = argv && WantsFlag(argc, argv, L"--dict");
     const bool dict_clear = argv && WantsFlag(argc, argv, L"--dict-clear");
-    if (keys || dict || dict_clear) {
+    const bool clipboard = argv && WantsFlag(argc, argv, L"--clipboard");
+    if (keys || dict || dict_clear || clipboard) {
         // A GUI subsystem process usually inherits the caller's stdout (pipe
         // or console), which keeps output capturable; only attach a console
         // when launched without any standard handle.
@@ -183,6 +200,20 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         const int result = pimewin::AddToUserInputList() ? 0 : 1;
         if (argv) LocalFree(argv);
         return result;
+    }
+
+    if (clipboard_hotkey) {
+        const bool ok = EnableClipboardHotkey();
+        if (!quiet) {
+            ShowResult(nullptr,
+                       ok ? L"已关闭资源管理器的 Win+V。重启资源管理器"
+                            L"（任务管理器 → Windows 资源管理器 → 重新启动）"
+                            L"后，输入法即可接管 Win+V 打开剪贴板历史。"
+                          : L"写入注册表失败，无法释放 Win+V。",
+                       ok);
+        }
+        if (argv) LocalFree(argv);
+        return ok ? 0 : 1;
     }
 
     const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);

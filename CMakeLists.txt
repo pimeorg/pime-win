@@ -37,6 +37,35 @@ endif()
 # compile definitions do not leak into the rest of the project.
 add_subdirectory(cmake/wamr)
 
+# Lua 5.4 for Lua plugins (pime-clipboard, the learn/service Lua plugins).
+# Built from the copy vendored for pime-android; the kernel's Lua host removes
+# io/os/package/debug from the sandbox after luaL_openlibs, so the full
+# standard library is linked here.
+set(PIME_LUA_DIR "${PIME_ANDROID_DIR}/third_party/lua-5.4.8/src")
+if(NOT EXISTS "${PIME_LUA_DIR}/lua.h")
+    message(FATAL_ERROR "Lua 5.4 source not found at ${PIME_LUA_DIR}")
+endif()
+add_library(pime_lua STATIC
+    "${PIME_LUA_DIR}/lapi.c" "${PIME_LUA_DIR}/lauxlib.c"
+    "${PIME_LUA_DIR}/lbaselib.c" "${PIME_LUA_DIR}/lcode.c"
+    "${PIME_LUA_DIR}/lcorolib.c" "${PIME_LUA_DIR}/lctype.c"
+    "${PIME_LUA_DIR}/ldblib.c" "${PIME_LUA_DIR}/ldebug.c"
+    "${PIME_LUA_DIR}/ldo.c" "${PIME_LUA_DIR}/ldump.c"
+    "${PIME_LUA_DIR}/lfunc.c" "${PIME_LUA_DIR}/lgc.c"
+    "${PIME_LUA_DIR}/linit.c" "${PIME_LUA_DIR}/liolib.c"
+    "${PIME_LUA_DIR}/llex.c" "${PIME_LUA_DIR}/lmathlib.c"
+    "${PIME_LUA_DIR}/lmem.c" "${PIME_LUA_DIR}/loadlib.c"
+    "${PIME_LUA_DIR}/lobject.c" "${PIME_LUA_DIR}/lopcodes.c"
+    "${PIME_LUA_DIR}/loslib.c" "${PIME_LUA_DIR}/lparser.c"
+    "${PIME_LUA_DIR}/lstate.c" "${PIME_LUA_DIR}/lstring.c"
+    "${PIME_LUA_DIR}/lstrlib.c" "${PIME_LUA_DIR}/ltable.c"
+    "${PIME_LUA_DIR}/ltablib.c" "${PIME_LUA_DIR}/ltm.c"
+    "${PIME_LUA_DIR}/lundump.c" "${PIME_LUA_DIR}/lutf8lib.c"
+    "${PIME_LUA_DIR}/lvm.c" "${PIME_LUA_DIR}/lzio.c")
+target_include_directories(pime_lua PUBLIC "${PIME_LUA_DIR}")
+target_compile_definitions(pime_lua PRIVATE _CRT_SECURE_NO_WARNINGS)
+set_target_properties(pime_lua PROPERTIES C_STANDARD 99)
+
 # The kernel is linked statically: an in-proc TSF DLL is loaded into arbitrary
 # applications, and DLL search order would not find pime_core.dll next to it.
 set(PIME_BUILD_SHARED OFF CACHE BOOL "" FORCE)
@@ -45,7 +74,9 @@ set(PIME_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
 set(PIME_SANITIZE_ADDRESS OFF CACHE BOOL "" FORCE)
 set(PIME_SANITIZE_UNDEFINED OFF CACHE BOOL "" FORCE)
 set(PIME_BUILD_WASM ON CACHE BOOL "" FORCE)
-set(PIME_BUILD_LUA OFF CACHE BOOL "" FORCE)
+set(PIME_BUILD_LUA ON CACHE BOOL "" FORCE)
+set(PIME_LUA_TARGET pime_lua CACHE STRING "" FORCE)
+set(PIME_LUA_INCLUDE_DIR "${PIME_LUA_DIR}" CACHE PATH "" FORCE)
 set(PIME_WAMR_INCLUDE_DIR "${PIME_WAMR_DIR}/core/iwasm/include" CACHE PATH "" FORCE)
 set(PIME_WAMR_LIBRARY vmlib CACHE STRING "" FORCE)
 # Core's install/export rules assume a shared kernel; the Windows host stages

@@ -110,6 +110,11 @@ public:
                   const std::string& before, const std::string& after,
                   bool literal = false);
     KeyResult Select(SessionId session, uint32_t index);
+    // Clipboard events: the host reads the platform clipboard and the chain's
+    // plugins keep the history and build the list. UPDATE records `text`,
+    // OPEN asks for the candidate list, CLOSE dismisses it.
+    KeyResult Clipboard(SessionId session, uint32_t action,
+                        const std::string& text);
     // Text around the caret, UTF-8. Dispatches a `surrounding` event so the
     // predict plugins can suggest continuations; when no plugin proposes a
     // strip the returned commands hide the prediction-only one.

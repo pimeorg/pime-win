@@ -67,6 +67,10 @@ public:
     bool TakeAsync(SessionId session, std::vector<UiCommand>* out);
     // A mode the engine switched on its own (chip click); cleared on read.
     bool TakeModeChange(SessionId session, bool* chinese);
+    // The engine opened (or closed) the clipboard candidate list; cleared on
+    // read. The host claims keys while it is up, but Enter must reach the
+    // engine instead of committing the (empty) composition.
+    bool TakeClipboardMode(SessionId session, bool* up);
     // Where the composition ends, in the host's physical pixels (the caller
     // de-virtualizes, so the engine never scales). Places the strip.
     void SendCaret(SessionId session, const RECT& caret);
@@ -138,6 +142,7 @@ private:
     std::map<uint64_t, SessionId> remote_to_local_;
     std::map<SessionId, std::vector<UiCommand>> pending_;
     std::map<SessionId, bool> mode_pending_;
+    std::map<SessionId, bool> clipboard_pending_;
     SessionId next_session_ = 1;
     std::wstring version_;
     mutable std::mutex settings_mutex_;

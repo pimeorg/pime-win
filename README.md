@@ -43,6 +43,12 @@ Windows 平台的拼音输入法：输入法内核直接复用 `pime-core`（WAM
   直到空格 / 回车 / 方向键等提交时一次性原样上屏，Esc 放弃，不必先切英文模式。
   `v` 开头的表达式保留 ASCII 运算符，组合中的 `'` 仍作为拼音分隔符
   （`xi'an`）。候选条显示时 `-` / `=` 用于翻页，不再转成全角 `－` / `＝`。
+- 剪贴板历史（Win+V）：宿主监听系统剪贴板并把内容交给方案链，插件
+  `pime-clipboard` 在自己的 KV 里保存最近若干条；按 Win+V 弹出候选条，数字 /
+  空格 / 回车或鼠标选词，Esc 关闭。Win+V 原本由资源管理器占用，先运行一次
+  `pime.exe --clipboard-hotkey`（把 `V` 加进 Explorer 的 `DisabledHotkeys`），
+  再重启资源管理器或注销，引擎才能注册这个热键；引擎日志会记录注册成功或
+  失败。`pime.exe --clipboard` 可在无界面下验证插件链的 UPDATE/OPEN/选词。
 - 安装器把输入法注册为 zh-CN 的键盘 TIP，并自动加入系统输入法列表。
 
 ## 目录
@@ -67,7 +73,7 @@ cmake          构建期拷贝二进制（StageBinary）
 ## 构建
 
 依赖：Visual Studio 2022（MSVC x64）、CMake ≥ 3.25、Ninja；
-同级检出的 `../pime-core`、`../pime-android`（提供 WAMR）和
+同级检出的 `../pime-core`、`../pime-android`（提供 WAMR 与 Lua 5.4）和
 `../pime-public-plugin`（提供方案包）。
 
 先组装方案包（在 plugin 仓库里，需要 Python 3 + PyYAML）：

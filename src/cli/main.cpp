@@ -8,6 +8,7 @@
 // here is a kernel/plugin/chain problem, not a TSF one.
 #include <windows.h>
 
+#include <pime/core.h>
 #include <pime/hal.h>
 
 #include <cstdio>
@@ -129,6 +130,7 @@ struct Options {
     bool commit = false;
     bool dict = false;
     bool dict_clear = false;
+    bool clipboard = false;
 };
 
 Options Parse(int argc, wchar_t** argv) {
@@ -147,11 +149,13 @@ Options Parse(int argc, wchar_t** argv) {
         else if (arg == L"--commit") options.commit = true;
         else if (arg == L"--dict") options.dict = true;
         else if (arg == L"--dict-clear") options.dict_clear = true;
+        else if (arg == L"--clipboard") options.clipboard = true;
         else if (arg == L"--help" || arg == L"-h") {
             Print(L"pime --keys TEXT [--commit] [--res DIR] [--data DIR] "
                   L"[--chain FILE]\n"
                   L"pime --dict [--res DIR] [--data DIR]\n"
-                  L"pime --dict-clear [--res DIR] [--data DIR]\n");
+                  L"pime --dict-clear [--res DIR] [--data DIR]\n"
+                  L"pime --clipboard [--res DIR] [--data DIR]\n");
             ExitProcess(0);
         }
     }
@@ -183,6 +187,31 @@ int Run(const Options& options) {
             return 1;
         }
         Print(L"dict cleared\n");
+        return 0;
+    }
+
+    // Probe the clipboard chain without a TSF host: record two entries, open
+    // the list, pick the second. Useful for Lua plugins, which the native
+    // simulator in pime-public-plugin does not run.
+    if (options.clipboard) {
+        const SessionId session = engine.OpenSession(nullptr, L"pime.exe",
+                                                     PIME_FIELD_TEXT, 0);
+        if (!session) {
+            Print(L"session create failed\n");
+            return 1;
+        }
+        auto show = [&](const wchar_t* tag, const KeyResult& result) {
+            Print(std::wstring(tag) + (result.handled ? L" handled\n" : L" pass\n"));
+            for (const auto& command : result.commands) Print(Describe(command));
+        };
+        show(L"update first",
+             engine.Clipboard(session, PIME_CLIPBOARD_UPDATE, "first"));
+        show(L"update second",
+             engine.Clipboard(session, PIME_CLIPBOARD_UPDATE, "second"));
+        show(L"open", engine.Clipboard(session, PIME_CLIPBOARD_OPEN, std::string()));
+        show(L"select 1", engine.Select(session, 1));
+        engine.CloseSession(session);
+        engine.FlushStore();
         return 0;
     }
 

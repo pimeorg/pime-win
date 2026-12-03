@@ -791,6 +791,38 @@ KeyResult CoreEngine::Select(SessionId id, uint32_t index) {
     return result;
 }
 
+KeyResult CoreEngine::Clipboard(SessionId id, uint32_t action,
+                                const std::string& text) {
+    KeyResult result;
+    if (!impl_ || !impl_->ready) return result;
+    impl_->Run([&] {
+        Session* session = impl_->Find(id);
+        if (!session) return;
+        pime_text content{};
+        content.size = sizeof(content);
+        content.version = PIME_ABI_MAJOR;
+        content.text = text.empty() ? nullptr : text.data();
+        content.text_len = static_cast<uint32_t>(text.size());
+
+        impl_->capture.clear();
+        impl_->capturing = true;
+        const pime_status status =
+            pime_core_clipboard(session->session, action, &content);
+        pime_core_pump(impl_->core);
+        impl_->capturing = false;
+
+        result.handled = status == PIME_OK;
+        result.commands = std::move(impl_->capture);
+        impl_->capture.clear();
+        if (status != PIME_OK) {
+            WriteLog(LogLevel::Warn, "clipboard",
+                     std::string("pime_core_clipboard: ") +
+                         pime_status_string(status));
+        }
+    });
+    return result;
+}
+
 KeyResult CoreEngine::Surrounding(SessionId id, const std::string& before,
                                   const std::string& after) {
     KeyResult result;

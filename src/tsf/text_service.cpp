@@ -549,6 +549,7 @@ public:
         // A half-typed address would be lost with the strip; type it out the
         // way a preedit is committed on focus loss.
         FlushUrl();
+        clipboard_up_ = false;
         if (composition_) CancelComposition();
         if (session_) {
             IpcClient::Instance().HideCandidates(session_);
@@ -598,7 +599,11 @@ public:
         // Enter commits the pinyin as it was typed; Space is the key that
         // picks the first candidate. The chain maps both to the same commit,
         // so handle Enter here and keep it out of the engine.
-        if (vkey == VK_RETURN && (composition_ || candidates_up_)) {
+        // With the clipboard list up there is no composition: Enter picks the
+        // highlighted entry in the engine, it must not commit an empty raw
+        // string here.
+        if (vkey == VK_RETURN &&
+            (composition_ || (candidates_up_ && !clipboard_up_))) {
             const std::wstring text = composition_text_;
             bool committed = false;
             if (context_) {
@@ -796,6 +801,7 @@ public:
         composition_.Reset();
         composition_range_.Reset();
         composition_text_.clear();
+        clipboard_up_ = false;
         if (session_) {
             IpcClient::Instance().HideCandidates(session_);
             IpcClient::Instance().Reset(session_);
@@ -893,9 +899,10 @@ private:
             return false;
         }
         const std::string text = KeyText(vkey, lparam);
-        if (composition_ || candidates_up_) {
-            // While a preedit is up the IME owns every key that can extend,
-            // pick, commit or cancel it, including digits and space.
+        if (composition_ || candidates_up_ || clipboard_up_) {
+            // While a preedit or the clipboard list is up the IME owns every
+            // key that can extend, pick, commit or cancel it, including digits
+            // and space.
             return !text.empty() || IsEditingKey(vkey);
         }
         // Idle: letters start a preedit and Chinese marks are converted; a
@@ -1562,6 +1569,7 @@ private:
         for (const UiCommand& command : commands) {
             switch (command.kind) {
                 case UiKind::Composition: {
+                    clipboard_up_ = false;
                     composition_text = ToWide(command.text);
                     // The engine's cursor is a UTF-8 byte offset; turn it into
                     // a UTF-16 code-unit offset so the caret lands between the
@@ -1575,6 +1583,7 @@ private:
                     break;
                 }
                 case UiKind::Commit:
+                    clipboard_up_ = false;
                     commit_text = ToWide(command.text);
                     commit = true;
                     break;
@@ -1586,6 +1595,7 @@ private:
                     break;
                 case UiKind::HideCandidates:
                     candidates_up_ = false;
+                    clipboard_up_ = false;
                     break;
                 case UiKind::Beep:
                     MessageBeep(MB_OK);
@@ -1749,9 +1759,14 @@ private:
         if (IpcClient::Instance().TakeModeChange(session_, &chinese)) {
             chinese_ = chinese;
             candidates_up_ = false;
+            clipboard_up_ = false;
             if (composition_) CancelComposition();
             SetOpenClose(chinese_);
             UpdateLangBar();
+        }
+        bool clipboard_up = false;
+        if (IpcClient::Instance().TakeClipboardMode(session_, &clipboard_up)) {
+            clipboard_up_ = clipboard_up;
         }
         std::vector<UiCommand> commands;
         if (IpcClient::Instance().TakeAsync(session_, &commands)) {
@@ -1812,6 +1827,9 @@ private:
     // The engine draws the strip; this only remembers whether one is up so
     // ShouldClaim can claim editing keys while candidates are showing.
     bool candidates_up_ = false;
+    // The engine's clipboard list has no composition; it still claims digits,
+    // arrows, space and Enter. Enter is special-cased above so it picks.
+    bool clipboard_up_ = false;
 
     // A URL is being typed after "www." or a scheme: the address lives in the
     // candidate strip until space/enter/navigation commits it.
