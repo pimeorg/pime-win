@@ -99,6 +99,10 @@ SessionId g_active_session = 0;
 // A session with no TSF owner used only to record clipboard updates through
 // the chain (the plugin keeps the history in its store, which is core-wide).
 SessionId g_clipboard_session = 0;
+// UI thread only. Win+V can still belong to Explorer when the engine starts
+// (the user runs --clipboard-hotkey, then restarts Explorer), so focus changes
+// retry the registration until it succeeds.
+bool g_clipboard_hotkey = false;
 
 Settings CurrentSettings() {
     std::lock_guard<std::mutex> lock(g_state_mutex);
@@ -237,6 +241,20 @@ void PostUi(std::function<void()> task) {
         g_ui_tasks.push_back(std::move(task));
     }
     if (g_wake) PostMessageW(g_wake, kEngineUiMessage, 0, 0);
+}
+
+// Retries Win+V on the UI thread. Called when an app gains focus: if Explorer
+// released the combination after the engine started, the next focus picks it
+// up without restarting the engine.
+void EnsureClipboardHotkey() {
+    PostUi([] {
+        if (g_clipboard_hotkey) return;
+        if (RegisterHotKey(g_wake, kClipboardHotkeyId, kClipboardHotkeyMods,
+                           kClipboardHotkeyVk)) {
+            g_clipboard_hotkey = true;
+            WriteLog(LogLevel::Info, "engine", "clipboard hotkey Win+V registered");
+        }
+    });
 }
 
 void SendTo(Client* client, const Message& message) {
@@ -685,7 +703,10 @@ LRESULT CALLBACK WakeProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     }
     if (msg == kEngineQuitMessage) {
         WriteLog(LogLevel::Info, "engine", "shutting down for update");
-        UnregisterHotKey(hwnd, kClipboardHotkeyId);
+        if (g_clipboard_hotkey) {
+            UnregisterHotKey(hwnd, kClipboardHotkeyId);
+            g_clipboard_hotkey = false;
+        }
         RemoveClipboardFormatListener(hwnd);
         g_window.Hide();
         g_shown = 0;
@@ -938,7 +959,11 @@ void HandleMessage(Client* client, const Message& request) {
             }
             // A global hotkey must not leave the list floating over an app
             // that no longer owns the input focus.
-            if (!focused) CloseClipboardList(request.session);
+            if (!focused) {
+                CloseClipboardList(request.session);
+            } else {
+                EnsureClipboardHotkey();
+            }
             return;
         }
         case MsgKind::Reset: {
@@ -1215,15 +1240,16 @@ void RunServer() {
                  "AddClipboardFormatListener failed err=" +
                      std::to_string(GetLastError()));
     }
-    if (RegisterHotKey(g_wake, kClipboardHotkeyId, kClipboardHotkeyMods,
-                       kClipboardHotkeyVk)) {
+    g_clipboard_hotkey =
+        RegisterHotKey(g_wake, kClipboardHotkeyId, kClipboardHotkeyMods,
+                       kClipboardHotkeyVk) != FALSE;
+    if (g_clipboard_hotkey) {
         WriteLog(LogLevel::Info, "engine", "clipboard hotkey Win+V registered");
     } else {
         WriteLog(LogLevel::Warn, "engine",
                  "clipboard hotkey Win+V unavailable err=" +
                      std::to_string(GetLastError()) +
-                     "; set Explorer Advanced\\DisabledHotkeys=V and restart "
-                     "Explorer (pime.exe --clipboard-hotkey)");
+                     "; run pime.exe --clipboard-hotkey and restart Explorer");
     }
     g_clipboard_session = CoreEngine::Instance().OpenSession(
         g_wake, L"pime-clipboard", 0, 0, 0);
