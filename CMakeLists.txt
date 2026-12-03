@@ -180,6 +180,8 @@ add_custom_target(pime_dist ALL
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
             "${CMAKE_CURRENT_SOURCE_DIR}/assets/mode_en.ico"
             "${CMAKE_CURRENT_SOURCE_DIR}/assets/mode_zh.ico"
+            # Profile icon shown for this TIP in the system input flyout.
+            "${CMAKE_CURRENT_SOURCE_DIR}/src/app/pime.ico"
             "${PIME_DIST_DIR}"
     ${PIME_STAGE_SCHEMES}
     COMMAND "${CMAKE_COMMAND}"

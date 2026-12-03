@@ -93,10 +93,18 @@ bool RegisterTextService(const std::wstring& dll_path) {
 
     ComPtr<ITfInputProcessorProfileMgr> manager = ProfileManager();
     if (manager) {
+        // The profile icon is a file beside the DLL. Without one the system
+        // input flyout falls back to the language abbreviation ("简体").
+        const size_t slash = dll_path.find_last_of(L"\\/");
+        const std::wstring icon =
+            PathJoin(slash == std::wstring::npos
+                         ? std::wstring()
+                         : dll_path.substr(0, slash),
+                     L"pime.ico");
         const HRESULT hr = manager->RegisterProfile(
             kClsidTextService, kLangId, kGuidProfile, kProfileDescription,
-            static_cast<ULONG>(std::wcslen(kProfileDescription)), nullptr, 0,
-            0, nullptr, 0, TRUE, 0);
+            static_cast<ULONG>(std::wcslen(kProfileDescription)), icon.c_str(),
+            static_cast<ULONG>(icon.size()), 0, nullptr, 0, TRUE, 0);
         ok = SUCCEEDED(hr) && ok;
     } else {
         ok = false;
