@@ -155,9 +155,10 @@ void ClearCandidates(SessionUi& ui) {
 // Cuts the visible page out of the chain's full batch. A row holds as many
 // candidates as fit in its length budget; the chain's page-size setting is
 // the reference count of two-character words (nine by default), so the count
-// itself is never fixed. Every shown candidate must carry a number, so the
-// row never exceeds the page-size setting (the number-key ceiling), and
-// however long the candidates are it still shows at least four.
+// itself is never fixed. Every shown candidate must carry a selection key, so
+// the row never exceeds the page-size setting (the key ceiling), and however
+// long the candidates are it still shows at least four. v-mode digits are
+// expression characters, so its slots are lettered a-i instead of 1-9.
 void SlicePage(SessionUi& ui) {
     ui.items.clear();
     ui.page_start = 0;
@@ -194,9 +195,11 @@ void SlicePage(SessionUi& ui) {
             ui.items.assign(ui.all_items.begin() + start,
                             ui.all_items.begin() + start + count);
             if (ui.show_labels) {
+                const wchar_t first = IsVMode(ui.composition) ? L'a' : L'1';
                 for (size_t i = 0; i < ui.items.size(); ++i) {
                     ui.items[i].label =
-                        i < 9u ? std::to_wstring(i + 1) : std::wstring();
+                        i < 9u ? std::wstring(1, static_cast<wchar_t>(first + i))
+                               : std::wstring();
                 }
             }
             ui.has_next = !last;
@@ -623,9 +626,9 @@ void HandleMessage(Client* client, const Message& request) {
                 if (it != g_ui.end()) {
                     SessionUi& ui = it->second;
                     const bool composing = !ui.composition.empty();
-                    const bool list_up =
-                        composing && ui.candidates_up && !ui.items.empty() &&
-                        !IsVMode(ui.composition);
+                    const bool v_mode = composing && IsVMode(ui.composition);
+                    const bool list_up = composing && ui.candidates_up &&
+                                         !ui.items.empty() && !v_mode;
                     old_start = ui.page_start;
                     int digit = 0;
                     if (event.text.size() == 1 && event.text[0] >= '1' &&
@@ -662,6 +665,19 @@ void HandleMessage(Client* client, const Message& request) {
                             pick_index = ui.page_start + slot;
                         } else {
                             handled_locally = true;  // no such slot on this page
+                        }
+                    } else if (v_mode && ui.candidates_up && !ui.items.empty() &&
+                               event.text.size() == 1 &&
+                               event.text[0] >= 'a' && event.text[0] <= 'i') {
+                        // v-mode uses digits for the expression, so its slots
+                        // are picked with the letters they are labelled with.
+                        const uint32_t slot =
+                            static_cast<uint32_t>(event.text[0] - 'a');
+                        if (slot < ui.items.size()) {
+                            pick = true;
+                            pick_index = ui.page_start + slot;
+                        } else {
+                            handled_locally = true;  // no such slot
                         }
                     } else {
                         ui.page = PageAfter(ui.page, event.keycode);
