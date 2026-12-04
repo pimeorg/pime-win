@@ -40,6 +40,9 @@ enum class UiKind {
     HideCandidates,
     Beep,
     Notify,
+    // A plugin-owned text strip drawn outside the document (URL mode); the
+    // engine consumes it and never forwards it to the shell.
+    Strip,
 };
 
 struct UiCommand {
@@ -125,7 +128,9 @@ public:
     // strip the returned commands hide the prediction-only one.
     KeyResult Surrounding(SessionId session, const std::string& before,
                           const std::string& after);
-    void Focus(SessionId session, bool focused);
+    // Focus events reach the plugins too: losing focus can flush a URL the
+    // chain owns, so the commands it emits are returned.
+    KeyResult Focus(SessionId session, bool focused);
     void Reset(SessionId session);
     void UpdateContext(SessionId session, const std::wstring& app,
                        uint32_t field_type, uint32_t host_caps);

@@ -56,6 +56,8 @@ std::wstring Describe(const pimewin::UiCommand& command) {
         }
         case pimewin::UiKind::HideCandidates:
             return L"[hide candidates]\n";
+        case pimewin::UiKind::Strip:
+            return L"[strip] " + ToWide(command.text) + L"\n";
         case pimewin::UiKind::Beep:
             return L"[beep]\n";
         case pimewin::UiKind::Notify:

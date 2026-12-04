@@ -130,6 +130,7 @@ pime_status SinkComposition(void* ud, const pime_composition* value);
 pime_status SinkCommit(void* ud, const pime_text* value);
 pime_status SinkShowCandidates(void* ud, const pime_candidate_list* value);
 pime_status SinkHideCandidates(void* ud);
+pime_status SinkStrip(void* ud, const pime_text* value);
 pime_status SinkAudioOut(void*, const pime_audio_frame*) { return PIME_OK; }
 pime_status SinkBeep(void* ud);
 pime_status SinkClearInk(void*) { return PIME_OK; }
@@ -404,6 +405,7 @@ struct CoreEngine::Impl {
         sink.commit = &SinkCommit;
         sink.show_candidates = &SinkShowCandidates;
         sink.hide_candidates = &SinkHideCandidates;
+        sink.set_strip = &SinkStrip;
         sink.audio_out = &SinkAudioOut;
         sink.beep = &SinkBeep;
         sink.clear_ink = &SinkClearInk;
@@ -525,6 +527,17 @@ pime_status SinkHideCandidates(void* ud) {
     if (!ud) return PIME_INVALID;
     UiCommand command;
     command.kind = UiKind::HideCandidates;
+    static_cast<CoreEngine::Impl*>(ud)->Emit(std::move(command));
+    return PIME_OK;
+}
+
+pime_status SinkStrip(void* ud, const pime_text* value) {
+    if (!ud || !value) return PIME_INVALID;
+    UiCommand command;
+    command.kind = UiKind::Strip;
+    if (value->text && value->text_len) {
+        command.text.assign(value->text, value->text_len);
+    }
     static_cast<CoreEngine::Impl*>(ud)->Emit(std::move(command));
     return PIME_OK;
 }
@@ -902,16 +915,25 @@ KeyResult CoreEngine::Surrounding(SessionId id, const std::string& before,
     return result;
 }
 
-void CoreEngine::Focus(SessionId id, bool focused) {
-    if (!impl_ || !impl_->ready) return;
+KeyResult CoreEngine::Focus(SessionId id, bool focused) {
+    KeyResult result;
+    if (!impl_ || !impl_->ready) return result;
     impl_->Run([&] {
         Session* session = impl_->Find(id);
         if (!session) return;
         session->focused = focused;
         if (focused) impl_->active = session;
         else if (impl_->active == session) impl_->active = nullptr;
-        pime_core_focus(session->session, focused ? 1 : 0);
+        impl_->capture.clear();
+        impl_->capturing = true;
+        const pime_status status = pime_core_focus(session->session,
+                                                   focused ? 1 : 0);
+        impl_->capturing = false;
+        result.handled = status == PIME_OK;
+        result.commands = std::move(impl_->capture);
+        impl_->capture.clear();
     });
+    return result;
 }
 
 void CoreEngine::Reset(SessionId id) {

@@ -144,18 +144,6 @@ void PopUtf8(std::string* text) {
     text->erase(i);
 }
 
-// Removes one Unicode scalar (a surrogate pair counts once) from a wide URL
-// buffer edited in the strip.
-void PopWide(std::wstring* text) {
-    if (text->empty()) return;
-    const wchar_t low = text->back();
-    text->pop_back();
-    if (low >= 0xDC00 && low <= 0xDFFF && !text->empty()) {
-        const wchar_t high = text->back();
-        if (high >= 0xD800 && high <= 0xDBFF) text->pop_back();
-    }
-}
-
 bool IsAsciiLetter(const std::string& text) {
     if (text.size() != 1) return false;
     const unsigned char c = static_cast<unsigned char>(text[0]);
@@ -173,6 +161,12 @@ bool IsMarkText(const SessionUi& ui, const KeyEvent& event) {
                        (c >= '0' && c <= '9');
     if (alnum) return false;
     if ((event.modifiers & ~1u) != 0) return false;
+    // "." (and a scheme ":" after http/ftp/file) following uncommitted pinyin
+    // starts a URL inside the chain; hand those keys to the parse plugin.
+    if ((c == '.' || c == ':') && !ui.composition.empty() &&
+        !IsVMode(ui.composition)) {
+        return false;
+    }
     if (c == '\'' && !ui.composition.empty()) return false;
     if (IsVMode(ui.composition)) {
         switch (c) {
@@ -192,28 +186,6 @@ bool IsMarkText(const SessionUi& ui, const KeyEvent& event) {
         return false;
     }
     return true;
-}
-
-// Keys that end the address in URL mode instead of being appended to it.
-bool IsEditingKeyCode(uint32_t keycode) {
-    switch (keycode) {
-        case VK_BACK:
-        case VK_RETURN:
-        case VK_ESCAPE:
-        case VK_SPACE:
-        case VK_PRIOR:
-        case VK_NEXT:
-        case VK_HOME:
-        case VK_END:
-        case VK_UP:
-        case VK_DOWN:
-        case VK_LEFT:
-        case VK_RIGHT:
-        case VK_DELETE:
-            return true;
-        default:
-            return false;
-    }
 }
 
 std::mutex g_state_mutex;
@@ -695,6 +667,8 @@ std::vector<UiCommand> ApplyCommands(SessionId session, const std::vector<UiComm
     bool show = false;
     bool hide = false;
     bool clip_commit = false;
+    bool strip_set = false;
+    std::string strip_text;
     for (const UiCommand& command : commands) {
         switch (command.kind) {
             case UiKind::Candidates:
@@ -749,6 +723,12 @@ std::vector<UiCommand> ApplyCommands(SessionId session, const std::vector<UiComm
                 break;
             case UiKind::Notify:
                 break;
+            case UiKind::Strip:
+                // The plugin owns a text strip (URL mode); the engine draws it
+                // and never forwards it to the shell.
+                strip_set = true;
+                strip_text = command.text;
+                break;
         }
     }
 
@@ -764,6 +744,12 @@ std::vector<UiCommand> ApplyCommands(SessionId session, const std::vector<UiComm
         SessionUi& ui = it->second;
         const bool clipboard_was = ui.clipboard_mode;
         if (composition_changed) ui.composition = std::move(composition);
+        if (strip_set) {
+            ui.url_mode = !strip_text.empty();
+            ui.url_text = ToWide(strip_text);
+            // The strip owns the display; a candidate list must not cover it.
+            if (ui.url_mode) ClearCandidates(ui);
+        }
         // Commit and hide end the strip even when the same batch also carries
         // fresh candidates: pime-core emits a commit followed by a candidates
         // + hide pair after space/enter/digit picks.
@@ -1126,7 +1112,8 @@ void OpenClipboardList() {
         const auto it = g_ui.find(session);
         // Never open the list on top of a live composition: the keys that
         // follow belong to the pinyin buffer.
-        if (it == g_ui.end() || !it->second.composition.empty()) {
+        if (it == g_ui.end() || !it->second.composition.empty() ||
+            it->second.url_mode) {
             WriteLog(LogLevel::Info, "clipboard",
                      "open ignored active=" + std::to_string(session) +
                          (it == g_ui.end() ? " (no session)"
@@ -2170,10 +2157,6 @@ void HandleMessage(Client* client, const Message& request) {
             uint32_t old_start = 0;
             bool toggle_mode = false;
             bool toggle_target = false;
-            bool url_consumed = false;  // the URL branch decided this key
-            bool url_commit = false;
-            std::wstring url_commit_text;
-            bool url_started = false;
             bool shift_commit = false;
             std::wstring shift_commit_text;
             bool mark_key = false;
@@ -2217,63 +2200,10 @@ void HandleMessage(Client* client, const Message& request) {
                         handled_locally = true;
                     }
 
-                    // The address lives in the strip: keys edit it there until
-                    // one that cannot be part of it commits it and passes on
-                    // to the app.
-                    if (!handled_locally && ui.url_mode) {
-                        handled_locally = true;
-                        url_consumed = true;
-                        if (event.keycode == VK_ESCAPE) {
-                            ui.url_mode = false;
-                            ui.url_text.clear();
-                        } else if (event.keycode == VK_BACK) {
-                            PopWide(&ui.url_text);
-                            if (ui.url_text.empty()) ui.url_mode = false;
-                        } else if (!IsEditingKeyCode(event.keycode) &&
-                                   !event.text.empty() &&
-                                   static_cast<unsigned char>(event.text[0]) >=
-                                       0x20) {
-                            ui.url_text += ToWide(event.text);
-                        } else {
-                            url_commit = true;
-                            url_commit_text = ui.url_text;
-                            ui.url_mode = false;
-                            ui.url_text.clear();
-                            handled_locally = false;  // the key reaches the app
-                        }
-                    }
-
-                    // Uncommitted pinyin followed by "." (or a scheme name
-                    // followed by ":") is an address, not a sentence. Nothing
-                    // was picked yet, so the text moves into the strip.
-                    if (!url_consumed && !handled_locally &&
-                        !ui.clipboard_mode && !ui.composition.empty() &&
-                        !IsVMode(ui.composition) &&
-                        event.text.size() == 1) {
-                        const char first = event.text[0];
-                        const bool dot = first == '.';
-                        const bool scheme =
-                            first == ':' &&
-                            (ui.composition == "http" ||
-                             ui.composition == "https" ||
-                             ui.composition == "ftp" ||
-                             ui.composition == "ftps" ||
-                             ui.composition == "file");
-                        if (dot || scheme) {
-                            ui.url_text =
-                                ToWide(ui.composition) + ToWide(event.text);
-                            ui.url_mode = true;
-                            ui.composition.clear();
-                            ClearCandidates(ui);
-                            url_started = true;
-                            handled_locally = true;
-                        }
-                    }
-
                     // Shift+letter finishes the preedit as raw pinyin and
                     // types the letter itself, so "Zhang" is never parsed as
                     // the syllable "zhang".
-                    if (!url_consumed && !handled_locally && ui.chinese &&
+                    if (!handled_locally && ui.chinese &&
                         (event.modifiers & 1) && IsAsciiLetter(event.text)) {
                         std::wstring letter = ToWide(event.text);
                         if (letter[0] >= L'a' && letter[0] <= L'z')
@@ -2290,7 +2220,7 @@ void HandleMessage(Client* client, const Message& request) {
                     // punctuation edit the query, Backspace removes a scalar,
                     // Esc clears the query first and closes on the next press.
                     // Digits, space and Enter stay selection keys.
-                    if (ui.clipboard_mode && ui.candidates_up) {
+                    if (!ui.url_mode && ui.clipboard_mode && ui.candidates_up) {
                         const int total = static_cast<int>(ui.all_items.size());
                         const int rows =
                             std::max(1, std::min(total, ClipboardRows()));
@@ -2428,15 +2358,16 @@ void HandleMessage(Client* client, const Message& request) {
                     // A mark first commits whatever preedit is up, then asks the
                     // punctuation plugin to convert it; a declined mark falls
                     // back to its raw character at the call site below.
-                    if (!handled_locally && IsMarkText(ui, event)) {
+                    if (!handled_locally && !ui.url_mode && IsMarkText(ui, event)) {
                         mark_key = true;
                         mark_had_composition =
                             !ui.composition.empty() || ui.candidates_up;
                     }
-                    // A key typed while a preedit exists is raw input to the
-                    // chain: the punctuation plugin must not rewrite it.
-                    literal = !ui.composition.empty() && !ui.clipboard_mode &&
-                              !ui.url_mode;
+                    // A key typed while a preedit exists, or while the chain
+                    // owns a URL strip, is raw input to the chain: the
+                    // punctuation plugin must not rewrite it.
+                    literal = ui.url_mode ||
+                              (!ui.composition.empty() && !ui.clipboard_mode);
                 }
             }
             // Engine-owned modes answer before the chain.
@@ -2444,36 +2375,6 @@ void HandleMessage(Client* client, const Message& request) {
                 const std::vector<UiCommand> commands =
                     ChangeMode(request.session, toggle_target, nullptr);
                 SendKeyReply(client, request.session, request, true, commands);
-                PostUi([session = request.session] { Render(session); });
-                return;
-            }
-            if (url_consumed) {
-                if (url_commit) {
-                    UiCommand commit;
-                    commit.kind = UiKind::Commit;
-                    commit.text = ToUtf8(url_commit_text);
-                    local_commands.push_back(std::move(commit));
-                    CoreEngine::Instance().Reset(request.session);
-                    // The terminator key was not ours: apply the commit, then
-                    // let the key itself reach the app (Enter, Space, ...).
-                    SendKeyReply(client, request.session, request, false,
-                                 local_commands);
-                } else {
-                    SendKeyReply(client, request.session, request, true, {});
-                }
-                PostUi([session = request.session] { Render(session); });
-                return;
-            }
-            if (url_started) {
-                UiCommand clear;
-                clear.kind = UiKind::Composition;
-                local_commands.push_back(std::move(clear));
-                UiCommand hide;
-                hide.kind = UiKind::HideCandidates;
-                local_commands.push_back(std::move(hide));
-                CoreEngine::Instance().Reset(request.session);
-                SendKeyReply(client, request.session, request, true,
-                             local_commands);
                 PostUi([session = request.session] { Render(session); });
                 return;
             }
@@ -2673,7 +2574,10 @@ void HandleMessage(Client* client, const Message& request) {
         }
         case MsgKind::Focus: {
             const bool focused = request.flags != 0;
-            CoreEngine::Instance().Focus(request.session, focused);
+            // Plugins see focus too; losing it flushes whatever they own (a
+            // URL strip), and the reply carries those commits to the shell.
+            const KeyResult focus_result =
+                CoreEngine::Instance().Focus(request.session, focused);
             {
                 std::lock_guard<std::mutex> lock(g_state_mutex);
                 if (focused) {
@@ -2682,25 +2586,17 @@ void HandleMessage(Client* client, const Message& request) {
                     g_active_session = 0;
                 }
             }
-            std::vector<UiCommand> commands;
+            std::vector<UiCommand> commands =
+                ApplyCommands(request.session, focus_result.commands);
             if (!focused) {
                 // A global hotkey must not leave the list floating over an app
                 // that no longer owns the input focus.
                 CloseClipboardList(request.session);
-                // A half-typed address would be lost with the strip; hand the
-                // shell its commit so this reply can carry it out while the
-                // document is still reachable.
                 {
                     std::lock_guard<std::mutex> lock(g_state_mutex);
                     const auto it = g_ui.find(request.session);
                     if (it != g_ui.end()) {
                         SessionUi& ui = it->second;
-                        if (ui.url_mode && !ui.url_text.empty()) {
-                            UiCommand commit;
-                            commit.kind = UiKind::Commit;
-                            commit.text = ToUtf8(ui.url_text);
-                            commands.push_back(std::move(commit));
-                        }
                         ui.url_mode = false;
                         ui.url_text.clear();
                         ui.composition.clear();

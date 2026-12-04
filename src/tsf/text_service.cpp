@@ -1279,6 +1279,10 @@ private:
                     break;
                 case UiKind::Notify:
                     break;
+                case UiKind::Strip:
+                    // The engine draws a plugin-owned text strip itself; the
+                    // shell never receives this command.
+                    break;
             }
         }
 
