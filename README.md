@@ -184,10 +184,11 @@ settings:
   的机械标记）、焦点和光标前后文转发给引擎，并执行引擎回传的
   composition / commit / hide 命令。按键归属由引擎按会话下发 `InputState`
   （键类掩码 + 显式组合键，例如剪贴板里的 Ctrl+P），宿主只按掩码机械匹配，
-  不判断拼音、标点、v-mode 或网址。Enter 提交、标点“先提交预编辑再转换、插件
-  不改写时原样上屏”、Shift 轻按切中英、Shift+字母大写由引擎编排，网址模式由
-  `pime-pinyin-parse` 插件通过 core 的 `strip` 命令实现；
-  引擎随 `pime_engine.exe` 重启即生效，不需要重启宿主进程。
+  不判断拼音、标点、v-mode 或网址。标点前的“先提交预编辑”由 `pime-punctuation-zh`
+  通过 core 的 `precommit` 处理（core 重放一次 Space 再重放本键），网址模式由
+  `pime-pinyin-parse` 通过 core 的 `strip` 实现；Shift 轻按切中英、Shift+字母大写
+  和 compartment 同步属于 TSF 输入连接的平台适配。引擎随 `pime_engine.exe`
+  重启即生效，不需要重启宿主进程。
 - 只有一个前端 exe：设置窗口、安装器、`--demo` 测试编辑器和 `--keys` 内核
   探针都从 `pime.exe` 进入；安装/卸载按钮用 `runas` 重新启动自身。
 - 候选窗口不接收激活（`WS_EX_NOACTIVATE`），鼠标命中检测在分层位图上完成；
