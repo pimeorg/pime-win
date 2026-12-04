@@ -144,6 +144,78 @@ void PopUtf8(std::string* text) {
     text->erase(i);
 }
 
+// Removes one Unicode scalar (a surrogate pair counts once) from a wide URL
+// buffer edited in the strip.
+void PopWide(std::wstring* text) {
+    if (text->empty()) return;
+    const wchar_t low = text->back();
+    text->pop_back();
+    if (low >= 0xDC00 && low <= 0xDFFF && !text->empty()) {
+        const wchar_t high = text->back();
+        if (high >= 0xD800 && high <= 0xDBFF) text->pop_back();
+    }
+}
+
+bool IsAsciiLetter(const std::string& text) {
+    if (text.size() != 1) return false;
+    const unsigned char c = static_cast<unsigned char>(text[0]);
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+// A mark is a single printable ASCII symbol: punctuation to convert, a quote
+// to alternate, or (idle only) an apostrophe. Inside a preedit an apostrophe
+// is a syllable separator and v-mode keeps its operators, so neither is a mark.
+bool IsMarkText(const SessionUi& ui, const KeyEvent& event) {
+    if (event.text.size() != 1) return false;
+    const unsigned char c = static_cast<unsigned char>(event.text[0]);
+    if (c <= 0x20 || c >= 0x7F) return false;
+    const bool alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                       (c >= '0' && c <= '9');
+    if (alnum) return false;
+    if ((event.modifiers & ~1u) != 0) return false;
+    if (c == '\'' && !ui.composition.empty()) return false;
+    if (IsVMode(ui.composition)) {
+        switch (c) {
+            case '+': case '-': case '*': case '/': case '%': case '^':
+            case '(': case ')': case '.': case '=':
+                return false;
+            default:
+                break;
+        }
+    }
+    // While a strip is up the paging aliases page it instead of becoming a
+    // mark (the keymap maps them by keycode, whatever Shift produced).
+    const uint32_t keycode = event.keycode;
+    if ((!ui.composition.empty() || ui.candidates_up) &&
+        (keycode == VK_OEM_MINUS || keycode == VK_OEM_PLUS ||
+         keycode == VK_ADD || keycode == VK_SUBTRACT)) {
+        return false;
+    }
+    return true;
+}
+
+// Keys that end the address in URL mode instead of being appended to it.
+bool IsEditingKeyCode(uint32_t keycode) {
+    switch (keycode) {
+        case VK_BACK:
+        case VK_RETURN:
+        case VK_ESCAPE:
+        case VK_SPACE:
+        case VK_PRIOR:
+        case VK_NEXT:
+        case VK_HOME:
+        case VK_END:
+        case VK_UP:
+        case VK_DOWN:
+        case VK_LEFT:
+        case VK_RIGHT:
+        case VK_DELETE:
+            return true;
+        default:
+            return false;
+    }
+}
+
 std::mutex g_state_mutex;
 std::set<Client*> g_clients;
 std::map<SessionId, Client*> g_session_owner;
@@ -553,17 +625,64 @@ void PushModeChanged(SessionId session, bool chinese) {
     SendTo(owner, message);
 }
 
-// Tells the shell whether the clipboard list is up. The shell has no
-// composition in this mode but must still claim digits, arrows, space and
-// Enter, and Enter must not take the empty-composition commit path.
-void PushClipboardMode(SessionId session, bool up) {
+// The engine's claim policy for one session. This is the only answer the shell
+// gets to "may I claim this key"; the shell evaluates the mask and the explicit
+// list mechanically and decides nothing itself.
+InputState CurrentInputState(const SessionUi& ui) {
+    InputState state;
+    if (ui.chinese) state.flags |= kInputChinese;
+    if (!ui.composition.empty()) state.flags |= kInputComposing;
+    if (ui.candidates_up) state.flags |= kInputCandidates;
+    if (ui.clipboard_mode) state.flags |= kInputClipboard;
+    if (ui.url_mode) state.flags |= kInputStrip;
+    if (ui.clipboard_mode) {
+        state.claim = kKeyClassLetter | kKeyClassDigit | kKeyClassSpace |
+                      kKeyClassEnter | kKeyClassEscape | kKeyClassBackspace |
+                      kKeyClassDelete | kKeyClassArrow | kKeyClassHomeEnd |
+                      kKeyClassTab | kKeyClassPrintable;
+        // Ctrl+P pins/unpins the highlighted entry.
+        state.claim_keys.push_back(InputClaimKey{'P', 2});
+    } else if (ui.url_mode) {
+        state.claim = kKeyClassLetter | kKeyClassDigit | kKeyClassPrintable |
+                      kKeyClassSpace | kKeyClassEnter | kKeyClassEscape |
+                      kKeyClassBackspace | kKeyClassDelete | kKeyClassArrow |
+                      kKeyClassPaging | kKeyClassHomeEnd | kKeyClassTab;
+    } else if (!ui.chinese) {
+        state.claim = 0;
+    } else if (!ui.composition.empty()) {
+        state.claim = kKeyClassLetter | kKeyClassDigit | kKeyClassSpace |
+                      kKeyClassEnter | kKeyClassEscape | kKeyClassBackspace |
+                      kKeyClassDelete | kKeyClassArrow | kKeyClassPaging |
+                      kKeyClassHomeEnd | kKeyClassPrintable;
+    } else {
+        // Idle Chinese: start a preedit or convert a mark. Space, digits and
+        // Enter would only be handed back unchanged, so they stay with the app.
+        state.claim = kKeyClassLetter | kKeyClassPrintable;
+    }
+    return state;
+}
+
+InputState InputStateFor(SessionId session) {
+    std::lock_guard<std::mutex> lock(g_state_mutex);
+    const auto it = g_ui.find(session);
+    return it == g_ui.end() ? InputState() : CurrentInputState(it->second);
+}
+
+void PushInputState(SessionId session) {
     Client* owner = OwnerOf(session);
     if (!owner) return;
+    const InputState state = InputStateFor(session);
     Message message;
-    message.kind = MsgKind::ClipboardMode;
+    message.kind = MsgKind::InputState;
     message.session = session;
-    message.flags = up ? 1 : 0;
+    ByteWriter writer;
+    EncodeInputState(writer, state);
+    message.payload = std::move(writer.data());
     SendTo(owner, message);
+}
+
+void AppendInputState(ByteWriter& writer, SessionId session) {
+    EncodeInputState(writer, InputStateFor(session));
 }
 
 // Consumes the strip-driving commands, records what the window should show,
@@ -693,8 +812,15 @@ std::vector<UiCommand> ApplyCommands(SessionId session, const std::vector<UiComm
     }
     if (clipboard_closed) {
         WriteLog(LogLevel::Info, "clipboard", "list closed");
-        PushClipboardMode(session, false);
     }
+    if (committed) {
+        // A commit always ends the composition, but the chain's parser only
+        // drops its buffer on space/enter/candidate commits; a digit pick
+        // leaves the raw pinyin behind and the next letter would compose on
+        // top of it. Reset so the chain matches the document.
+        CoreEngine::Instance().Reset(session);
+    }
+    PushInputState(session);
     return host;
 }
 
@@ -784,6 +910,54 @@ void Render(SessionId session, bool badge = false) {
     g_window.ShowCandidates(ui.items, static_cast<int>(ui.page), ui.page > 0,
                             ui.has_next, caret, selected);
     g_shown = session;
+}
+
+// The engine owns 中/英: Shift taps, the strip chip, the compartment and the
+// per-app memory all land here. Leaving Chinese flushes what is buffered the
+// way a desktop IME does (raw pinyin, or the address in the strip) so the
+// shell only has to apply the resulting commit.
+std::vector<UiCommand> ChangeMode(SessionId session, bool chinese,
+                                  const RECT* badge_caret) {
+    std::vector<UiCommand> commands;
+    {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        const auto it = g_ui.find(session);
+        if (it == g_ui.end() || it->second.chinese == chinese) {
+            return commands;
+        }
+        SessionUi& ui = it->second;
+        if (!chinese) {
+            if (ui.url_mode) {
+                if (!ui.url_text.empty()) {
+                    UiCommand command;
+                    command.kind = UiKind::Commit;
+                    command.text = ToUtf8(ui.url_text);
+                    commands.push_back(std::move(command));
+                }
+                ui.url_mode = false;
+                ui.url_text.clear();
+            } else if (!ui.composition.empty()) {
+                UiCommand command;
+                command.kind = UiKind::Commit;
+                command.text = ui.composition;
+                commands.push_back(std::move(command));
+            }
+            ui.composition.clear();
+            ClearCandidates(ui);
+            ui.clipboard_mode = false;
+            ui.clipboard_query.clear();
+            ui.clipboard_filter = 0;
+            ui.clipboard_multi.clear();
+        }
+        ui.chinese = chinese;
+        if (badge_caret) ui.caret = *badge_caret;
+        SaveAppMode(ToWide(ui.app), chinese);
+    }
+    if (!chinese) CoreEngine::Instance().Reset(session);
+    PushModeChanged(session, chinese);
+    PushInputState(session);
+    PostUi([session] { Render(session, true); });
+    return commands;
 }
 
 // A key or click resolved on the UI thread (a strip click): hand the host its
@@ -976,12 +1150,25 @@ void OpenClipboardList() {
              it->second.candidates_up && !it->second.items.empty();
     }
     if (!up) {
+        // No entries: the mode must not linger, or the shell would keep
+        // claiming every key for a list that is not there.
+        {
+            std::lock_guard<std::mutex> lock(g_state_mutex);
+            const auto it = g_ui.find(session);
+            if (it != g_ui.end()) {
+                it->second.clipboard_mode = false;
+                it->second.clipboard_query.clear();
+                it->second.clipboard_filter = 0;
+                ClearCandidates(it->second);
+            }
+        }
+        PushInputState(session);
         WriteLog(LogLevel::Info, "clipboard", "open empty");
         return;
     }
     WriteLog(LogLevel::Info, "clipboard",
              "open session=" + std::to_string(session));
-    PushClipboardMode(session, true);
+    PushInputState(session);
     Render(session);
 }
 
@@ -1002,7 +1189,7 @@ void CloseClipboardList(SessionId session) {
     WriteLog(LogLevel::Info, "clipboard",
              "close session=" + std::to_string(session));
     CoreEngine::Instance().Clipboard(session, PIME_CLIPBOARD_CLOSE, std::string());
-    PushClipboardMode(session, false);
+    PushInputState(session);
     PostUi([session] { Render(session); });
 }
 
@@ -1617,25 +1804,19 @@ struct EngineUi final : CandidateWindow::Delegate {
         if (!g_shown) return;
         const SessionId session = g_shown;
         bool chinese = false;
-        std::string app;
+        RECT caret{};
         {
             std::lock_guard<std::mutex> lock(g_state_mutex);
-            SessionUi& ui = g_ui[session];
-            ui.chinese = !ui.chinese;
-            ClearCandidates(ui);
-            ui.clipboard_mode = false;
-            ui.clipboard_query.clear();
-            ui.clipboard_filter = 0;
-            ui.composition.clear();
-            chinese = ui.chinese;
-            app = ui.app;
+            const auto it = g_ui.find(session);
+            if (it == g_ui.end()) return;
+            chinese = !it->second.chinese;
+            caret = it->second.caret;
         }
-        SaveAppMode(ToWide(app), chinese);
-        CoreEngine::Instance().Reset(session);
         g_window.Hide();
         g_shown = 0;
-        Render(session, true);
-        PushModeChanged(session, chinese);
+        const std::vector<UiCommand> commands =
+            ChangeMode(session, chinese, &caret);
+        if (!commands.empty()) PushHostCommands(session, commands);
     }
 
     // Clipboard panel clicks.
@@ -1803,6 +1984,20 @@ Message Reply(MsgKind kind, const Message& request) {
     return reply;
 }
 
+// Every key reply carries the commands the shell must apply and the engine's
+// current claim policy, so the next OnTestKeyDown is answered without the
+// shell making any assumption of its own.
+void SendKeyReply(Client* client, SessionId session, const Message& request,
+                  bool handled, const std::vector<UiCommand>& commands) {
+    Message reply = Reply(MsgKind::KeyReply, request);
+    reply.flags = handled ? 1 : 0;
+    ByteWriter writer;
+    EncodeCommands(writer, commands);
+    AppendInputState(writer, session);
+    reply.payload = std::move(writer.data());
+    SendTo(client, reply);
+}
+
 // Re-reads HKCU here, outside any packaged host's virtualization, and caches
 // the result: the shell has no other way to see real settings.
 Message HelloReply(const Message& request) {
@@ -1921,9 +2116,9 @@ void HandleMessage(Client* client, const Message& request) {
             Message reply = Reply(MsgKind::OpenSessionReply, request);
             reply.session = id;
             reply.flags = id ? 1 : 0;
-            ByteWriter mode;
-            mode.U32(chinese ? 1 : 0);
-            reply.payload = std::move(mode.data());
+            ByteWriter state;
+            EncodeInputState(state, InputStateFor(id));
+            reply.payload = std::move(state.data());
             SendTo(client, reply);
             return;
         }
@@ -1973,6 +2168,18 @@ void HandleMessage(Client* client, const Message& request) {
             int page_step = 0;       // left/right rolled over a page edge
             bool page_last = false;  // rolling back selects the previous tail
             uint32_t old_start = 0;
+            bool toggle_mode = false;
+            bool toggle_target = false;
+            bool url_consumed = false;  // the URL branch decided this key
+            bool url_commit = false;
+            std::wstring url_commit_text;
+            bool url_started = false;
+            bool shift_commit = false;
+            std::wstring shift_commit_text;
+            bool mark_key = false;
+            bool mark_had_composition = false;
+            bool literal = false;
+            std::vector<UiCommand> local_commands;
             {
                 std::lock_guard<std::mutex> lock(g_state_mutex);
                 g_active_session = request.session;
@@ -1995,6 +2202,90 @@ void HandleMessage(Client* client, const Message& request) {
                                event.keycode <= VK_NUMPAD9) {
                         digit = static_cast<int>(event.keycode - VK_NUMPAD1) + 1;
                     }
+
+                    // Shift tap: the shell reports only the mechanical fact
+                    // that another key was pressed while Shift was held; the
+                    // gesture decision lives here.
+                    if (event.keycode == VK_SHIFT &&
+                        event.action == PIME_KEY_UP) {
+                        const bool plain = (event.modifiers & ~1u) == 0;
+                        if (plain && !(request.flags & kKeyFlagShiftUsed) &&
+                            !ui.clipboard_mode && !ui.url_mode) {
+                            toggle_mode = true;
+                            toggle_target = !ui.chinese;
+                        }
+                        handled_locally = true;
+                    }
+
+                    // The address lives in the strip: keys edit it there until
+                    // one that cannot be part of it commits it and passes on
+                    // to the app.
+                    if (!handled_locally && ui.url_mode) {
+                        handled_locally = true;
+                        url_consumed = true;
+                        if (event.keycode == VK_ESCAPE) {
+                            ui.url_mode = false;
+                            ui.url_text.clear();
+                        } else if (event.keycode == VK_BACK) {
+                            PopWide(&ui.url_text);
+                            if (ui.url_text.empty()) ui.url_mode = false;
+                        } else if (!IsEditingKeyCode(event.keycode) &&
+                                   !event.text.empty() &&
+                                   static_cast<unsigned char>(event.text[0]) >=
+                                       0x20) {
+                            ui.url_text += ToWide(event.text);
+                        } else {
+                            url_commit = true;
+                            url_commit_text = ui.url_text;
+                            ui.url_mode = false;
+                            ui.url_text.clear();
+                            handled_locally = false;  // the key reaches the app
+                        }
+                    }
+
+                    // Uncommitted pinyin followed by "." (or a scheme name
+                    // followed by ":") is an address, not a sentence. Nothing
+                    // was picked yet, so the text moves into the strip.
+                    if (!url_consumed && !handled_locally &&
+                        !ui.clipboard_mode && !ui.composition.empty() &&
+                        !IsVMode(ui.composition) &&
+                        event.text.size() == 1) {
+                        const char first = event.text[0];
+                        const bool dot = first == '.';
+                        const bool scheme =
+                            first == ':' &&
+                            (ui.composition == "http" ||
+                             ui.composition == "https" ||
+                             ui.composition == "ftp" ||
+                             ui.composition == "ftps" ||
+                             ui.composition == "file");
+                        if (dot || scheme) {
+                            ui.url_text =
+                                ToWide(ui.composition) + ToWide(event.text);
+                            ui.url_mode = true;
+                            ui.composition.clear();
+                            ClearCandidates(ui);
+                            url_started = true;
+                            handled_locally = true;
+                        }
+                    }
+
+                    // Shift+letter finishes the preedit as raw pinyin and
+                    // types the letter itself, so "Zhang" is never parsed as
+                    // the syllable "zhang".
+                    if (!url_consumed && !handled_locally && ui.chinese &&
+                        (event.modifiers & 1) && IsAsciiLetter(event.text)) {
+                        std::wstring letter = ToWide(event.text);
+                        if (letter[0] >= L'a' && letter[0] <= L'z')
+                            letter[0] = static_cast<wchar_t>(letter[0] - L'a' +
+                                                            L'A');
+                        shift_commit_text = ToWide(ui.composition) + letter;
+                        shift_commit = true;
+                        ui.composition.clear();
+                        ClearCandidates(ui);
+                        handled_locally = true;
+                    }
+
                     // The clipboard list is type-to-filter: letters and
                     // punctuation edit the query, Backspace removes a scalar,
                     // Esc clears the query first and closes on the next press.
@@ -2134,7 +2425,132 @@ void HandleMessage(Client* client, const Message& request) {
                             ui.page = PageAfter(ui.page, event.keycode);
                         }
                     }
+                    // A mark first commits whatever preedit is up, then asks the
+                    // punctuation plugin to convert it; a declined mark falls
+                    // back to its raw character at the call site below.
+                    if (!handled_locally && IsMarkText(ui, event)) {
+                        mark_key = true;
+                        mark_had_composition =
+                            !ui.composition.empty() || ui.candidates_up;
+                    }
+                    // A key typed while a preedit exists is raw input to the
+                    // chain: the punctuation plugin must not rewrite it.
+                    literal = !ui.composition.empty() && !ui.clipboard_mode &&
+                              !ui.url_mode;
                 }
+            }
+            // Engine-owned modes answer before the chain.
+            if (toggle_mode) {
+                const std::vector<UiCommand> commands =
+                    ChangeMode(request.session, toggle_target, nullptr);
+                SendKeyReply(client, request.session, request, true, commands);
+                PostUi([session = request.session] { Render(session); });
+                return;
+            }
+            if (url_consumed) {
+                if (url_commit) {
+                    UiCommand commit;
+                    commit.kind = UiKind::Commit;
+                    commit.text = ToUtf8(url_commit_text);
+                    local_commands.push_back(std::move(commit));
+                    CoreEngine::Instance().Reset(request.session);
+                    // The terminator key was not ours: apply the commit, then
+                    // let the key itself reach the app (Enter, Space, ...).
+                    SendKeyReply(client, request.session, request, false,
+                                 local_commands);
+                } else {
+                    SendKeyReply(client, request.session, request, true, {});
+                }
+                PostUi([session = request.session] { Render(session); });
+                return;
+            }
+            if (url_started) {
+                UiCommand clear;
+                clear.kind = UiKind::Composition;
+                local_commands.push_back(std::move(clear));
+                UiCommand hide;
+                hide.kind = UiKind::HideCandidates;
+                local_commands.push_back(std::move(hide));
+                CoreEngine::Instance().Reset(request.session);
+                SendKeyReply(client, request.session, request, true,
+                             local_commands);
+                PostUi([session = request.session] { Render(session); });
+                return;
+            }
+            if (shift_commit) {
+                UiCommand commit;
+                commit.kind = UiKind::Commit;
+                commit.text = ToUtf8(shift_commit_text);
+                local_commands.push_back(std::move(commit));
+                CoreEngine::Instance().Reset(request.session);
+                SendKeyReply(client, request.session, request, true,
+                             local_commands);
+                PostUi([session = request.session] { Render(session); });
+                return;
+            }
+            if (mark_key) {
+                std::vector<UiCommand> commands;
+                // Commits in one batch would overwrite each other in the
+                // shell, so the word about to be finished and the mark are
+                // merged into a single commit in the right order.
+                std::string prefix;
+                // Finish the preedit first, the way a desktop IME does: the
+                // punctuation lands after the word being typed.
+                if (mark_had_composition) {
+                    KeyEvent space;
+                    space.keycode = VK_SPACE;
+                    space.action = PIME_KEY_DOWN;
+                    const KeyResult commit =
+                        CoreEngine::Instance().Key(request.session, space);
+                    const std::vector<UiCommand> applied =
+                        ApplyCommands(request.session, commit.commands);
+                    for (const UiCommand& command : applied) {
+                        if (command.kind == UiKind::Commit) {
+                            prefix += command.text;
+                        } else {
+                            commands.push_back(command);
+                        }
+                    }
+                }
+                // The word about to be finished is not in the shell's surrounding
+                // hint yet; add it so smart punctuation sees the real context.
+                const std::string hint = prefix.empty() ? before : prefix + before;
+                const KeyResult result = CoreEngine::Instance().Key(
+                    request.session, event, hint, after, false);
+                std::string converted;
+                for (const UiCommand& command : result.commands) {
+                    if (command.kind == UiKind::Commit) converted = command.text;
+                }
+                const std::vector<UiCommand> applied =
+                    ApplyCommands(request.session, result.commands);
+                for (const UiCommand& command : applied) {
+                    if (command.kind != UiKind::Commit) {
+                        commands.push_back(command);
+                    }
+                }
+                UiCommand out;
+                out.kind = UiKind::Commit;
+                if (!converted.empty()) {
+                    out.text = prefix + converted;
+                } else {
+                    // The chain echoed the mark into its buffer instead of
+                    // converting it: drop that copy and type the raw character.
+                    CoreEngine::Instance().Reset(request.session);
+                    {
+                        std::lock_guard<std::mutex> lock(g_state_mutex);
+                        const auto it = g_ui.find(request.session);
+                        if (it != g_ui.end()) {
+                            ClearCandidates(it->second);
+                            it->second.composition.clear();
+                        }
+                    }
+                    PushInputState(request.session);
+                    out.text = prefix + event.text;
+                }
+                commands.push_back(std::move(out));
+                SendKeyReply(client, request.session, request, true, commands);
+                PostUi([session = request.session] { Render(session); });
+                return;
             }
             if (clipboard_close) CloseClipboardList(request.session);
             if (clipboard_search) {
@@ -2151,12 +2567,8 @@ void HandleMessage(Client* client, const Message& request) {
                 WriteLog(LogLevel::Info, "clipboard",
                          "search len=" + std::to_string(search_query.size()) +
                              " shown=" + std::to_string(shown));
-                Message reply = Reply(MsgKind::KeyReply, request);
-                reply.flags = result.handled ? 1 : 0;
-                ByteWriter writer;
-                EncodeCommands(writer, host);
-                reply.payload = std::move(writer.data());
-                SendTo(client, reply);
+                SendKeyReply(client, request.session, request, result.handled,
+                             host);
                 PostUi([session = request.session] { Render(session); });
                 return;
             }
@@ -2166,12 +2578,8 @@ void HandleMessage(Client* client, const Message& request) {
                                                   clipboard_pick_index);
                 const std::vector<UiCommand> host =
                     ApplyCommands(request.session, result.commands);
-                Message reply = Reply(MsgKind::KeyReply, request);
-                reply.flags = result.handled ? 1 : 0;
-                ByteWriter writer;
-                EncodeCommands(writer, host);
-                reply.payload = std::move(writer.data());
-                SendTo(client, reply);
+                SendKeyReply(client, request.session, request, result.handled,
+                             host);
                 PostUi([session = request.session] { Render(session); });
                 return;
             }
@@ -2189,12 +2597,7 @@ void HandleMessage(Client* client, const Message& request) {
                             DeleteClipboardEntries(request.session, {meta});
                         }
                     }
-                    Message reply = Reply(MsgKind::KeyReply, request);
-                    reply.flags = 1;
-                    ByteWriter writer;
-                    EncodeCommands(writer, {});
-                    reply.payload = std::move(writer.data());
-                    SendTo(client, reply);
+                    SendKeyReply(client, request.session, request, true, {});
                     return;
                 }
                 const KeyResult result = CoreEngine::Instance().ClipboardAction(
@@ -2202,22 +2605,13 @@ void HandleMessage(Client* client, const Message& request) {
                     clipboard_command_index, clipboard_filter_value);
                 const std::vector<UiCommand> host =
                     ApplyCommands(request.session, result.commands);
-                Message reply = Reply(MsgKind::KeyReply, request);
-                reply.flags = result.handled ? 1 : 0;
-                ByteWriter writer;
-                EncodeCommands(writer, host);
-                reply.payload = std::move(writer.data());
-                SendTo(client, reply);
+                SendKeyReply(client, request.session, request, result.handled,
+                             host);
                 PostUi([session = request.session] { Render(session); });
                 return;
             }
             if (handled_locally) {
-                Message reply = Reply(MsgKind::KeyReply, request);
-                reply.flags = 1;
-                ByteWriter writer;
-                EncodeCommands(writer, {});
-                reply.payload = std::move(writer.data());
-                SendTo(client, reply);
+                SendKeyReply(client, request.session, request, true, {});
                 PostUi([session = request.session] { Render(session); });
                 return;
             }
@@ -2233,8 +2627,7 @@ void HandleMessage(Client* client, const Message& request) {
                     ? CoreEngine::Instance().Key(request.session, page_event)
                 : pick ? CoreEngine::Instance().Select(request.session, pick_index)
                        : CoreEngine::Instance().Key(
-                             request.session, event, before, after,
-                             (request.flags & 1u) != 0);
+                             request.session, event, before, after, literal);
             const std::vector<UiCommand> host = ApplyCommands(request.session, result.commands);
             if (page_step != 0) {
                 std::lock_guard<std::mutex> lock(g_state_mutex);
@@ -2249,12 +2642,7 @@ void HandleMessage(Client* client, const Message& request) {
                     }
                 }
             }
-            Message reply = Reply(MsgKind::KeyReply, request);
-            reply.flags = result.handled ? 1 : 0;
-            ByteWriter writer;
-            EncodeCommands(writer, host);
-            reply.payload = std::move(writer.data());
-            SendTo(client, reply);
+            SendKeyReply(client, request.session, request, result.handled, host);
             PostUi([session = request.session] { Render(session); });
             return;
         }
@@ -2263,12 +2651,7 @@ void HandleMessage(Client* client, const Message& request) {
             if (!reader.U32(&index)) return;
             const KeyResult result = CoreEngine::Instance().Select(request.session, index);
             const std::vector<UiCommand> host = ApplyCommands(request.session, result.commands);
-            Message reply = Reply(MsgKind::KeyReply, request);
-            reply.flags = result.handled ? 1 : 0;
-            ByteWriter writer;
-            EncodeCommands(writer, host);
-            reply.payload = std::move(writer.data());
-            SendTo(client, reply);
+            SendKeyReply(client, request.session, request, result.handled, host);
             PostUi([session = request.session] { Render(session); });
             return;
         }
@@ -2299,13 +2682,52 @@ void HandleMessage(Client* client, const Message& request) {
                     g_active_session = 0;
                 }
             }
-            // A global hotkey must not leave the list floating over an app
-            // that no longer owns the input focus.
+            std::vector<UiCommand> commands;
             if (!focused) {
+                // A global hotkey must not leave the list floating over an app
+                // that no longer owns the input focus.
                 CloseClipboardList(request.session);
+                // A half-typed address would be lost with the strip; hand the
+                // shell its commit so this reply can carry it out while the
+                // document is still reachable.
+                {
+                    std::lock_guard<std::mutex> lock(g_state_mutex);
+                    const auto it = g_ui.find(request.session);
+                    if (it != g_ui.end()) {
+                        SessionUi& ui = it->second;
+                        if (ui.url_mode && !ui.url_text.empty()) {
+                            UiCommand commit;
+                            commit.kind = UiKind::Commit;
+                            commit.text = ToUtf8(ui.url_text);
+                            commands.push_back(std::move(commit));
+                        }
+                        ui.url_mode = false;
+                        ui.url_text.clear();
+                        ui.composition.clear();
+                        ClearCandidates(ui);
+                        ui.clipboard_mode = false;
+                        ui.clipboard_query.clear();
+                        ui.clipboard_filter = 0;
+                        ui.clipboard_multi.clear();
+                    }
+                }
+                CoreEngine::Instance().Reset(request.session);
+                PostUi([session = request.session] {
+                    if (g_shown == session) {
+                        g_window.Hide();
+                        g_shown = 0;
+                    }
+                });
             } else {
                 EnsureClipboardHotkey();
             }
+            Message reply = Reply(MsgKind::FocusReply, request);
+            reply.flags = 1;
+            ByteWriter writer;
+            EncodeCommands(writer, commands);
+            AppendInputState(writer, request.session);
+            reply.payload = std::move(writer.data());
+            SendTo(client, reply);
             return;
         }
         case MsgKind::Reset: {
@@ -2322,7 +2744,7 @@ void HandleMessage(Client* client, const Message& request) {
                     it->second.clipboard_filter = 0;
                 }
             }
-            PushClipboardMode(request.session, false);
+            PushInputState(request.session);
             return;
         }
         case MsgKind::UpdateContext: {
@@ -2341,32 +2763,16 @@ void HandleMessage(Client* client, const Message& request) {
             // the strip here.
             std::string before, after;
             if (!reader.Str(&before) || !reader.Str(&after)) return;
+            {
+                // An address owns the strip; prediction must not cover it.
+                std::lock_guard<std::mutex> lock(g_state_mutex);
+                const auto it = g_ui.find(request.session);
+                if (it != g_ui.end() && it->second.url_mode) return;
+            }
             const KeyResult result =
                 CoreEngine::Instance().Surrounding(request.session, before, after);
             PushHostCommands(request.session,
                              ApplyCommands(request.session, result.commands));
-            PostUi([session = request.session] { Render(session); });
-            return;
-        }
-        case MsgKind::UrlMode: {
-            // The address being typed in URL mode lives in the strip until
-            // the shell commits it; an empty text ends the mode.
-            std::string text;
-            RECT caret{};
-            if (!reader.Str(&text) || !ReadCaret(reader, &caret)) return;
-            {
-                std::lock_guard<std::mutex> lock(g_state_mutex);
-                const auto it = g_ui.find(request.session);
-                if (it == g_ui.end()) return;
-                SessionUi& ui = it->second;
-                const bool show = request.flags != 0;
-                ui.url_mode = show;
-                ui.url_text = ToWide(text);
-                if (show) ui.caret = caret;
-                // The address owns the strip; a list the chain left up (or a
-                // stale batch that arrives meanwhile) must not survive it.
-                ClearCandidates(ui);
-            }
             PostUi([session = request.session] { Render(session); });
             return;
         }
@@ -2396,23 +2802,17 @@ void HandleMessage(Client* client, const Message& request) {
             SendTo(client, HelloReply(request));
             return;
         }
-        case MsgKind::SaveAppMode: {
-            // The shell toggled 中/英 (Shift, language bar, Ctrl+Space): persist
-            // it and flash the badge at the caret it sent along.
-            std::string app;
+        case MsgKind::SetMode: {
+            // Ctrl+Space, the touch keyboard or an IME-aware app changed the
+            // compartment. The engine owns the decision, the persistence and
+            // the strip; the caret only places the badge. The reply carries
+            // the commits so the shell can apply them synchronously, before
+            // TSF tears the composition down for an input-mode change.
             RECT caret{};
-            if (!reader.Str(&app) || !ReadCaret(reader, &caret)) return;
-            const bool chinese = request.flags != 0;
-            SaveAppMode(ToWide(app), chinese);
-            {
-                std::lock_guard<std::mutex> lock(g_state_mutex);
-                const auto it = g_ui.find(request.session);
-                if (it == g_ui.end()) return;
-                it->second.chinese = chinese;
-                it->second.caret = caret;
-                ClearCandidates(it->second);
-            }
-            PostUi([session = request.session] { Render(session, true); });
+            if (!ReadCaret(reader, &caret)) return;
+            const std::vector<UiCommand> commands =
+                ChangeMode(request.session, request.flags != 0, &caret);
+            SendKeyReply(client, request.session, request, true, commands);
             return;
         }
         case MsgKind::ClipboardOps: {

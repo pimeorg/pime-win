@@ -3,7 +3,8 @@
 Windows 平台的拼音输入法：输入法内核直接复用 `pime-core`（WAMR 运行插件链），
 界面部分不引入任何 UI 框架，全部用原生 Win32 + Direct2D 绘制。
 
-- TSF 文本服务（`ITfTextInputProcessorEx`）：应用内直接合成、提交、翻页、选词。
+- TSF 文本服务（`ITfTextInputProcessorEx`）：应用内直接合成、提交；翻页与选词
+  由引擎决定，宿主只执行回传的命令。
 - 输入方案以「方案包」分发：一个目录里带 `scheme.yaml`、链文件和它引用的
   插件副本。Windows 默认只装「拼音」和「英文」两个包；双拼（小鹤 / 自然码 /
   微软 / 搜狗）、五笔 86、仓颉作为可选包留在仓库里，按需构建后导入。方案
@@ -66,7 +67,7 @@ Windows 平台的拼音输入法：输入法内核直接复用 `pime-core`（WAM
 ```
 src/tsf        TSF 文本服务（注册、键事件、composition、显示属性）
 src/ui         候选窗口与模式气泡（纯 Win32/D2D）
-src/engine     pime-core 宿主封装（进程内 worker + 会话）
+src/engine     pime-core 宿主、键语义与候选/剪贴板状态（进程内 worker + 会话）
 src/common     日志、设置（注册表）、Win32 工具
 src/app        设置窗口与统一入口（--install/--demo/--keys）
 src/demo       RichEdit 测试宿主（pime.exe --demo）
@@ -175,11 +176,17 @@ settings:
 
 ## 实现说明
 
-- 内核静态链接进 `pime_tsf.dll`：TSF DLL 会被加载进任意宿主进程，不能依赖
-  相对路径查找 `pime_core.dll`；方案包从 DLL 所在目录的 `schemes/` 读取。
-  注册表里的 `Chain` 保存方案 id（如 `pinyin.cbor`），引擎再按 id 找到包内
-  的链和插件目录；用户对方案的改动写在
-  `%LOCALAPPDATA%\PIME\schemes\<id>\custom.cbor`，优先于包内原链。
+- 内核链接进 `pime_engine.exe`，与 `pime_tsf.dll` 一起 staging：DLL 从自身所在
+  目录启动引擎，引擎也从该目录读 `schemes/`。注册表里的 `Chain` 保存方案 id
+  （如 `pinyin.cbor`），引擎再按 id 找到包内的链和插件目录；用户对方案的改动
+  写在 `%LOCALAPPDATA%\PIME\schemes\<id>\custom.cbor`，优先于包内原链。
+- 宿主只做适配与执行：`pime_tsf.dll` 把每个键（含 Shift 抬起时“另一键是否按下”
+  的机械标记）、焦点和光标前后文转发给引擎，并执行引擎回传的
+  composition / commit / hide 命令。按键归属由引擎按会话下发 `InputState`
+  （键类掩码 + 显式组合键，例如剪贴板里的 Ctrl+P），宿主只按掩码机械匹配，
+  不判断拼音、标点、v-mode 或网址。Enter 提交、标点“先提交预编辑再转换、插件
+  不改写时原样上屏”、Shift 轻按切中英、Shift+字母大写和网址模式都在引擎里实现；
+  引擎随 `pime_engine.exe` 重启即生效，不需要重启宿主进程。
 - 只有一个前端 exe：设置窗口、安装器、`--demo` 测试编辑器和 `--keys` 内核
   探针都从 `pime.exe` 进入；安装/卸载按钮用 `runas` 重新启动自身。
 - 候选窗口不接收激活（`WS_EX_NOACTIVATE`），鼠标命中检测在分层位图上完成；
@@ -202,16 +209,17 @@ settings:
 - 组合文本的显示属性通过 `GUID_PROP_ATTRIBUTE` 设置，值是
   `ITfCategoryMgr::RegisterGUID` 返回的 atom（`VT_I4`），不是属性对象本身。
 - 插件链在空格/回车/鼠标选词时会自行清空拼音缓冲，但数字键选词不会；
-  提交后宿主统一 `Reset` 会话，避免下一键在旧拼音上继续组合。
-- 中文标点由方案包里的 `pime-punctuation-zh` 处理：宿主把标点键连同光标前后
-  文本（`surrounding_before` / `surrounding_after`）发给引擎，插件决定全角 /
-  半角与引号；`v` 开头的数字/表达式模式保留 ASCII 运算符，组合中的 `'` 由
-  宿主标记为原始输入（`PIME_KEY_LITERAL`），插件不改写。
+  引擎在提交后统一 `Reset` 会话，避免下一键在旧拼音上继续组合。
+- 中文标点由方案包里的 `pime-punctuation-zh` 处理：引擎把标点键连同光标前后
+  文本（`surrounding_before` / `surrounding_after`）发给插件，插件决定全角 /
+  半角与引号；有预编辑时引擎先按空格提交候选，再把标点交给插件，插件不改写
+  时引擎把原字符作为提交回给宿主。`v` 开头的数字/表达式模式保留 ASCII 运算符，
+  组合中的 `'` 由引擎标记为原始输入（`PIME_KEY_LITERAL`），插件不改写。
 - 网址输入模式：中文模式下拼音缓冲尚未选词时按 `.`（任意内容，`www` 只是其中
-  一种），或 `http` / `https` / `ftp` / `ftps` / `file` 后按 `:`，宿主把缓冲移入
+  一种），或 `http` / `https` / `ftp` / `ftps` / `file` 后按 `:`，引擎把缓冲移入
   候选条（标「网址」）并进入 URL 模式；之后的字母、数字和标点追加到候选条，
   退格修正，不再上报链。空格 / 回车 / Tab / 方向键 / 删除先把网址一次性上屏再
-  放行该键，Esc 放弃；网址期间也不推送光标前缀，避免预测条盖住地址。因此想输入
+  放行该键，Esc 放弃；网址期间引擎忽略光标前缀，避免预测条盖住地址。因此想输入
   中文句号时先空格选词再按 `.`。
 - 拼音光标：`pime-pinyin-parse` 在缓冲里维护插入光标，左右键在拼音中间移动它，
   字母在光标处插入、退格删前一个字节，宿主按引擎回报的 `cursor` 摆放插入符

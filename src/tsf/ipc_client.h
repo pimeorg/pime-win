@@ -47,13 +47,16 @@ public:
     void CloseSession(SessionId session);
     KeyResult Key(SessionId session, const KeyEvent& event);
     // Same, carrying the caret's surrounding text so the chain can decide on
-    // this key without a separate prediction pass. `literal` says the host
-    // routed the key as raw input rather than a punctuation mark.
+    // this key without a separate prediction pass. `flags` carries the shell's
+    // mechanical notes (see kKeyFlag* in common/ipc.h).
     KeyResult Key(SessionId session, const KeyEvent& event,
                   const std::string& before, const std::string& after,
-                  bool literal = false);
+                  uint32_t flags = 0);
     KeyResult Select(SessionId session, uint32_t index);
-    void Focus(SessionId session, bool focused);
+    // Focus(false) makes the engine flush what it owns (an address in the strip)
+// and returns the commands the shell must apply before the document goes away.
+    void Focus(SessionId session, bool focused,
+               std::vector<UiCommand>* commands = nullptr);
     void Reset(SessionId session);
     void UpdateContext(SessionId session, const std::wstring& app,
                        uint32_t field_type, uint32_t host_caps);
@@ -61,26 +64,23 @@ public:
     // continuations. Fire-and-forget: the engine draws the resulting strip.
     void Surrounding(SessionId session, const std::string& before,
                      const std::string& after);
-    // The address typed in URL mode lives in the strip, not the document:
-    // the engine draws it at `caret`. An empty text hides the strip.
-    void UrlMode(SessionId session, const std::wstring& text, const RECT& caret);
     bool TakeAsync(SessionId session, std::vector<UiCommand>* out);
-    // A mode the engine switched on its own (chip click); cleared on read.
+    // A mode the engine switched on its own (chip click, Shift tap); cleared
+    // on read.
     bool TakeModeChange(SessionId session, bool* chinese);
-    // The engine opened (or closed) the clipboard candidate list; cleared on
-    // read. The host claims keys while it is up, but Enter must reach the
-    // engine instead of committing the (empty) composition.
-    bool TakeClipboardMode(SessionId session, bool* up);
+    // The engine's current key-claim policy for this session. The shell reads
+    // it from the last reply/push and never decides on its own.
+    InputState state(SessionId session) const;
     // Where the composition ends, in the host's physical pixels (the caller
     // de-virtualizes, so the engine never scales). Places the strip.
     void SendCaret(SessionId session, const RECT& caret);
     // The host went away (minimize, focus loss, commit): drop the strip.
     void HideCandidates(SessionId session);
-    // Persists the per-app mode in the engine: inside a packaged host the
-    // shell's own HKCU writes land in a private, virtualized copy. The caret
-    // travels along so the engine can flash the mode badge in place.
-    void SaveAppMode(SessionId session, const std::wstring& app, bool chinese,
-                     const RECT& caret);
+    // The compartment (Ctrl+Space, touch keyboard, an IME-aware app) changed
+    // 中/英. The engine owns the decision and the per-app persistence; the
+    // caret travels along so it can flash the mode badge in place.
+    void SetMode(SessionId session, const RECT& caret, bool chinese,
+                 std::vector<UiCommand>* commands = nullptr);
     // Re-reads settings from the engine and caches them; use after the
     // PIME.ConfigChanged broadcast. Returns false when the engine is gone.
     bool RefreshSettings();
@@ -109,6 +109,7 @@ private:
         uint32_t field_type = 0;
         uint32_t host_caps = 0;
         uint32_t page_size = 0;
+        InputState state;
     };
 
     void Supervise();
@@ -141,12 +142,11 @@ private:
     bool reply_ready_ = false;
     Message reply_message_;
 
-    std::mutex sessions_mutex_;
+    mutable std::mutex sessions_mutex_;
     std::map<SessionId, Tracked> sessions_;
     std::map<uint64_t, SessionId> remote_to_local_;
     std::map<SessionId, std::vector<UiCommand>> pending_;
     std::map<SessionId, bool> mode_pending_;
-    std::map<SessionId, bool> clipboard_pending_;
     SessionId next_session_ = 1;
     std::wstring version_;
     mutable std::mutex settings_mutex_;

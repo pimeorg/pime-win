@@ -193,7 +193,7 @@ void IpcClient::ReadLoop() {
     while (ReadMessage(pipe_, &message)) {
         if (message.kind == MsgKind::UiCommands ||
             message.kind == MsgKind::ModeChanged ||
-            message.kind == MsgKind::ClipboardMode) {
+            message.kind == MsgKind::InputState) {
             DispatchPush(message);
             continue;
         }
@@ -267,8 +267,9 @@ void IpcClient::DispatchPush(const Message& message) {
         if (it == remote_to_local_.end()) return;
         if (message.kind == MsgKind::ModeChanged) {
             mode_pending_[it->second] = message.flags != 0;
-        } else if (message.kind == MsgKind::ClipboardMode) {
-            clipboard_pending_[it->second] = message.flags != 0;
+        } else if (message.kind == MsgKind::InputState) {
+            ByteReader reader(message.payload.data(), message.payload.size());
+            if (!DecodeInputState(reader, &sessions_[it->second].state)) return;
         } else {
             std::vector<UiCommand> commands;
             ByteReader reader(message.payload.data(), message.payload.size());
@@ -298,7 +299,10 @@ bool IpcClient::ReopenSessions() {
         if (!Request(MsgKind::OpenSession, 0, 0, writer.data(), &reply)) continue;
         if (!reply.session) continue;
         std::lock_guard<std::mutex> lock(sessions_mutex_);
-        sessions_[entry.first].remote = reply.session;
+        Tracked& tracked = sessions_[entry.first];
+        tracked.remote = reply.session;
+        ByteReader reader(reply.payload.data(), reply.payload.size());
+        DecodeInputState(reader, &tracked.state);
         remote_to_local_[reply.session] = entry.first;
     }
     return true;
@@ -316,11 +320,12 @@ SessionId IpcClient::OpenSession(HWND notify, const std::wstring& app,
     Message reply;
     if (!Request(MsgKind::OpenSession, 0, 0, writer.data(), &reply)) return 0;
     if (!reply.session) return 0;
-    if (chinese) {
-        uint32_t mode = 0;
+    InputState initial;
+    {
         ByteReader reader(reply.payload.data(), reply.payload.size());
-        if (reader.U32(&mode)) *chinese = mode != 0;
+        if (!DecodeInputState(reader, &initial)) return 0;
     }
+    if (chinese) *chinese = (initial.flags & kInputChinese) != 0;
 
     std::lock_guard<std::mutex> lock(sessions_mutex_);
     const SessionId local = next_session_++;
@@ -331,6 +336,7 @@ SessionId IpcClient::OpenSession(HWND notify, const std::wstring& app,
     tracked.field_type = field_type;
     tracked.host_caps = host_caps;
     tracked.page_size = page_size;
+    tracked.state = std::move(initial);
     sessions_[local] = tracked;
     remote_to_local_[reply.session] = local;
     return local;
@@ -345,7 +351,6 @@ void IpcClient::CloseSession(SessionId session) {
     remote_to_local_.erase(it->second.remote);
     pending_.erase(session);
     mode_pending_.erase(session);
-    clipboard_pending_.erase(session);
     sessions_.erase(it);
 }
 
@@ -355,7 +360,7 @@ KeyResult IpcClient::Key(SessionId session, const KeyEvent& event) {
 
 KeyResult IpcClient::Key(SessionId session, const KeyEvent& event,
                          const std::string& before, const std::string& after,
-                         bool literal) {
+                         uint32_t flags) {
     KeyResult result;
     if (!ready_) return result;
     ByteWriter writer;
@@ -366,13 +371,18 @@ KeyResult IpcClient::Key(SessionId session, const KeyEvent& event,
     writer.Str(before);
     writer.Str(after);
     Message reply;
-    if (!Request(MsgKind::Key, session, literal ? 1u : 0u, writer.data(),
-                 &reply)) {
+    if (!Request(MsgKind::Key, session, flags, writer.data(), &reply)) {
         return result;
     }
     result.handled = reply.flags != 0;
     ByteReader reader(reply.payload.data(), reply.payload.size());
     DecodeCommands(reader, &result.commands);
+    InputState state;
+    if (DecodeInputState(reader, &state)) {
+        std::lock_guard<std::mutex> lock(sessions_mutex_);
+        const auto it = sessions_.find(session);
+        if (it != sessions_.end()) it->second.state = std::move(state);
+    }
     return result;
 }
 
@@ -386,23 +396,53 @@ KeyResult IpcClient::Select(SessionId session, uint32_t index) {
     result.handled = reply.flags != 0;
     ByteReader reader(reply.payload.data(), reply.payload.size());
     DecodeCommands(reader, &result.commands);
+    InputState state;
+    if (DecodeInputState(reader, &state)) {
+        std::lock_guard<std::mutex> lock(sessions_mutex_);
+        const auto it = sessions_.find(session);
+        if (it != sessions_.end()) it->second.state = std::move(state);
+    }
     return result;
 }
 
-void IpcClient::Focus(SessionId session, bool focused) {
-    Send(MsgKind::Focus, session, focused ? 1 : 0, std::string());
+void IpcClient::Focus(SessionId session, bool focused,
+                      std::vector<UiCommand>* commands) {
+    Message reply;
+    if (!Request(MsgKind::Focus, session, focused ? 1 : 0, std::string(),
+                 &reply)) {
+        return;
+    }
+    ByteReader reader(reply.payload.data(), reply.payload.size());
+    if (commands) DecodeCommands(reader, commands);
+    InputState state;
+    if (DecodeInputState(reader, &state)) {
+        std::lock_guard<std::mutex> lock(sessions_mutex_);
+        const auto it = sessions_.find(session);
+        if (it != sessions_.end()) it->second.state = std::move(state);
+    }
 }
 
 void IpcClient::Reset(SessionId session) {
     Send(MsgKind::Reset, session, 0, std::string());
 }
 
-void IpcClient::SaveAppMode(SessionId session, const std::wstring& app, bool chinese,
-                            const RECT& caret) {
+void IpcClient::SetMode(SessionId session, const RECT& caret, bool chinese,
+                        std::vector<UiCommand>* commands) {
     ByteWriter writer;
-    writer.Str(ToUtf8(app));
     WriteCaret(writer, caret);
-    Send(MsgKind::SaveAppMode, session, chinese ? 1 : 0, writer.data());
+    Message reply;
+    if (!Request(MsgKind::SetMode, session, chinese ? 1 : 0, writer.data(),
+                 &reply)) {
+        return;
+    }
+    ByteReader reader(reply.payload.data(), reply.payload.size());
+    if (commands) DecodeCommands(reader, commands);
+    InputState state;
+    if (DecodeInputState(reader, &state)) {
+        std::lock_guard<std::mutex> lock(sessions_mutex_);
+        const auto it = sessions_.find(session);
+        if (it != sessions_.end()) it->second.state = std::move(state);
+    }
 }
 
 void IpcClient::SendCaret(SessionId session, const RECT& caret) {
@@ -424,13 +464,10 @@ bool IpcClient::TakeModeChange(SessionId session, bool* chinese) {
     return true;
 }
 
-bool IpcClient::TakeClipboardMode(SessionId session, bool* up) {
+InputState IpcClient::state(SessionId session) const {
     std::lock_guard<std::mutex> lock(sessions_mutex_);
-    const auto it = clipboard_pending_.find(session);
-    if (it == clipboard_pending_.end()) return false;
-    *up = it->second;
-    clipboard_pending_.erase(it);
-    return true;
+    const auto it = sessions_.find(session);
+    return it == sessions_.end() ? InputState() : it->second.state;
 }
 
 void IpcClient::UpdateContext(SessionId session, const std::wstring& app,
@@ -450,13 +487,6 @@ void IpcClient::Surrounding(SessionId session, const std::string& before,
     Send(MsgKind::Surrounding, session, 0, writer.data());
 }
 
-void IpcClient::UrlMode(SessionId session, const std::wstring& text,
-                        const RECT& caret) {
-    ByteWriter writer;
-    writer.Str(ToUtf8(text));
-    WriteCaret(writer, caret);
-    Send(MsgKind::UrlMode, session, text.empty() ? 0 : 1, writer.data());
-}
 
 bool IpcClient::RefreshSettings() {
     ByteWriter writer;

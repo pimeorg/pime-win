@@ -374,7 +374,7 @@ public:
     STDMETHODIMP OnClick(TfLBIClick click, POINT point,
                          const RECT* area) override {
         (void)area;
-        if (click == TF_LBI_CLK_LEFT) ToggleChinese();
+        if (click == TF_LBI_CLK_LEFT) RequestMode(!chinese_);
         else if (click == TF_LBI_CLK_RIGHT) ShowContextMenu(point);
         return S_OK;
     }
@@ -434,7 +434,7 @@ public:
         if (FAILED(open_close_->GetValue(&value))) return S_OK;
         const bool open = value.vt == VT_I4 && value.lVal != 0;
         VariantClear(&value);
-        if (open != chinese_) ApplyMode(open);
+        if (open != chinese_) RequestMode(open);
         return S_OK;
     }
 
@@ -480,21 +480,6 @@ public:
         // or the app typed on its own without going through the IME.
         context_before_ = before;
         context_after_ = after;
-        // The address being typed in URL mode is not in the document yet: keep
-        // the cached context in step, but do not let the chain predict from a
-        // half-typed address (and do not report it when the mode ends).
-        if (url_mode_) {
-            reported_before_ = before;
-            reported_valid_ = true;
-            // A click or a scroll can move the caret under the strip.
-            if (have_caret &&
-                (caret.left != url_caret_.left || caret.top != url_caret_.top ||
-                 caret.bottom != url_caret_.bottom)) {
-                url_caret_ = caret;
-                SendUrlStrip();
-            }
-            return;
-        }
         // Focusing a field must not pop a strip on its own: the first read is
         // only the baseline the next ones compare against.
         const bool baseline = !reported_valid_;
@@ -546,14 +531,11 @@ public:
     STDMETHODIMP OnKillThreadFocus() override {
         shift_down_ = shift_used_ = false;
         thread_focused_ = false;
-        // A half-typed address would be lost with the strip; type it out the
-        // way a preedit is committed on focus loss.
-        FlushUrl();
-        clipboard_up_ = false;
         if (composition_) CancelComposition();
         if (session_) {
-            IpcClient::Instance().HideCandidates(session_);
-            IpcClient::Instance().Focus(session_, false);
+            std::vector<UiCommand> commands;
+            IpcClient::Instance().Focus(session_, false, &commands);
+            ApplyCommands(commands);
         }
         return S_OK;
     }
@@ -589,214 +571,56 @@ public:
         if (shift_down_) shift_used_ = true;
         if (!ShouldClaim(vkey, lparam) || !session_) return S_OK;
 
-        // The clipboard list owns its keys: type-to-filter, digits, arrows,
-        // Backspace, Esc and Enter all go straight to the engine. Bypass the
-        // composition and punctuation paths below.
-        if (clipboard_up_) {
-            KeyEvent event;
-            event.keycode = static_cast<uint32_t>(vkey);
-            event.text = KeyText(vkey, lparam);
-            if (vkey == VK_PACKET) event.keycode = PacketKeycode(event.text);
-            event.modifiers = 0;
-            if (ModifierDown(VK_SHIFT)) event.modifiers |= 1;
-            if (ModifierDown(VK_CONTROL)) event.modifiers |= 2;
-            if (ModifierDown(VK_MENU)) event.modifiers |= 4;
-            event.action = PIME_KEY_DOWN;
-            const KeyResult result = IpcClient::Instance().Key(
-                session_, event, std::string(), std::string(), true);
-            const bool applied = ApplyCommands(result.commands);
-            if (result.handled && applied) {
-                *eaten = TRUE;
-            } else if (!applied) {
-                DropPreedit();
-            }
-            return S_OK;
-        }
-
-        // The address is in the strip: keys edit it there until one that
-        // cannot be part of it commits it and goes on to the app.
-        if (url_mode_) {
-            HandleUrlKey(vkey, lparam, eaten);
-            return S_OK;
-        }
-
-        // Enter commits the pinyin as it was typed; Space is the key that
-        // picks the first candidate. The chain maps both to the same commit,
-        // so handle Enter here and keep it out of the engine.
-        // With the clipboard list up there is no composition: Enter picks the
-        // highlighted entry in the engine, it must not commit an empty raw
-        // string here.
-        if (vkey == VK_RETURN &&
-            (composition_ || (candidates_up_ && !clipboard_up_))) {
-            const std::wstring text = composition_text_;
-            bool committed = false;
-            if (context_) {
-                committed = SUCCEEDED(RequestEdit([&](TfEditCookie ec) {
-                    CommitInContext(ec, text);
-                }));
-            }
-            if (!committed) {
-                DropPreedit();
-            } else {
-                candidates_up_ = false;
-                IpcClient::Instance().HideCandidates(session_);
-                IpcClient::Instance().Reset(session_);
-            }
-            if (committed) *eaten = TRUE;
-            return S_OK;
-        }
-
-        // A mark typed while composing commits the selected candidate first,
-        // then goes in as the chain decides; while idle it is inserted
-        // directly. v-mode expressions ("v1.5") keep their ASCII operators and
-        // single quotes stay syllable separators ("xi'an").
-        const std::string ascii = KeyText(vkey, lparam);
-        // With Shift held a letter is typed as an uppercase character: it
-        // goes into the document as is, instead of the pinyin buffer, which
-        // lowercases it. An in-flight composition is finished as its raw
-        // pinyin first so the typed letters are not lost.
-        if (shift_down_ && IsLetter(ascii)) {
-            std::wstring letter = ToWide(ascii);
-            if (letter[0] >= L'a' && letter[0] <= L'z') {
-                letter[0] = static_cast<wchar_t>(letter[0] - L'a' + L'A');
-            }
-            const std::wstring text = composition_text_ + letter;
-            bool committed = false;
-            if (context_) {
-                committed = SUCCEEDED(RequestEdit([&](TfEditCookie ec) {
-                    CommitInContext(ec, text);
-                }));
-            }
-            if (!committed) {
-                DropPreedit();
-            } else {
-                candidates_up_ = false;
-                IpcClient::Instance().HideCandidates(session_);
-                IpcClient::Instance().Reset(session_);
-            }
-            if (committed) *eaten = TRUE;
-            return S_OK;
-        }
-        // The punctuation plugin decides full/half-width from the caret's
-        // neighbourhood, so read it now: the idle poll can be up to a poll
-        // interval behind a click, paste or caret move.
-        if (!composition_ && !candidates_up_ && context_ &&
-            IsPunctuationKey(ascii)) {
+        const std::string text = KeyText(vkey, lparam);
+        // Smart punctuation decides from the caret's neighbourhood; a click or
+        // paste can move it between polls. Refresh for printable symbols so the
+        // plugin sees the real context. This is a mechanical read: no key
+        // semantics are inferred here.
+        if (!composition_ && IsSymbolCharacter(text) && context_) {
             RequestEdit([&](TfEditCookie ec) {
                 ReadSurrounding(ec, &context_before_, &context_after_);
             }, true);
         }
-        const bool v_mode =
-            !composition_text_.empty() &&
-            (composition_text_[0] == L'v' || composition_text_[0] == L'V');
-        // The apostrophe is a syllable separator inside a preedit, not a mark.
-        const bool is_mark =
-            FullWidthMark(ascii) != nullptr || ascii == "\"" ||
-            (ascii == "'" && composition_text_.empty());
-        // While a composition is up '-' and '=' page the strip like
-        // PageUp/PageDown (the chain maps them to pageup/pagedown), so they
-        // must reach the engine instead of being typed as marks.
-        const bool paging_mark =
-            is_mark && !(v_mode && IsVModeOperator(ascii)) &&
-            (composition_ || candidates_up_) && IsPagingKey(vkey);
-        // Hands the mark to the chain. The punctuation plugin converts it or
-        // declines; declining types the key as-is so it never vanishes.
-        auto type_mark = [&]() -> bool {
-            if (composition_ || candidates_up_) {
-                KeyEvent space;
-                space.keycode = VK_SPACE;
-                space.action = PIME_KEY_DOWN;
-                ApplyCommands(IpcClient::Instance().Key(session_, space).commands);
-                if (composition_ || candidates_up_) {
-                    // The space found nothing to commit; the mark still ends
-                    // the preedit, so drop the engine's copy of it.
-                    IpcClient::Instance().HideCandidates(session_);
-                    IpcClient::Instance().Reset(session_);
-                }
-            }
-            const std::string before = ToUtf8(context_before_);
-            const std::string after = ToUtf8(context_after_);
-            KeyEvent mark;
-            mark.keycode = static_cast<uint32_t>(vkey);
-            if (vkey == VK_PACKET) mark.keycode = PacketKeycode(ascii);
-            mark.modifiers = 0;
-            mark.action = PIME_KEY_DOWN;
-            mark.text = ascii;
-            const KeyResult result =
-                IpcClient::Instance().Key(session_, mark, before, after);
-            bool commit_present = false;
-            for (const UiCommand& command : result.commands) {
-                if (command.kind == UiKind::Commit) commit_present = true;
-            }
-            if (commit_present) {
-                ApplyCommands(result.commands);
-                return true;
-            }
-            // The chain may have taken the mark into its buffer (an apostrophe
-            // is a syllable separator); the host types it itself below, so drop
-            // that copy or the next surrounding push commits it again.
-            IpcClient::Instance().HideCandidates(session_);
-            IpcClient::Instance().Reset(session_);
-            bool committed = false;
-            if (context_) {
-                committed = SUCCEEDED(RequestEdit([&](TfEditCookie ec) {
-                    CommitInContext(ec, ToWide(ascii));
-                }));
-            }
-            return committed;
-        };
-        if (is_mark && !(v_mode && IsVModeOperator(ascii)) && !paging_mark) {
-            // "www." and "scheme:" start a URL: the pinyin buffer so far is
-            // committed as typed, not as a candidate, and the rest of the
-            // address bypasses the chain until a terminator key.
-            if (StartsUrlInput(ascii)) {
-                *eaten = TRUE;
-                return S_OK;
-            }
-            // A mark that could not be delivered must not vanish with the key:
-            // let it reach the app as typed instead of swallowing it.
-            if (type_mark()) {
-                *eaten = TRUE;
-            } else {
-                DropPreedit();
-            }
-            return S_OK;
-        }
 
         KeyEvent event;
         event.keycode = static_cast<uint32_t>(vkey);
-        // A packet carries the character rather than a key; give the chain the
-        // key a physical keyboard would have sent so digit selection and the
-        // keymap behave the same through a remote-control session.
-        if (vkey == VK_PACKET) event.keycode = PacketKeycode(ascii);
+        if (vkey == VK_PACKET) event.keycode = PacketKeycode(text);
         event.modifiers = 0;
         if (ModifierDown(VK_SHIFT)) event.modifiers |= 1;
         if (ModifierDown(VK_CONTROL)) event.modifiers |= 2;
         if (ModifierDown(VK_MENU)) event.modifiers |= 4;
+        if (ModifierDown(VK_LWIN) || ModifierDown(VK_RWIN)) event.modifiers |= 8;
         event.action = PIME_KEY_DOWN;
-        event.text = KeyText(vkey, lparam);
+        event.text = text;
 
-        // The engine owns paging: it sees the same key and redraws its strip.
-        // This is raw input, not a punctuation mark (the mark path above is),
-        // so the chain must not rewrite it.
         const KeyResult result = IpcClient::Instance().Key(
-            session_, event, std::string(), std::string(), true);
-        // Only eat the key when its output actually reached the document; a
-        // refused edit session must not leave the user with dead keys.
-        const bool applied = ApplyCommands(result.commands);
-        if (result.handled && applied) {
-            *eaten = TRUE;
-            return S_OK;
+            session_, event, ToUtf8(context_before_), ToUtf8(context_after_));
+        bool commit_command = false;
+        for (const UiCommand& command : result.commands) {
+            if (command.kind == UiKind::Commit) commit_command = true;
         }
+        const bool applied = ApplyCommands(result.commands);
         if (!applied) {
             DropPreedit();
             return S_OK;
         }
-        // A paging key the chain could not use (no candidates to page) still
-        // ends the preedit with its mark, as it did before paging existed.
-        if (paging_mark) {
-            if (type_mark()) *eaten = TRUE;
-            else DropPreedit();
+        if (commit_command) {
+            // The engine decided the text and whether the key itself also
+            // reaches the app (a URL terminator commits and passes through).
+            *eaten = result.handled ? TRUE : FALSE;
+            return S_OK;
+        }
+        if (result.handled) {
+            *eaten = TRUE;
+            return S_OK;
+        }
+        // The chain did not consume the key: type the character it produced,
+        // or let the app have keys that produce none.
+        if (!text.empty() && context_ &&
+            SUCCEEDED(RequestEdit([&](TfEditCookie ec) {
+                CommitInContext(ec, ToWide(text));
+            }))) {
+            *eaten = TRUE;
         }
         return S_OK;
     }
@@ -804,14 +628,23 @@ public:
         if (!eaten) return E_INVALIDARG;
         *eaten = FALSE;
         if (vkey != VK_SHIFT) return S_OK;
-        const bool plain = !ModifierDown(VK_CONTROL) && !ModifierDown(VK_MENU) &&
-                           !ModifierDown(VK_LWIN) && !ModifierDown(VK_RWIN);
-        const bool tapped = shift_down_ && !shift_used_ && plain;
+        // The shell reports the gesture mechanically; the engine decides
+        // whether it is a tap and whether 中/英 changes.
+        const bool used = shift_used_;
         shift_down_ = false;
         shift_used_ = false;
-        // Shift types uppercase in a URL; it must not switch to English and
-        // drop the address.
-        if (tapped && engine_ready_ && !url_mode_) ToggleChinese();
+        if (!engine_ready_ || !session_) return S_OK;
+        KeyEvent event;
+        event.keycode = VK_SHIFT;
+        event.modifiers = 0;
+        if (ModifierDown(VK_CONTROL)) event.modifiers |= 2;
+        if (ModifierDown(VK_MENU)) event.modifiers |= 4;
+        if (ModifierDown(VK_LWIN) || ModifierDown(VK_RWIN)) event.modifiers |= 8;
+        event.action = PIME_KEY_UP;
+        const KeyResult result = IpcClient::Instance().Key(
+            session_, event, std::string(), std::string(),
+            used ? kKeyFlagShiftUsed : 0);
+        ApplyCommands(result.commands);
         return S_OK;
     }
     STDMETHODIMP OnPreservedKey(ITfContext*, REFGUID, BOOL* eaten) override {
@@ -825,7 +658,6 @@ public:
         composition_.Reset();
         composition_range_.Reset();
         composition_text_.clear();
-        clipboard_up_ = false;
         if (session_) {
             IpcClient::Instance().HideCandidates(session_);
             IpcClient::Instance().Reset(session_);
@@ -900,219 +732,80 @@ private:
     // "mine" here and then declines in OnKeyDown loses the key in hosts that
     // do not re-dispatch it (Scintilla, remote-control sessions), which is how
     // digits and "/" stop working in Chinese mode.
+    // Claim a key only when the engine's published state says it wants that
+    // class of key. The shell computes the class from the key and the character
+    // the layout produced; it applies no IME rule of its own.
     bool ShouldClaim(WPARAM vkey, LPARAM lparam) {
         if (vkey == VK_SHIFT) return true;
-        if (!engine_ready_ || !session_ || !chinese_) return false;
-        // The URL lives in the strip, so the keys that extend or end it must
-        // reach OnKeyDown. Modifier shortcuts stay with the app; the address
-        // is still in the strip when they return.
-        if (url_mode_) {
-            if (ModifierDown(VK_CONTROL) || ModifierDown(VK_MENU) ||
-                ModifierDown(VK_LWIN) || ModifierDown(VK_RWIN)) {
-                return false;
+        if (!engine_ready_ || !session_) return false;
+        uint32_t modifiers = 0;
+        if (ModifierDown(VK_SHIFT)) modifiers |= 1;
+        if (ModifierDown(VK_CONTROL)) modifiers |= 2;
+        if (ModifierDown(VK_MENU)) modifiers |= 4;
+        if (ModifierDown(VK_LWIN) || ModifierDown(VK_RWIN)) modifiers |= 8;
+        const InputState state = IpcClient::Instance().state(session_);
+        if (modifiers & (2 | 4 | 8)) {
+            // Modifier shortcuts stay with the app unless the engine listed
+            // this exact combination (the clipboard list's Ctrl+P).
+            for (const InputClaimKey& key : state.claim_keys) {
+                if (vkey == key.keycode &&
+                    (modifiers & key.modifiers) == key.modifiers) {
+                    return true;
+                }
             }
-            return IsEditingKey(vkey) || !KeyText(vkey, lparam).empty();
-        }
-        // Ctrl+P pins/unpins the highlighted clipboard entry; everything else
-        // with a modifier stays with the app.
-        if (clipboard_up_ && vkey == 'P' && ModifierDown(VK_CONTROL) &&
-            !ModifierDown(VK_MENU) && !ModifierDown(VK_SHIFT) &&
-            !ModifierDown(VK_LWIN) && !ModifierDown(VK_RWIN)) {
-            return true;
-        }
-        if (ModifierDown(VK_CONTROL) || ModifierDown(VK_MENU) ||
-            ModifierDown(VK_LWIN) || ModifierDown(VK_RWIN)) {
             return false;
         }
         // Shift+arrows select text in the app; only plain arrows move the
         // candidate selection.
-        if ((vkey == VK_LEFT || vkey == VK_RIGHT) && ModifierDown(VK_SHIFT)) {
+        if ((vkey == VK_LEFT || vkey == VK_RIGHT) && (modifiers & 1)) {
             return false;
         }
-        const std::string text = KeyText(vkey, lparam);
-        if (composition_ || candidates_up_ || clipboard_up_) {
-            // While a preedit or the clipboard list is up the IME owns every
-            // key that can extend, pick, commit or cancel it, including digits
-            // and space.
-            return !text.empty() || IsEditingKey(vkey);
-        }
-        // Idle: letters start a preedit and Chinese marks are converted; a
-        // digit, space or plain symbol would only be handed back unchanged, so
-        // leave it to the app instead of claiming and dropping it.
-        return IsLetter(text) || IsPunctuationKey(text);
+        return (state.claim & KeyClassOf(vkey, KeyText(vkey, lparam))) != 0;
     }
 
-    static bool IsPunctuationKey(const std::string& text) {
-        return FullWidthMark(text) != nullptr || text == "\"" || text == "'";
-    }
-
-    // A URL starts whenever uncommitted text is followed by ".": nothing was
-    // chosen as Chinese yet, so the dot is address syntax rather than a full
-    // stop. A scheme name followed by ":" works the same way. The text so far
-    // leaves the preedit and moves into the candidate strip, where the rest of
-    // the address is collected until a key that cannot be part of it ends the
-    // mode.
-    bool StartsUrlInput(const std::string& ascii) {
-        if (composition_text_.empty() || ascii.size() != 1) return false;
-        const bool dot = ascii == ".";
-        const bool scheme =
-            ascii == ":" &&
-            (composition_text_ == L"http" || composition_text_ == L"https" ||
-             composition_text_ == L"ftp" || composition_text_ == L"ftps" ||
-             composition_text_ == L"file");
-        if (!dot && !scheme) return false;
-        const std::wstring text = composition_text_ + ToWide(ascii);
-        RECT caret{};
-        bool have_caret = false;
-        bool cancelled = false;
-        if (context_) {
-            cancelled = SUCCEEDED(RequestEdit([&](TfEditCookie ec) {
-                // The address is about to live in the strip: read where it
-                // starts, then drop the preedit without committing it.
-                have_caret = CaretRect(ec, &caret);
-                EndCompositionInContext(ec, false);
-            }));
-        }
-        if (!cancelled) {
-            DropPreedit();
-            return false;
-        }
-        composition_.Reset();
-        composition_range_.Reset();
-        composition_text_.clear();
-        candidates_up_ = false;
-        if (session_) {
-            IpcClient::Instance().HideCandidates(session_);
-            IpcClient::Instance().Reset(session_);
-        }
-        url_text_ = text;
-        url_caret_ = caret;
-        url_mode_ = true;
-        SendUrlStrip();
-        return true;
-    }
-
-    void SendUrlStrip() {
-        if (session_) IpcClient::Instance().UrlMode(session_, url_text_, url_caret_);
-    }
-
-    // Ends URL mode without typing the address out (Esc, or a refused edit).
-    void DropUrl() {
-        url_text_.clear();
-        url_mode_ = false;
-        SendUrlStrip();
-    }
-
-    // Types the buffered address into the document and ends URL mode. Returns
-    // false when the host refused the edit; the strip keeps the text then.
-    bool CommitUrl() {
-        const std::wstring text = url_text_;
-        bool committed = false;
-        if (context_) {
-            committed = SUCCEEDED(RequestEdit([&](TfEditCookie ec) {
-                CommitInContext(ec, text);
-            }));
-        }
-        if (!committed) return false;
-        DropUrl();
-        // The document now holds the address; keep the idle poll from
-        // reporting it as an app-side edit.
-        reported_before_ = context_before_;
-        reported_valid_ = true;
-        return true;
-    }
-
-    // Ends URL mode when the document is going away: type the address out,
-    // or drop it if the host refuses the edit.
-    void FlushUrl() {
-        if (url_mode_ && !CommitUrl()) DropUrl();
-    }
-
-    // URL mode keys: text extends the address in the strip, backspace edits
-    // it, Esc discards it, and anything else commits it first. Space, Enter,
-    // Tab and navigation keys then still reach the app; a refused commit keeps
-    // the text in the strip for the next key to retry.
-    void HandleUrlKey(WPARAM vkey, LPARAM lparam, BOOL* eaten) {
-        if (vkey == VK_ESCAPE) {
-            DropUrl();
-            *eaten = TRUE;
-            return;
-        }
-        if (vkey == VK_BACK) {
-            if (!url_text_.empty()) url_text_.pop_back();
-            if (url_text_.empty()) {
-                DropUrl();
-            } else {
-                SendUrlStrip();
+    // Mechanical classification of a key, shared with the engine's vocabulary.
+    static uint32_t KeyClassOf(WPARAM vkey, const std::string& text) {
+        if (vkey == VK_SPACE) return kKeyClassSpace;
+        if (!text.empty()) {
+            const unsigned char c = static_cast<unsigned char>(text[0]);
+            if (text.size() == 1) {
+                if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')) {
+                    return kKeyClassLetter;
+                }
+                if (c >= '0' && c <= '9') return kKeyClassDigit;
             }
-            *eaten = TRUE;
-            return;
+            return kKeyClassPrintable;
         }
-        const std::string text = KeyText(vkey, lparam);
-        const bool extend = !IsEditingKey(vkey) && !text.empty() &&
-                            static_cast<unsigned char>(text[0]) >= 0x20 &&
-                            static_cast<unsigned char>(text[0]) != 0x7F;
-        if (extend) {
-            url_text_ += ToWide(text);
-            SendUrlStrip();
-            *eaten = TRUE;
-            return;
-        }
-        *eaten = CommitUrl() ? FALSE : TRUE;
-    }
-
-    // Single ASCII letter. Everything the chain can put into a pinyin buffer.
-    static bool IsLetter(const std::string& text) {
-        if (text.size() != 1) return false;
-        const unsigned char c = static_cast<unsigned char>(text[0]);
-        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
-    }
-
-    // Characters that belong to a v-mode expression ("v1/2+3"); the engine must
-    // keep them in the buffer instead of committing on them.
-    static bool IsVModeOperator(const std::string& text) {
-        if (text.size() != 1) return false;
-        switch (text[0]) {
-            case '+': case '-': case '*': case '/': case '%': case '^':
-            case '(': case ')': case '.': case '=':
-                return true;
-            default:
-                return (text[0] >= '0' && text[0] <= '9');
-        }
-    }
-
-    // Keys the chain treats as candidate paging (pageup/pagedown aliases).
-    static bool IsPagingKey(WPARAM vkey) {
         switch (vkey) {
-            case VK_OEM_MINUS:
-            case VK_OEM_PLUS:
-            case VK_ADD:
-            case VK_SUBTRACT:
-                return true;
-            default:
-                return false;
-        }
-    }
-
-    static bool IsEditingKey(WPARAM vkey) {
-        switch (vkey) {
-            case VK_BACK:
-            case VK_RETURN:
-            case VK_ESCAPE:
-            case VK_SPACE:
-            case VK_PRIOR:
-            case VK_NEXT:
-            case VK_HOME:
-            case VK_END:
-            case VK_UP:
-            case VK_DOWN:
+            case VK_RETURN: return kKeyClassEnter;
+            case VK_ESCAPE: return kKeyClassEscape;
+            case VK_BACK: return kKeyClassBackspace;
+            case VK_DELETE: return kKeyClassDelete;
             case VK_LEFT:
             case VK_RIGHT:
-            case VK_DELETE:
-                return true;
-            default:
-                return false;
+            case VK_UP:
+            case VK_DOWN: return kKeyClassArrow;
+            case VK_PRIOR:
+            case VK_NEXT:
+            case VK_ADD:
+            case VK_SUBTRACT: return kKeyClassPaging;
+            case VK_HOME:
+            case VK_END: return kKeyClassHomeEnd;
+            case VK_TAB: return kKeyClassTab;
+            default: break;
         }
+        if (vkey >= VK_NUMPAD0 && vkey <= VK_NUMPAD9) return kKeyClassDigit;
+        return 0;
+    }
+
+    // A single printable, non-alphanumeric character. Used only to decide
+    // whether smart punctuation needs a fresh surrounding read.
+    static bool IsSymbolCharacter(const std::string& text) {
+        if (text.size() != 1) return false;
+        const unsigned char c = static_cast<unsigned char>(text[0]);
+        return c > 0x20 && c < 0x7F &&
+               !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                 (c >= '0' && c <= '9'));
     }
 
     // Remote-control tools and on-screen keyboards inject keys as unicode
@@ -1154,47 +847,6 @@ private:
         if (c == ' ') return VK_SPACE;
         return VK_PACKET;
     }
-
-    // Full-width form of an ASCII mark, or null when the key is not
-    // punctuation. Only single-byte ASCII input can match. Quotes are not
-    // here: they alternate open/close and need state, handled by the caller.
-    static const wchar_t* FullWidthMark(const std::string& text) {
-        if (text.size() != 1) return nullptr;
-        switch (text[0]) {
-            case ',': return L"，";
-            case '.': return L"。";
-            case '?': return L"？";
-            case '!': return L"！";
-            case ';': return L"；";
-            case ':': return L"：";
-            case '\\': return L"、";
-            case '<': return L"《";
-            case '>': return L"》";
-            case '(': return L"（";
-            case ')': return L"）";
-            case '[': return L"【";
-            case ']': return L"】";
-            case '{': return L"｛";
-            case '}': return L"｝";
-            case '~': return L"～";
-            case '@': return L"＠";
-            case '#': return L"＃";
-            case '$': return L"￥";
-            case '%': return L"％";
-            case '^': return L"＾";
-            case '&': return L"＆";
-            case '*': return L"＊";
-            case '-': return L"－";
-            case '_': return L"＿";
-            case '+': return L"＋";
-            case '=': return L"＝";
-            case '|': return L"｜";
-            case '/': return L"／";
-            case '`': return L"｀";
-            default: return nullptr;
-        }
-    }
-
 
     HRESULT RequestEdit(const std::function<void(TfEditCookie)>& body,
                         bool read_only = false) {
@@ -1328,13 +980,14 @@ private:
     }
 
     void LeaveDocument() {
-        FlushUrl();
         if (composition_) CancelComposition();
-        candidates_up_ = false;
         if (notify_hwnd_) KillTimer(notify_hwnd_, kSurroundingTimer);
         if (session_) {
-            IpcClient::Instance().HideCandidates(session_);
-            IpcClient::Instance().Focus(session_, false);
+            // The engine flushes what it owns (an address in the strip) in its
+            // reply; apply it while the old document is still reachable.
+            std::vector<UiCommand> commands;
+            IpcClient::Instance().Focus(session_, false, &commands);
+            ApplyCommands(commands);
             IpcClient::Instance().CloseSession(session_);
             session_ = 0;
         }
@@ -1367,7 +1020,6 @@ private:
         composition_.Reset();
         composition_range_.Reset();
         composition_text_.clear();
-        candidates_up_ = false;
         if (session_) {
             // The engine draws the strip from its own copy of the composition
             // and candidates; the shell drops its copy because the text never
@@ -1595,12 +1247,10 @@ private:
         std::wstring commit_text;
         bool commit = false;
         bool show = false;
-        bool have_items = false;
 
         for (const UiCommand& command : commands) {
             switch (command.kind) {
                 case UiKind::Composition: {
-                    clipboard_up_ = false;
                     composition_text = ToWide(command.text);
                     // The engine's cursor is a UTF-8 byte offset; turn it into
                     // a UTF-16 code-unit offset so the caret lands between the
@@ -1614,19 +1264,15 @@ private:
                     break;
                 }
                 case UiKind::Commit:
-                    clipboard_up_ = false;
                     commit_text = ToWide(command.text);
                     commit = true;
                     break;
                 case UiKind::Candidates:
-                    // The engine draws the strip itself; the shell only tracks
-                    // whether one is up, so it knows which keys to claim.
+                    // The engine draws the strip itself and tells the shell
+                    // which keys it owns; only the caret read is needed here.
                     show = true;
-                    have_items = !command.candidates.empty();
                     break;
                 case UiKind::HideCandidates:
-                    candidates_up_ = false;
-                    clipboard_up_ = false;
                     break;
                 case UiKind::Beep:
                     MessageBeep(MB_OK);
@@ -1664,13 +1310,7 @@ private:
         if (have_caret && session_) IpcClient::Instance().SendCaret(session_, caret);
 
         if (commit) {
-            candidates_up_ = false;
-            // A commit always ends the composition here, but the chain's
-            // parser only drops its buffer on space/enter/candidate commits;
-            // a digit pick leaves the raw pinyin behind and the next letter
-            // would compose on top of it ("zhongguo" + "a"). Reset so the
-            // engine state matches the editor.
-            if (session_) IpcClient::Instance().Reset(session_);
+            // The engine reset the chain's buffer when it decided the commit.
             // The predict plugins want the text around the caret, including
             // the word that just landed. CommitInContext appended it to the
             // prefix that was read when the composition began.
@@ -1682,13 +1322,7 @@ private:
             }
             return applied;
         }
-        if (show) candidates_up_ = have_items;
         return applied;
-    }
-
-    void ToggleChinese() {
-        ApplyMode(!chinese_);
-        SetOpenClose(chinese_);
     }
 
     // Right-click menu on the taskbar 中/英 button. TPM_RETURNCMD hands the
@@ -1734,29 +1368,12 @@ private:
         }
     }
 
-    // Applies a mode change from Shift, the language bar button or the
-    // keyboard open/close compartment.
-    void ApplyMode(bool chinese) {
-        // Leaving Chinese with pinyin already typed commits it as-is, the way
-        // a desktop IME does: tap Shift after "p" and the document gets "p",
-        // not a dropped preedit.
-        if (!chinese && composition_) {
-            const std::wstring text = composition_text_;
-            bool committed = false;
-            if (context_) {
-                committed = SUCCEEDED(RequestEdit([&](TfEditCookie ec) {
-                    CommitInContext(ec, text);
-                }));
-            }
-            if (!committed) DropPreedit();
-        }
-        // A buffered address is typed out before the mode changes.
-        FlushUrl();
-        chinese_ = chinese;
-        if (composition_) CancelComposition();
-        candidates_up_ = false;
-        if (session_) IpcClient::Instance().Reset(session_);
-
+    // The compartment (Ctrl+Space, the touch keyboard, an IME-aware app) asks for
+    // a mode; the shell only relays it with the caret, which the engine uses to
+    // place the badge. Leaving Chinese, the commit of buffered text and the
+    // per-app persistence are all the engine's.
+    void RequestMode(bool chinese) {
+        if (!engine_ready_ || !session_) return;
         RECT caret{};
         bool have_caret = false;
         if (context_) {
@@ -1764,40 +1381,32 @@ private:
                 have_caret = CaretRect(ec, &caret);
                 // Entering Chinese needs the text around the caret before the
                 // first mark, not up to a poll interval later.
-                if (chinese) ReadSurrounding(ec, &context_before_, &context_after_);
-            });
+                if (chinese) {
+                    ReadSurrounding(ec, &context_before_, &context_after_);
+                }
+            }, true);
         }
         if (!have_caret) {
             POINT point{};
             GetCursorPos(&point);
             caret = RECT{point.x, point.y, point.x, point.y};
         }
-        // Persist only the per-app mode, and only through the engine: a
-        // packaged host writes HKCU into a private, virtualized copy that no
-        // other process and no later session ever sees. The engine also
-        // flashes the badge at this caret.
-        if (engine_ready_) {
-            IpcClient::Instance().SaveAppMode(session_, app_, chinese_, caret);
-        }
-        UpdateLangBar();
+        std::vector<UiCommand> commands;
+        IpcClient::Instance().SetMode(session_, caret, chinese, &commands);
+        // Apply the mode change's commits while the composition is still ours;
+        // TSF may end it as the input mode changes.
+        ApplyCommands(commands);
     }
 
     void OnWake() {
         if (!session_) return;
-        // The strip's 中/英 chip was clicked in the engine; it already
-        // persisted the mode, so only mirror it here.
+        // The engine changed 中/英 (Shift, the strip chip, the compartment);
+        // mirror its state into TSF and the language bar.
         bool chinese = false;
         if (IpcClient::Instance().TakeModeChange(session_, &chinese)) {
             chinese_ = chinese;
-            candidates_up_ = false;
-            clipboard_up_ = false;
-            if (composition_) CancelComposition();
             SetOpenClose(chinese_);
             UpdateLangBar();
-        }
-        bool clipboard_up = false;
-        if (IpcClient::Instance().TakeClipboardMode(session_, &clipboard_up)) {
-            clipboard_up_ = clipboard_up;
         }
         std::vector<UiCommand> commands;
         if (IpcClient::Instance().TakeAsync(session_, &commands)) {
@@ -1854,19 +1463,6 @@ private:
     TfGuidAtom attr_atom_ = 0;
     std::wstring composition_text_;
     bool ending_composition_ = false;
-
-    // The engine draws the strip; this only remembers whether one is up so
-    // ShouldClaim can claim editing keys while candidates are showing.
-    bool candidates_up_ = false;
-    // The engine's clipboard list has no composition; it still claims digits,
-    // arrows, space and Enter. Enter is special-cased above so it picks.
-    bool clipboard_up_ = false;
-
-    // A URL is being typed after "www." or a scheme: the address lives in the
-    // candidate strip until space/enter/navigation commits it.
-    bool url_mode_ = false;
-    std::wstring url_text_;
-    RECT url_caret_{};
 
     SessionId session_ = 0;
     bool engine_ready_ = false;

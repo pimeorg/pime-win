@@ -20,8 +20,14 @@
 namespace pimewin {
 
 constexpr uint32_t kIpcMagic = 0x50494D45;  // 'PIME'
-constexpr uint32_t kIpcVersion = 2;
+constexpr uint32_t kIpcVersion = 3;
 constexpr size_t kIpcHeaderSize = 32;
+
+// Key-message flags. The shell forwards keys as raw events; the engine decides
+// what they mean. `kKeyFlagShiftUsed` is the one mechanical observation the
+// shell adds: another key was pressed while Shift was held, so Shift is part of
+// a combination rather than a tap.
+constexpr uint32_t kKeyFlagShiftUsed = 1u << 1;
 
 enum class MsgKind : uint32_t {
     Hello = 1,
@@ -41,14 +47,17 @@ enum class MsgKind : uint32_t {
     RestartRequest = 15,
     UiCommands = 16,  // engine -> shell push
     ModeChanged = 17,  // engine -> shell push
-    SaveAppMode = 18,  // shell -> engine: persist per-app 中/英
+    SaveAppMode = 18,  // reserved: SetMode owns persistence now
     HideCandidates = 19,  // shell -> engine: the host went away, hide the strip
     UserDict = 20,        // shell -> engine: read/write the user dictionary
     UserDictReply = 21,
     Surrounding = 22,     // shell -> engine: text around the caret
-    UrlMode = 23,         // shell -> engine: address held in the strip
-    ClipboardMode = 24,   // engine -> shell: clipboard list is up (flags=1)
+    // 23 reserved: URL mode lives in the engine and needs no shell message.
+    ClipboardMode = 24,   // reserved: state now travels in InputState
     ClipboardOps = 25,    // settings app -> engine: export/import/clear
+    InputState = 26,      // engine -> shell: which keys the engine wants
+    SetMode = 27,         // shell -> engine: 中/英 changed in the compartment
+    FocusReply = 28,      // engine -> shell: commands produced by Focus
 };
 
 enum class ClipboardOp : uint32_t {
@@ -70,6 +79,49 @@ struct Message {
     uint64_t session = 0;
     uint32_t flags = 0;
     std::string payload;
+};
+
+// Mechanical classes of a key. The shell derives these from the virtual key
+// and the character the keyboard layout produced; they carry no IME meaning.
+// The engine publishes, per session, which classes it wants claimed.
+enum KeyClass : uint32_t {
+    kKeyClassLetter = 1u << 0,
+    kKeyClassDigit = 1u << 1,
+    kKeyClassSpace = 1u << 2,
+    kKeyClassEnter = 1u << 3,
+    kKeyClassEscape = 1u << 4,
+    kKeyClassBackspace = 1u << 5,
+    kKeyClassDelete = 1u << 6,
+    kKeyClassArrow = 1u << 7,
+    kKeyClassPaging = 1u << 8,
+    kKeyClassHomeEnd = 1u << 9,
+    kKeyClassTab = 1u << 10,
+    kKeyClassPrintable = 1u << 11,
+};
+
+enum InputStateFlag : uint32_t {
+    kInputChinese = 1u << 0,
+    kInputComposing = 1u << 1,
+    kInputCandidates = 1u << 2,
+    kInputClipboard = 1u << 3,
+    kInputStrip = 1u << 4,  // the engine owns a text strip (URL)
+};
+
+// A single key the engine wants with a modifier combination (for example the
+// clipboard panel's Ctrl+P). `modifiers` lists the required bits using the key
+// event's modifier encoding: shift 1, control 2, alt 4, Windows 8.
+struct InputClaimKey {
+    uint32_t keycode = 0;
+    uint32_t modifiers = 0;
+};
+
+// The engine's per-session answer to "may the shell claim this key?". The
+// shell only evaluates the mask and the explicit list; it makes no decision of
+// its own.
+struct InputState {
+    uint32_t flags = 0;
+    uint32_t claim = 0;
+    std::vector<InputClaimKey> claim_keys;
 };
 
 class ByteWriter {
@@ -131,6 +183,28 @@ inline bool ReadCaret(ByteReader& r, RECT* caret) {
         if (!r.I32(&value)) return false;
     }
     *caret = RECT{values[0], values[1], values[2], values[3]};
+    return true;
+}
+
+inline void EncodeInputState(ByteWriter& w, const InputState& state) {
+    w.U32(state.flags);
+    w.U32(state.claim);
+    w.U32(static_cast<uint32_t>(state.claim_keys.size()));
+    for (const InputClaimKey& key : state.claim_keys) {
+        w.U32(key.keycode);
+        w.U32(key.modifiers);
+    }
+}
+
+inline bool DecodeInputState(ByteReader& r, InputState* state) {
+    uint32_t count = 0;
+    if (!r.U32(&state->flags) || !r.U32(&state->claim) || !r.U32(&count)) {
+        return false;
+    }
+    state->claim_keys.resize(count);
+    for (InputClaimKey& key : state->claim_keys) {
+        if (!r.U32(&key.keycode) || !r.U32(&key.modifiers)) return false;
+    }
     return true;
 }
 
