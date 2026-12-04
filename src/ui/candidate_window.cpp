@@ -35,7 +35,7 @@ constexpr float kClipboardHeader = 46.0f;
 constexpr float kClipboardTabs = 34.0f;
 constexpr float kClipboardFooter = 30.0f;
 constexpr float kClipboardPauseBanner = 26.0f;
-// One wheel notch moves the highlight three rows, the Windows line default.
+// Default wheel stride; overridden by the system "lines per notch" setting.
 constexpr int kClipboardWheelRows = 3;
 // Hit kinds above the item range. Items use their absolute list index.
 constexpr int kHitNone = -1000;
@@ -1418,12 +1418,31 @@ LRESULT CandidateWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wparam,
                 RECT bounds{};
                 GetWindowRect(hwnd_, &bounds);
                 if (PtInRect(&bounds, point)) {
-                    wheel_delta_ += GET_WHEEL_DELTA_WPARAM(wparam);
+                    const int raw = GET_WHEEL_DELTA_WPARAM(wparam);
+                    // A precision touchpad emits small counter-deltas as its
+                    // inertia settles; start a fresh gesture on reversal so a
+                    // stale remainder can't swallow the new direction.
+                    if (wheel_delta_ != 0 && (wheel_delta_ > 0) != (raw > 0)) {
+                        wheel_delta_ = 0;
+                    }
+                    wheel_delta_ += raw;
                     const int notches = wheel_delta_ / WHEEL_DELTA;
                     if (notches != 0) {
                         wheel_delta_ -= notches * WHEEL_DELTA;
-                        delegate_->OnClipboardScrolled(-notches *
-                                                       kClipboardWheelRows);
+                        // Follow the system "lines per notch" setting (default
+                        // 3) instead of a fixed stride; WHEEL_PAGESCROLL means
+                        // advance one screenful of visible rows.
+                        UINT lines = kClipboardWheelRows;
+                        if (!SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0,
+                                                   &lines, 0) ||
+                            lines == 0) {
+                            lines = kClipboardWheelRows;
+                        } else if (lines == WHEEL_PAGESCROLL) {
+                            lines = static_cast<UINT>(
+                                std::max<size_t>(1, items_.size()));
+                        }
+                        delegate_->OnClipboardScrolled(
+                            -notches * static_cast<int>(lines));
                         // The list moved under a still pointer: the hover must
                         // follow the row now under it, not the old index.
                         POINT cursor{};
