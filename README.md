@@ -45,7 +45,10 @@ Windows 平台的拼音输入法：输入法内核直接复用 `pime-core`（WAM
   （`xi'an`）。候选条显示时 `-` / `=` 用于翻页，不再转成全角 `－` / `＝`。
 - 剪贴板历史（Win+V）：宿主监听系统剪贴板并把内容交给方案链，插件
   `pime-clipboard` 在自己的 KV 里保存最近若干条；按 Win+V 弹出候选条，数字 /
-  空格 / 回车或鼠标选词，Esc 关闭。Win+V 原本由资源管理器占用，先运行一次
+  空格 / 回车或鼠标选词，Esc 关闭。列表打开后直接输入字母/标点即过滤
+  （Backspace 删、Esc 先清查询再关闭）；候选带网址/邮箱/颜色/路径/文件/代码
+  标注，敏感 token 的预览会打码；复制的文件按路径文本记录；密码管理器等
+  隐私格式和 Explorer 的 Cut 不采集。Win+V 原本由资源管理器占用，先运行一次
   `pime.exe --clipboard-hotkey`（把 `V` 加进 Explorer 的 `DisabledHotkeys`），
   再重启资源管理器或注销，引擎才能注册这个热键；引擎日志会记录注册成功或
   失败。`pime.exe --clipboard` 可在无界面下验证插件链的 UPDATE/OPEN/选词。

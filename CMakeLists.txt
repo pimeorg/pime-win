@@ -141,7 +141,7 @@ target_compile_definitions(pime_engine PRIVATE
     UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(pime_engine PRIVATE /utf-8 /W4 /permissive-)
 target_link_libraries(pime_engine PRIVATE
-    pime_host ole32 user32 gdi32 d2d1 dwrite windowscodecs)
+    pime_host ole32 user32 gdi32 shell32 d2d1 dwrite windowscodecs)
 set_target_properties(pime_engine PROPERTIES
     OUTPUT_NAME "pime_engine"
     PREFIX ""

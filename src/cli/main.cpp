@@ -209,7 +209,9 @@ int Run(const Options& options) {
         show(L"update second",
              engine.Clipboard(session, PIME_CLIPBOARD_UPDATE, "second"));
         show(L"open", engine.Clipboard(session, PIME_CLIPBOARD_OPEN, std::string()));
-        show(L"select 1", engine.Select(session, 1));
+        show(L"search sec",
+             engine.Clipboard(session, PIME_CLIPBOARD_SEARCH, "sec"));
+        show(L"select 0", engine.Select(session, 0));
         engine.CloseSession(session);
         engine.FlushStore();
         return 0;

@@ -589,6 +589,30 @@ public:
         if (shift_down_) shift_used_ = true;
         if (!ShouldClaim(vkey, lparam) || !session_) return S_OK;
 
+        // The clipboard list owns its keys: type-to-filter, digits, arrows,
+        // Backspace, Esc and Enter all go straight to the engine. Bypass the
+        // composition and punctuation paths below.
+        if (clipboard_up_) {
+            KeyEvent event;
+            event.keycode = static_cast<uint32_t>(vkey);
+            event.text = KeyText(vkey, lparam);
+            if (vkey == VK_PACKET) event.keycode = PacketKeycode(event.text);
+            event.modifiers = 0;
+            if (ModifierDown(VK_SHIFT)) event.modifiers |= 1;
+            if (ModifierDown(VK_CONTROL)) event.modifiers |= 2;
+            if (ModifierDown(VK_MENU)) event.modifiers |= 4;
+            event.action = PIME_KEY_DOWN;
+            const KeyResult result = IpcClient::Instance().Key(
+                session_, event, std::string(), std::string(), true);
+            const bool applied = ApplyCommands(result.commands);
+            if (result.handled && applied) {
+                *eaten = TRUE;
+            } else if (!applied) {
+                DropPreedit();
+            }
+            return S_OK;
+        }
+
         // The address is in the strip: keys edit it there until one that
         // cannot be part of it commits it and goes on to the app.
         if (url_mode_) {

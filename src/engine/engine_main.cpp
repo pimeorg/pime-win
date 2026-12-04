@@ -37,6 +37,8 @@ constexpr UINT kEngineQuitMessage = WM_APP + 0x53;
 constexpr int kClipboardHotkeyId = 0x5043;
 constexpr UINT kClipboardHotkeyMods = MOD_WIN;
 constexpr UINT kClipboardHotkeyVk = 'V';
+constexpr DWORD kDropEffectCopy = 1;
+constexpr DWORD kDropEffectMove = 2;
 
 struct Client {
     HANDLE pipe = INVALID_HANDLE_VALUE;
@@ -56,6 +58,8 @@ struct SessionUi {
     // The clipboard list has no composition, so the engine treats digits,
     // arrows, space and Enter as picks/paging even though composition is empty.
     bool clipboard_mode = false;
+    // Type-to-filter query for the clipboard list (UTF-8).
+    std::string clipboard_query;
     uint32_t selected = 0;     // slot space commits; moved with up/down
     std::string composition;   // UTF-8 preedit, also tells v-mode apart
     // The chain hands over the whole batch; a page is cut from it by the
@@ -82,6 +86,15 @@ struct SessionUi {
 bool IsVMode(const std::string& composition) {
     return !composition.empty() &&
            (composition[0] == 'v' || composition[0] == 'V');
+}
+
+// Removes the last UTF-8 scalar from a search query (Backspace).
+void PopUtf8(std::string* text) {
+    size_t i = text->size();
+    while (i > 0 && (static_cast<unsigned char>((*text)[i - 1]) & 0xC0) == 0x80)
+        --i;
+    if (i > 0) --i;
+    text->erase(i);
 }
 
 std::mutex g_state_mutex;
@@ -369,10 +382,12 @@ std::vector<UiCommand> ApplyCommands(SessionId session, const std::vector<UiComm
         // suppression lasts until the next composition starts, and never
         // blocks the composition's own list.
         if (committed || hide || !show || items.empty() ||
-            (ui.suppress_prediction && ui.composition.empty())) {
+            (ui.suppress_prediction && ui.composition.empty() &&
+             !clipboard_was)) {
             ClearCandidates(ui);
             if (clipboard_was) {
                 ui.clipboard_mode = false;
+                ui.clipboard_query.clear();
                 clipboard_closed = true;
             }
         } else {
@@ -387,13 +402,17 @@ std::vector<UiCommand> ApplyCommands(SessionId session, const std::vector<UiComm
             // though this batch carries the new pinyin candidates.
             if (clipboard_was && composition_changed) {
                 ui.clipboard_mode = false;
+                ui.clipboard_query.clear();
                 clipboard_closed = true;
             }
             SlicePage(ui);
         }
         if (committed) ui.suppress_prediction = true;
     }
-    if (clipboard_closed) PushClipboardMode(session, false);
+    if (clipboard_closed) {
+        WriteLog(LogLevel::Info, "clipboard", "list closed");
+        PushClipboardMode(session, false);
+    }
     return host;
 }
 
@@ -404,6 +423,7 @@ void HideStrip(SessionId session) {
         if (it != g_ui.end()) {
             ClearCandidates(it->second);
             it->second.clipboard_mode = false;
+            it->second.clipboard_query.clear();
             it->second.composition.clear();
             it->second.url_mode = false;
             it->second.url_text.clear();
@@ -475,8 +495,20 @@ void ApplyLocal(SessionId session, const KeyResult& result) {
     Render(session);
 }
 
-// Reads the clipboard's Unicode text. OpenClipboard can be held briefly by
-// the process that just wrote it, so retry a few times before giving up.
+bool ReadClipboardDword(UINT format, DWORD* out) {
+    HANDLE data = GetClipboardData(format);
+    if (!data) return false;
+    const auto* value = static_cast<const DWORD*>(GlobalLock(data));
+    if (!value) return false;
+    *out = *value;
+    GlobalUnlock(data);
+    return true;
+}
+
+// Reads the clipboard's text, or the paths of a copied file list. Password
+// managers and apps that opt out mark the clipboard with privacy formats;
+// Explorer's Cut writes a drop effect of MOVE without COPY. Both are skipped,
+// like DeskBox does.
 bool ReadClipboardText(std::string* out) {
     bool opened = false;
     for (int attempt = 0; attempt < 3 && !opened; ++attempt) {
@@ -484,6 +516,61 @@ bool ReadClipboardText(std::string* out) {
         if (!opened) Sleep(10);
     }
     if (!opened) return false;
+
+    const UINT exclude = RegisterClipboardFormatW(
+        L"ExcludeClipboardContentFromMonitorProcessing");
+    const UINT viewer = RegisterClipboardFormatW(L"Clipboard Viewer Ignore");
+    const UINT can_include =
+        RegisterClipboardFormatW(L"CanIncludeInClipboardHistory");
+    const UINT drop_effect =
+        RegisterClipboardFormatW(L"Preferred DropEffect");
+    bool skip = false;
+    if (exclude && IsClipboardFormatAvailable(exclude)) skip = true;
+    if (!skip && viewer && IsClipboardFormatAvailable(viewer)) skip = true;
+    DWORD include = 1;
+    if (!skip && can_include && IsClipboardFormatAvailable(can_include) &&
+        ReadClipboardDword(can_include, &include) && include == 0) {
+        skip = true;
+    }
+    if (skip) {
+        CloseClipboard();
+        return false;
+    }
+
+    // A file list wins over its text shadow, as it does in Explorer.
+    if (IsClipboardFormatAvailable(CF_HDROP)) {
+        DWORD effect = 0;
+        if (drop_effect && IsClipboardFormatAvailable(drop_effect) &&
+            ReadClipboardDword(drop_effect, &effect) &&
+            (effect & kDropEffectMove) != 0 &&
+            (effect & kDropEffectCopy) == 0) {
+            CloseClipboard();  // Cut, not Copy.
+            return false;
+        }
+        if (HANDLE data = GetClipboardData(CF_HDROP)) {
+            if (auto drop = static_cast<HDROP>(data)) {
+                const UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+                std::wstring joined;
+                for (UINT i = 0; i < count; ++i) {
+                    const UINT len = DragQueryFileW(drop, i, nullptr, 0);
+                    if (!len) continue;
+                    std::wstring path(len + 1, L'\0');
+                    if (!DragQueryFileW(drop, i, path.data(), len + 1)) continue;
+                    path.resize(len);
+                    if (!joined.empty()) joined.push_back(L'\n');
+                    joined.append(path);
+                }
+                if (!joined.empty()) {
+                    *out = ToUtf8(joined);
+                    CloseClipboard();
+                    return true;
+                }
+            }
+        }
+        CloseClipboard();
+        return false;
+    }
+
     bool ok = false;
     if (HANDLE data = GetClipboardData(CF_UNICODETEXT)) {
         if (const auto* text = static_cast<const wchar_t*>(GlobalLock(data))) {
@@ -530,6 +617,7 @@ void OpenClipboardList() {
             return;
         }
         it->second.clipboard_mode = true;
+        it->second.clipboard_query.clear();
         it->second.selected = 0;
     }
     const KeyResult result = CoreEngine::Instance().Clipboard(
@@ -559,6 +647,7 @@ void CloseClipboardList(SessionId session) {
         const auto it = g_ui.find(session);
         if (it != g_ui.end() && it->second.clipboard_mode) {
             it->second.clipboard_mode = false;
+            it->second.clipboard_query.clear();
             ClearCandidates(it->second);
             was_up = true;
         }
@@ -610,6 +699,7 @@ struct EngineUi final : CandidateWindow::Delegate {
             ui.chinese = !ui.chinese;
             ClearCandidates(ui);
             ui.clipboard_mode = false;
+            ui.clipboard_query.clear();
             ui.composition.clear();
             chinese = ui.chinese;
             app = ui.app;
@@ -790,6 +880,9 @@ void HandleMessage(Client* client, const Message& request) {
             // here, not by the format plugin.
             bool handled_locally = false;
             bool pick = false;
+            bool clipboard_search = false;
+            bool clipboard_close = false;
+            std::string search_query;
             uint32_t pick_index = 0;
             int page_step = 0;       // left/right rolled over a page edge
             bool page_last = false;  // rolling back selects the previous tail
@@ -816,58 +909,115 @@ void HandleMessage(Client* client, const Message& request) {
                                event.keycode <= VK_NUMPAD9) {
                         digit = static_cast<int>(event.keycode - VK_NUMPAD1) + 1;
                     }
-                    if (list_up && (event.keycode == VK_LEFT ||
-                                    event.keycode == VK_RIGHT)) {
-                        const bool forward = event.keycode == VK_RIGHT;
-                        if (forward && ui.selected + 1 < ui.items.size()) {
-                            ++ui.selected;
+                    // The clipboard list is type-to-filter: letters and
+                    // punctuation edit the query, Backspace removes a scalar,
+                    // Esc clears the query first and closes on the next press.
+                    // Digits, space and Enter stay selection keys.
+                    if (ui.clipboard_mode && ui.candidates_up) {
+                        if (event.keycode == VK_ESCAPE) {
+                            if (!ui.clipboard_query.empty()) {
+                                ui.clipboard_query.clear();
+                                ui.page = 0;
+                                clipboard_search = true;
+                            } else {
+                                clipboard_close = true;
+                            }
                             handled_locally = true;
-                        } else if (!forward && ui.selected > 0) {
-                            --ui.selected;
+                        } else if (event.keycode == VK_BACK) {
+                            if (!ui.clipboard_query.empty()) {
+                                PopUtf8(&ui.clipboard_query);
+                                ui.page = 0;
+                                clipboard_search = true;
+                            }
                             handled_locally = true;
-                        } else if (forward || ui.page > 0) {
-                            page_step = forward ? 1 : -1;
-                            ui.page = static_cast<uint32_t>(
-                                static_cast<int>(ui.page) + page_step);
-                            page_last = !forward;
-                        } else {
-                            handled_locally = true;  // first slot, first page
+                        } else if (digit == 0 && event.keycode != VK_SPACE &&
+                                   event.keycode != VK_RETURN &&
+                                   !event.text.empty()) {
+                            ui.clipboard_query += event.text;
+                            ui.page = 0;
+                            clipboard_search = true;
+                            handled_locally = true;
                         }
-                    } else if (event.keycode == VK_RETURN && ui.clipboard_mode &&
-                               list_up) {
-                        // Enter picks the highlighted clipboard entry; the
-                        // shell forwards it here instead of committing an
-                        // empty composition.
-                        pick = true;
-                        pick_index = ui.page_start + ui.selected;
-                    } else if (event.keycode == VK_SPACE && list_up) {
-                        pick = true;
-                        pick_index = ui.page_start + ui.selected;
-                    } else if (list_up && digit > 0) {
-                        const uint32_t slot = static_cast<uint32_t>(digit) - 1;
-                        if (slot < ui.items.size()) {
+                        search_query = ui.clipboard_query;
+                    }
+                    if (!handled_locally) {
+                        if (list_up && (event.keycode == VK_LEFT ||
+                                        event.keycode == VK_RIGHT)) {
+                            const bool forward = event.keycode == VK_RIGHT;
+                            if (forward && ui.selected + 1 < ui.items.size()) {
+                                ++ui.selected;
+                                handled_locally = true;
+                            } else if (!forward && ui.selected > 0) {
+                                --ui.selected;
+                                handled_locally = true;
+                            } else if (forward || ui.page > 0) {
+                                page_step = forward ? 1 : -1;
+                                ui.page = static_cast<uint32_t>(
+                                    static_cast<int>(ui.page) + page_step);
+                                page_last = !forward;
+                            } else {
+                                handled_locally = true;  // first slot, first page
+                            }
+                        } else if (event.keycode == VK_RETURN &&
+                                   ui.clipboard_mode && list_up) {
+                            // Enter picks the highlighted clipboard entry; the
+                            // shell forwards it here instead of committing an
+                            // empty composition.
                             pick = true;
-                            pick_index = ui.page_start + slot;
-                        } else {
-                            handled_locally = true;  // no such slot on this page
-                        }
-                    } else if (v_mode && ui.candidates_up && !ui.items.empty() &&
-                               event.text.size() == 1 &&
-                               event.text[0] >= 'a' && event.text[0] <= 'i') {
-                        // v-mode uses digits for the expression, so its slots
-                        // are picked with the letters they are labelled with.
-                        const uint32_t slot =
-                            static_cast<uint32_t>(event.text[0] - 'a');
-                        if (slot < ui.items.size()) {
+                            pick_index = ui.page_start + ui.selected;
+                        } else if (event.keycode == VK_SPACE && list_up) {
                             pick = true;
-                            pick_index = ui.page_start + slot;
+                            pick_index = ui.page_start + ui.selected;
+                        } else if (list_up && digit > 0) {
+                            const uint32_t slot = static_cast<uint32_t>(digit) - 1;
+                            if (slot < ui.items.size()) {
+                                pick = true;
+                                pick_index = ui.page_start + slot;
+                            } else {
+                                handled_locally = true;  // no such slot on this page
+                            }
+                        } else if (v_mode && ui.candidates_up &&
+                                   !ui.items.empty() && event.text.size() == 1 &&
+                                   event.text[0] >= 'a' && event.text[0] <= 'i') {
+                            // v-mode uses digits for the expression, so its slots
+                            // are picked with the letters they are labelled with.
+                            const uint32_t slot =
+                                static_cast<uint32_t>(event.text[0] - 'a');
+                            if (slot < ui.items.size()) {
+                                pick = true;
+                                pick_index = ui.page_start + slot;
+                            } else {
+                                handled_locally = true;  // no such slot
+                            }
                         } else {
-                            handled_locally = true;  // no such slot
+                            ui.page = PageAfter(ui.page, event.keycode);
                         }
-                    } else {
-                        ui.page = PageAfter(ui.page, event.keycode);
                     }
                 }
+            }
+            if (clipboard_close) CloseClipboardList(request.session);
+            if (clipboard_search) {
+                const KeyResult result = CoreEngine::Instance().Clipboard(
+                    request.session, PIME_CLIPBOARD_SEARCH, search_query);
+                const std::vector<UiCommand> host =
+                    ApplyCommands(request.session, result.commands);
+                size_t shown = 0;
+                {
+                    std::lock_guard<std::mutex> lock(g_state_mutex);
+                    const auto it = g_ui.find(request.session);
+                    if (it != g_ui.end()) shown = it->second.items.size();
+                }
+                WriteLog(LogLevel::Info, "clipboard",
+                         "search len=" + std::to_string(search_query.size()) +
+                             " shown=" + std::to_string(shown));
+                Message reply = Reply(MsgKind::KeyReply, request);
+                reply.flags = result.handled ? 1 : 0;
+                ByteWriter writer;
+                EncodeCommands(writer, host);
+                reply.payload = std::move(writer.data());
+                SendTo(client, reply);
+                PostUi([session = request.session] { Render(session); });
+                return;
             }
             if (handled_locally) {
                 Message reply = Reply(MsgKind::KeyReply, request);
@@ -976,6 +1126,7 @@ void HandleMessage(Client* client, const Message& request) {
                     it->second.selected = 0;
                     it->second.composition.clear();
                     it->second.clipboard_mode = false;
+                    it->second.clipboard_query.clear();
                 }
             }
             PushClipboardMode(request.session, false);
