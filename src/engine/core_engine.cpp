@@ -1017,6 +1017,94 @@ bool CoreEngine::default_chinese() const {
     return impl_ ? impl_->default_chinese : true;
 }
 
+bool CoreEngine::SettingUint(const std::string& owner, const std::string& key,
+                             uint64_t* out, bool* found) {
+    if (!impl_ || !impl_->ready) return false;
+    bool ok = false;
+    impl_->Run([&] {
+        pime_setting_value value{};
+        value.size = sizeof(value);
+        value.version = PIME_ABI_MAJOR;
+        int has = 0;
+        const pime_status status = pime_core_setting_value_get(
+            impl_->core, owner.data(), static_cast<uint32_t>(owner.size()),
+            key.data(), static_cast<uint32_t>(key.size()), &value, &has);
+        if (found) *found = status == PIME_OK && has != 0;
+        if (status != PIME_OK || !has) return;
+        if (value.type == PIME_SETTING_BOOL) {
+            if (out) *out = value.boolean ? 1 : 0;
+        } else if (value.type == PIME_SETTING_INT) {
+            if (out) *out = static_cast<uint64_t>(value.integer);
+        } else if (value.type == PIME_SETTING_ENUM && value.text) {
+            if (out) *out = 0;  // enum text is handled by SettingText
+        } else {
+            return;
+        }
+        ok = true;
+    });
+    return ok;
+}
+
+bool CoreEngine::SettingText(const std::string& owner, const std::string& key,
+                             std::string* out, bool* found) {
+    if (!impl_ || !impl_->ready) return false;
+    bool ok = false;
+    impl_->Run([&] {
+        pime_setting_value value{};
+        value.size = sizeof(value);
+        value.version = PIME_ABI_MAJOR;
+        int has = 0;
+        const pime_status status = pime_core_setting_value_get(
+            impl_->core, owner.data(), static_cast<uint32_t>(owner.size()),
+            key.data(), static_cast<uint32_t>(key.size()), &value, &has);
+        if (found) *found = status == PIME_OK && has != 0;
+        if (status != PIME_OK || !has) return;
+        if ((value.type == PIME_SETTING_ENUM || value.type == PIME_SETTING_STRING ||
+             value.type == PIME_SETTING_SECRET) && value.text) {
+            if (out) out->assign(value.text, value.text_len);
+            ok = true;
+        }
+    });
+    return ok;
+}
+
+bool CoreEngine::StoreGet(const std::string& alias, const std::string& key,
+                          std::string* out) {
+    if (!impl_ || !impl_->ready) return false;
+    bool ok = false;
+    impl_->Run([&] {
+        std::vector<std::pair<std::string, std::string>> entries;
+        const pime_status status = pime_core_store_scan(
+            impl_->core, alias.data(), static_cast<uint32_t>(alias.size()),
+            key.data(), static_cast<uint32_t>(key.size()), 0,
+            &CollectStoreEntry, &entries);
+        if (status != PIME_OK) return;
+        for (const auto& entry : entries) {
+            if (entry.first != key) continue;
+            if (out) *out = entry.second;
+            ok = true;
+            return;
+        }
+    });
+    return ok;
+}
+
+bool CoreEngine::StoreSet(const std::string& alias, const std::string& key,
+                          const std::string& value) {
+    if (!impl_ || !impl_->ready) return false;
+    bool ok = false;
+    impl_->Run([&] {
+        const pime_status status = pime_core_store_set(
+            impl_->core, alias.data(), static_cast<uint32_t>(alias.size()),
+            key.data(), static_cast<uint32_t>(key.size()), value.data(),
+            static_cast<uint32_t>(value.size()));
+        const pime_status flushed = pime_core_store_flush(
+            impl_->core, alias.data(), static_cast<uint32_t>(alias.size()));
+        ok = status == PIME_OK && flushed == PIME_OK;
+    });
+    return ok;
+}
+
 void CoreEngine::FlushStore() {
     if (!impl_ || !impl_->ready) return;
     impl_->Run([&] { impl_->FlushStore(true); });

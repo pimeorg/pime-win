@@ -518,6 +518,24 @@ bool IpcClient::UserDictDelete(const std::string& code,
     return true;
 }
 
+bool IpcClient::ClipboardDataOp(ClipboardOp op, const std::wstring& path,
+                                int* status, std::wstring* message) {
+    ByteWriter writer;
+    writer.U32(static_cast<uint32_t>(op));
+    writer.Str(ToUtf8(path));
+    Message reply;
+    if (!Request(MsgKind::ClipboardOps, 0, 0, writer.data(), &reply)) {
+        return false;
+    }
+    ByteReader reader(reply.payload.data(), reply.payload.size());
+    int32_t result = 0;
+    std::string text;
+    if (!reader.I32(&result) || !reader.Str(&text)) return false;
+    *status = result;
+    if (message) *message = ToWide(text);
+    return true;
+}
+
 bool IpcClient::UserDictClear(int* status) {
     ByteWriter writer;
     writer.U32(static_cast<uint32_t>(UserDictOp::Clear));

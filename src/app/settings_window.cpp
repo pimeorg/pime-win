@@ -47,16 +47,18 @@ constexpr float kMargin = 32.f;
 constexpr float kDictHeader = 36.f;
 constexpr float kDictRowHeight = 40.f;
 
-enum class Page { General, Appearance, Plugins, Dictionary, About };
+enum class Page { General, Appearance, Clipboard, Plugins, Dictionary, About };
+constexpr int kPageCount = 6;
 enum class Menu { None, Chain };
 
 enum : int {
     kNone = -1,
     kNavGeneral = 1,
     kNavAppearance = 2,
-    kNavPlugins = 3,
-    kNavDictionary = 4,
-    kNavAbout = 5,
+    kNavClipboard = 3,
+    kNavPlugins = 4,
+    kNavDictionary = 5,
+    kNavAbout = 6,
     kChain = 10,
     kThemeSystem = 30,
     kThemeLight = 31,
@@ -78,6 +80,9 @@ enum : int {
     kDictExport = 64,
     kDictClear = 65,
     kDictRefresh = 66,
+    kClipExport = 67,
+    kClipImport = 68,
+    kClipClear = 69,
     kPreset = 70,      // kPreset + preset index
     kRestore = 79,
     kImportScheme = 80,
@@ -101,7 +106,7 @@ struct Box {
 // A control inside an expanded plugin card. `spec` indexes the manifest's
 // settings list, so the value is always interpreted with its declared type.
 struct PlugControl {
-    enum class Kind { Bool, Int, Enum };
+    enum class Kind { Bool, Int, Enum, String };
     Box box;
     int spec = 0;
     Kind kind = Kind::Bool;
@@ -130,7 +135,7 @@ struct GeneralRow {
 };
 
 struct Layout {
-    Box nav[5];
+    Box nav[kPageCount];
     Box chain;
     Box general_view;
     std::vector<GeneralRow> general_rows;
@@ -149,6 +154,9 @@ struct Layout {
     Box preset[8];
     int preset_count = 0;
     Box restore;
+    Box clip_export;
+    Box clip_import;
+    Box clip_clear;
     Box import_scheme;
     Box import_plugin;
     Box plug_view;
@@ -255,8 +263,14 @@ struct AppState {
 
     float general_scroll = 0;
 
+    std::wstring clip_status;
+    bool clip_status_ok = true;
+
     Layout layout;
 };
+
+void Invalidate(AppState& s, HWND window);
+bool EnsureEngine(AppState& s);
 
 D2D1_COLOR_F Rgb(int r, int g, int b, float a = 1.f) {
     return D2D1::ColorF(r / 255.f, g / 255.f, b / 255.f, a);
@@ -732,7 +746,7 @@ void BuildLayout(AppState& s) {
     const float x0 = kSidebar + kMargin;
     const float x1 = w - kMargin;
 
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 0; i < kPageCount; ++i) {
         l.nav[i] = Box{16.f, 116.f + i * 52.f, kSidebar - 16.f,
                        156.f + i * 52.f};
     }
@@ -762,8 +776,9 @@ void BuildLayout(AppState& s) {
                 const PluginSettingSpec& spec = meta.settings[j];
                 if (spec.scope != "general") continue;
                 if (spec.type != "bool" && spec.type != "int" &&
-                    spec.type != "enum") {
-                    continue;  // strings have no editor here
+                    spec.type != "enum" && spec.type != "string" &&
+                    spec.type != "secret") {
+                    continue;
                 }
                 picks.push_back(Pick{i, j, spec.order});
             }
@@ -791,6 +806,10 @@ void BuildLayout(AppState& s) {
                 row.kind = PlugControl::Kind::Int;
                 row.control = Box{row_right - 240.f, y + 15.f, row_right - 64.f,
                                   y + 45.f};
+            } else if (spec.type == "string" || spec.type == "secret") {
+                row.kind = PlugControl::Kind::String;
+                row.control = Box{row_right - 240.f, y + 14.f, row_right - 20.f,
+                                  y + 46.f};
             } else {
                 row.kind = PlugControl::Kind::Enum;
                 row.segments = static_cast<int>(spec.values.size());
@@ -809,6 +828,11 @@ void BuildLayout(AppState& s) {
             BuildLayout(s);  // re-run once with the clamped offset
             return;
         }
+    } else if (s.page == Page::Clipboard) {
+        const float left = x0 + 20.f;
+        l.clip_export = Box{left, 170.f, left + 200.f, 206.f};
+        l.clip_import = Box{left + 210.f, 170.f, left + 410.f, 206.f};
+        l.clip_clear = Box{left, 282.f, left + 200.f, 318.f};
     } else if (s.page == Page::Appearance) {
         const float card_top = 96.f;
         const float left = x0 + 20.f;
@@ -965,7 +989,7 @@ int HitTest(const AppState& s, float x, float y) {
         }
         return kNone;
     }
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 0; i < kPageCount; ++i) {
         if (s.layout.nav[i].Contains(x, y)) return kNavGeneral + i;
     }
     if (s.page == Page::General) {
@@ -976,6 +1000,10 @@ int HitTest(const AppState& s, float x, float y) {
                 return row.control.Contains(x, y) ? row.id : kNone;
             }
         }
+    } else if (s.page == Page::Clipboard) {
+        if (s.layout.clip_export.Contains(x, y)) return kClipExport;
+        if (s.layout.clip_import.Contains(x, y)) return kClipImport;
+        if (s.layout.clip_clear.Contains(x, y)) return kClipClear;
     } else if (s.page == Page::Appearance) {
         for (int i = 0; i < 3; ++i) {
             if (s.layout.theme[i].Contains(x, y)) return kThemeSystem + i;
@@ -1124,12 +1152,14 @@ void DrawSidebar(AppState& s) {
     DrawText(s, s.f_small.Get(), L"Windows 输入法",
              Box{72.f, 46.f, kSidebar - 12.f, 64.f}, p.secondary);
 
-    const Page pages[5] = {Page::General, Page::Appearance, Page::Plugins,
-                           Page::Dictionary, Page::About};
-    const wchar_t* names[5] = {L"常规", L"外观", L"方案包", L"词库", L"关于"};
-    const int ids[5] = {kNavGeneral, kNavAppearance, kNavPlugins,
-                        kNavDictionary, kNavAbout};
-    for (int i = 0; i < 5; ++i) {
+    const Page pages[kPageCount] = {
+        Page::General, Page::Appearance, Page::Clipboard, Page::Plugins,
+        Page::Dictionary, Page::About};
+    const wchar_t* names[kPageCount] = {L"常规", L"外观", L"剪贴板",
+                                        L"方案包", L"词库", L"关于"};
+    const int ids[kPageCount] = {kNavGeneral, kNavAppearance, kNavClipboard,
+                                 kNavPlugins, kNavDictionary, kNavAbout};
+    for (int i = 0; i < kPageCount; ++i) {
         const Box& b = s.layout.nav[i];
         const bool selected = s.page == pages[i];
         if (selected) {
@@ -1262,6 +1292,18 @@ void DrawGeneralPage(AppState& s) {
                          row.control.b},
                      p.text, DWRITE_TEXT_ALIGNMENT_TRAILING);
             FocusRing(s, row.control, row.id, 6.f);
+        } else if (row.kind == PlugControl::Kind::String) {
+            FillBox(s, row.control, 8.f, p.track);
+            StrokeBox(s, row.control, 8.f, p.border, 1.f);
+            const std::wstring shown =
+                value.text.empty() ? L"未设置（点击编辑）" : ToWide(value.text);
+            const D2D1_COLOR_F color = value.text.empty() ? p.secondary : p.text;
+            DrawTextEllipsis(
+                s, s.f_desc.Get(), shown,
+                Box{row.control.l + 10.f, row.control.t,
+                    row.control.r - 10.f, row.control.b},
+                color);
+            FocusRing(s, row.control, row.id, 8.f);
         } else if (!spec.values.empty()) {
             std::vector<std::wstring> wide;
             std::vector<const wchar_t*> labels;
@@ -1444,6 +1486,87 @@ void DrawAppearancePage(AppState& s) {
                                ? 0
                                : (s.settings.candidate_font <= 17 ? 1 : 2);
     DrawSegmented(s, s.layout.size, kSizeLabels, 3, size_index, kSizeSmall);
+}
+
+// ---- clipboard data page ---------------------------------------------------
+
+std::wstring PickFolder(HWND owner, const wchar_t* title) {
+    BROWSEINFOW browse{};
+    browse.hwndOwner = owner;
+    browse.lpszTitle = title;
+    browse.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+    PIDLIST_ABSOLUTE id = SHBrowseForFolderW(&browse);
+    if (!id) return {};
+    wchar_t path[MAX_PATH] = {};
+    const bool ok = SHGetPathFromIDListW(id, path) != FALSE;
+    CoTaskMemFree(id);
+    return ok ? std::wstring(path) : std::wstring();
+}
+
+void RunClipboardOp(AppState& s, HWND window, ClipboardOp op) {
+    if (!EnsureEngine(s)) {
+        s.clip_status = L"无法连接输入法引擎";
+        s.clip_status_ok = false;
+        Invalidate(s, window);
+        return;
+    }
+    std::wstring dir;
+    if (op == ClipboardOp::Export) {
+        dir = PickFolder(window, L"选择导出目录（写入 history.json 与 assets）");
+        if (dir.empty()) return;
+    } else if (op == ClipboardOp::Import) {
+        dir = PickFolder(window, L"选择导入目录（包含 history.json 与 assets）");
+        if (dir.empty()) return;
+    }
+    int status = 0;
+    std::wstring message;
+    if (!IpcClient::Instance().ClipboardDataOp(op, dir, &status, &message)) {
+        s.clip_status = L"引擎没有响应";
+        s.clip_status_ok = false;
+        Invalidate(s, window);
+        return;
+    }
+    s.clip_status = message.empty() ? L"操作完成" : message;
+    s.clip_status_ok = status == PIME_OK;
+    Invalidate(s, window);
+}
+
+void DrawClipboardPage(AppState& s) {
+    const Palette p = Pal(s.system_dark);
+    const float x0 = kSidebar + kMargin;
+    const float x1 = s.width - kMargin;
+
+    const Box card1{x0, 96.f, x1, 156.f};
+    DrawCard(s, card1);
+    DrawText(s, s.f_section.Get(), L"剪贴板历史",
+             Box{card1.l + 20.f, card1.t + 12.f, card1.r - 20.f,
+                 card1.t + 34.f},
+             p.text);
+    DrawText(s, s.f_desc.Get(),
+             L"记录、保留策略、隐私与外观都在「常规」页由 pime-clipboard 声明；"
+             L"这里只管理备份与清理。",
+             Box{card1.l + 20.f, card1.t + 36.f, card1.r - 20.f,
+                 card1.t + 58.f},
+             p.secondary);
+
+    const Box card2{x0, 160.f, x1, 340.f};
+    DrawCard(s, card2);
+    DrawButton(s, s.layout.clip_export, L"导出备份…", kClipExport,
+               ButtonKind::Secondary);
+    DrawButton(s, s.layout.clip_import, L"导入备份…", kClipImport,
+               ButtonKind::Secondary);
+    DrawButton(s, s.layout.clip_clear, L"清空全部…", kClipClear,
+               ButtonKind::Danger);
+    DrawText(s, s.f_desc.Get(),
+             L"备份包含 history.json 与 payloads/、images/、thumbs/ 缓存；"
+             L"恢复到另一台机器时路径保持不变。",
+             Box{card2.l + 20.f, 226.f, card2.r - 20.f, 272.f},
+             p.secondary);
+    if (!s.clip_status.empty()) {
+        DrawText(s, s.f_desc.Get(), s.clip_status,
+                 Box{card2.l + 20.f, 282.f, card2.r - 20.f, 330.f},
+                 s.clip_status_ok ? p.success : p.danger);
+    }
 }
 
 // ---- plugin chain page -----------------------------------------------------
@@ -1874,6 +1997,10 @@ void Draw(AppState& s) {
             DrawPageHeader(s, L"外观", L"主题与候选窗口样式");
             DrawAppearancePage(s);
             break;
+        case Page::Clipboard:
+            DrawPageHeader(s, L"剪贴板", L"备份、恢复与清理本地剪贴板缓存");
+            DrawClipboardPage(s);
+            break;
         case Page::Plugins:
             DrawPageHeader(s, L"方案包",
                            L"方案包 = 链 + 插件；点开任一插件即可开关、调参");
@@ -2231,6 +2358,78 @@ void StepPluginSetting(AppState& s, int id, int direction) {
                                 spec.max);
         SetPluginSetting(s, plugin, spec_index, value);
     }
+}
+
+struct TextValueDialog {
+    std::wstring title;
+    std::wstring hint;
+    std::wstring value;
+};
+
+INT_PTR CALLBACK TextValueProc(HWND dialog, UINT message, WPARAM wparam,
+                               LPARAM lparam) {
+    auto* state = reinterpret_cast<TextValueDialog*>(
+        GetWindowLongPtrW(dialog, GWLP_USERDATA));
+    if (message == WM_INITDIALOG) {
+        state = reinterpret_cast<TextValueDialog*>(lparam);
+        SetWindowLongPtrW(dialog, GWLP_USERDATA, lparam);
+        if (!state->title.empty()) SetWindowTextW(dialog, state->title.c_str());
+        SetDlgItemTextW(dialog, IDC_TEXT_HINT, state->hint.c_str());
+        SetDlgItemTextW(dialog, IDC_TEXT_VALUE, state->value.c_str());
+        SendDlgItemMessageW(dialog, IDC_TEXT_VALUE, EM_SETSEL, 0, -1);
+        SetFocus(GetDlgItem(dialog, IDC_TEXT_VALUE));
+        return FALSE;
+    }
+    if (message != WM_COMMAND) return FALSE;
+    if (LOWORD(wparam) == IDCANCEL) {
+        EndDialog(dialog, IDCANCEL);
+        return TRUE;
+    }
+    if (LOWORD(wparam) != IDOK) return FALSE;
+    const int length = GetWindowTextLengthW(GetDlgItem(dialog, IDC_TEXT_VALUE));
+    std::wstring text(static_cast<size_t>(length) + 1, L'\0');
+    GetDlgItemTextW(dialog, IDC_TEXT_VALUE, text.data(), length + 1);
+    text.resize(static_cast<size_t>(length));
+    state->value = std::move(text);
+    EndDialog(dialog, IDOK);
+    return TRUE;
+}
+
+bool ShowTextValueDialog(HWND window, const std::wstring& title,
+                         const std::wstring& hint, std::wstring* value) {
+    TextValueDialog state;
+    state.title = title;
+    state.hint = hint;
+    if (value) state.value = *value;
+    const INT_PTR result =
+        DialogBoxParamW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDD_TEXT_VALUE),
+                        window, TextValueProc, reinterpret_cast<LPARAM>(&state));
+    if (result == IDOK && value) *value = state.value;
+    return result == IDOK;
+}
+
+void EditPluginString(AppState& s, int plugin, int spec_index, HWND window) {
+    if (plugin < 0 || plugin >= static_cast<int>(s.edit_plugins.size())) return;
+    EditPlugin& entry = s.edit_plugins[plugin];
+    if (entry.meta < 0) return;
+    const PluginMeta& meta = s.catalog[entry.meta];
+    if (spec_index < 0 || spec_index >= static_cast<int>(meta.settings.size())) {
+        return;
+    }
+    const PluginSettingSpec& spec = meta.settings[spec_index];
+    const ChainValue current = CurrentValue(entry, spec);
+    std::wstring text = ToWide(current.text);
+    const std::wstring title =
+        spec.label.empty() ? L"编辑设置" : ToWide(spec.label);
+    const std::wstring hint = spec.description.empty()
+                                  ? L"每行一个值。"
+                                  : ToWide(spec.description);
+    if (!ShowTextValueDialog(window, title, hint, &text)) return;
+    ChainValue value;
+    value.kind = ChainValue::Kind::Text;
+    value.text = ToUtf8(text);
+    SetPluginSetting(s, plugin, spec_index, value);
+    Invalidate(s, window);
 }
 
 void TogglePlugin(AppState& s, int plugin) {
@@ -2775,6 +2974,7 @@ void ActivateById(AppState& s, HWND window, int id) {
             return;
         case kNavGeneral:
         case kNavAppearance:
+        case kNavClipboard:
         case kNavPlugins:
         case kNavDictionary:
         case kNavAbout:
@@ -2790,6 +2990,20 @@ void ActivateById(AppState& s, HWND window, int id) {
                 LoadPluginsEditor(s);
             }
             Invalidate(s, window);
+            return;
+        case kClipExport:
+            RunClipboardOp(s, window, ClipboardOp::Export);
+            return;
+        case kClipImport:
+            RunClipboardOp(s, window, ClipboardOp::Import);
+            return;
+        case kClipClear:
+            if (MessageBoxW(window,
+                            L"清空全部剪贴板历史与缓存文件？此操作不可撤销。",
+                            L"清空剪贴板", MB_ICONWARNING | MB_YESNO) != IDYES) {
+                return;
+            }
+            RunClipboardOp(s, window, ClipboardOp::Clear);
             return;
         case kDictAdd:
             AddDictEntry(s, window);
@@ -2926,6 +3140,8 @@ void Click(AppState& s, HWND window, float x, float y) {
                     DragPluginSetting(s, hit, x);
                     s.plugin_drag = hit;
                     SetCapture(window);
+                } else if (spec.type == "string" || spec.type == "secret") {
+                    EditPluginString(s, plugin, spec_index, window);
                 } else if (spec.type == "enum" && !spec.values.empty()) {
                     // Clicking a segment selects it directly.
                     for (const GeneralRow& row : s.layout.general_rows) {
@@ -2998,8 +3214,8 @@ void Click(AppState& s, HWND window, float x, float y) {
 }
 
 std::vector<int> FocusOrder(const AppState& s) {
-    std::vector<int> order = {kNavGeneral, kNavAppearance, kNavPlugins,
-                              kNavDictionary, kNavAbout};
+    std::vector<int> order = {kNavGeneral, kNavAppearance, kNavClipboard,
+                              kNavPlugins, kNavDictionary, kNavAbout};
     if (s.page == Page::General) {
         order.push_back(kChain);
         for (const GeneralRow& row : s.layout.general_rows) {
@@ -3014,6 +3230,10 @@ std::vector<int> FocusOrder(const AppState& s) {
         order.push_back(kSizeSmall);
         order.push_back(kSizeMid);
         order.push_back(kSizeLarge);
+    } else if (s.page == Page::Clipboard) {
+        order.push_back(kClipExport);
+        order.push_back(kClipImport);
+        order.push_back(kClipClear);
     } else if (s.page == Page::Plugins) {
         for (int i = 0; i < s.layout.preset_count; ++i) {
             order.push_back(kPreset + i);

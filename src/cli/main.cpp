@@ -208,17 +208,27 @@ int Run(const Options& options) {
              engine.Clipboard(session, PIME_CLIPBOARD_UPDATE, "first"));
         show(L"update second",
              engine.Clipboard(session, PIME_CLIPBOARD_UPDATE, "second"));
+        show(L"update record",
+             engine.Clipboard(
+                 session, PIME_CLIPBOARD_UPDATE,
+                 "\x1ePIMECLIP1&op=add&id=record-1&kind=text&sub=plain&"
+                 "preview=hello%20world&text=hello%20world&time=1&use=1"));
         show(L"open", engine.Clipboard(session, PIME_CLIPBOARD_OPEN, std::string()));
+        show(L"note 0",
+             engine.Clipboard(session, PIME_CLIPBOARD_COMMAND,
+                              "\x1ePIMECLIP1&op=note&index=0&text=alias"));
         show(L"filter links",
-             engine.ClipboardAction(session, PIME_CLIPBOARD_FILTER, 0, 2));
+             engine.ClipboardAction(session, PIME_CLIPBOARD_FILTER, 0, 3));
         show(L"pin 0",
              engine.ClipboardAction(session, PIME_CLIPBOARD_PIN, 0, 0));
         show(L"filter pinned",
-             engine.ClipboardAction(session, PIME_CLIPBOARD_FILTER, 0, 4));
+             engine.ClipboardAction(session, PIME_CLIPBOARD_FILTER, 0, 5));
         show(L"delete 0",
              engine.ClipboardAction(session, PIME_CLIPBOARD_DELETE, 0, 0));
         show(L"filter all",
              engine.ClipboardAction(session, PIME_CLIPBOARD_FILTER, 0, 0));
+        show(L"delete 0",
+             engine.ClipboardAction(session, PIME_CLIPBOARD_DELETE, 0, 0));
         show(L"search sec",
              engine.Clipboard(session, PIME_CLIPBOARD_SEARCH, "sec"));
         show(L"select 0", engine.Select(session, 0));

@@ -48,6 +48,13 @@ enum class MsgKind : uint32_t {
     Surrounding = 22,     // shell -> engine: text around the caret
     UrlMode = 23,         // shell -> engine: address held in the strip
     ClipboardMode = 24,   // engine -> shell: clipboard list is up (flags=1)
+    ClipboardOps = 25,    // settings app -> engine: export/import/clear
+};
+
+enum class ClipboardOp : uint32_t {
+    Export = 0,  // payload: {path}; reply: {status, message}
+    Import = 1,
+    Clear = 2,
 };
 
 enum class UserDictOp : uint32_t {

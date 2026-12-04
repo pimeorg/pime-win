@@ -142,6 +142,20 @@ public:
     uint32_t page_size() const;
     bool default_chinese() const;
 
+    // Reads one effective plugin setting from the active generation. The
+    // clipboard host uses this for capture policy, retention and hotkeys.
+    bool SettingUint(const std::string& owner, const std::string& key,
+                     uint64_t* out, bool* found);
+    bool SettingText(const std::string& owner, const std::string& key,
+                     std::string* out, bool* found);
+
+    // Direct access to the clipboard plugin's private KV namespace, used for
+    // backup export/import. Blocks on the worker thread.
+    bool StoreGet(const std::string& alias, const std::string& key,
+                  std::string* out);
+    bool StoreSet(const std::string& alias, const std::string& key,
+                  const std::string& value);
+
     // Writes every dirty plugin store namespace now (learning otherwise
     // reaches disk a few times a second at most).
     void FlushStore();

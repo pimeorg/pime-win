@@ -93,6 +93,10 @@ public:
     bool UserDictDelete(const std::string& code, const std::string& word,
                         int* status);
     bool UserDictClear(int* status);
+    // Clipboard backup/maintenance. `status` is a pime_status; `message` is a
+    // human-readable result for the settings status line.
+    bool ClipboardDataOp(ClipboardOp op, const std::wstring& path, int* status,
+                         std::wstring* message);
 
 private:
     IpcClient() = default;

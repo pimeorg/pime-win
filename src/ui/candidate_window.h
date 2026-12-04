@@ -12,12 +12,28 @@
 #include <wincodec.h>
 #include <wrl/client.h>
 
+#include <map>
+
+#include "engine/clipboard_io.h"
+
 namespace pimewin {
 
 struct CandidateItem {
     std::wstring text;
     std::wstring comment;
     std::wstring label;
+    // Clipboard rows carry the host-side record parsed from `label`.
+    ClipMeta clip;
+    bool clip_entry = false;
+    bool clip_selected = false;
+};
+
+// Clipboard panel presentation, driven by the chain's clipboard settings.
+struct ClipboardStyle {
+    uint32_t density = 1;  // 0 compact, 1 standard, 2 relaxed
+    bool show_source = true;
+    bool paused = false;
+    bool tabs[6] = {true, true, true, true, true, true};
 };
 
 class CandidateWindow {
@@ -28,6 +44,21 @@ public:
         virtual void OnModeToggled() = 0;
         // Clipboard panel (the default no-ops keep the strip delegate small).
         virtual void OnClipboardPicked(int index) { (void)index; }
+        // Single/double click with modifiers: the engine maps this to the
+        // configured copy/paste behaviour and multi-select.
+        virtual void OnClipboardClicked(int index, bool ctrl, bool shift,
+                                        bool double_click) {
+            (void)ctrl; (void)shift; (void)double_click;
+            OnClipboardPicked(index);
+        }
+        virtual void OnClipboardContext(int index, POINT screen) {
+            (void)index; (void)screen;
+        }
+        virtual void OnClipboardContextEmpty(POINT screen) { (void)screen; }
+        virtual void OnClipboardFilesDropped(
+            const std::vector<std::wstring>& paths) {
+            (void)paths;
+        }
         virtual void OnClipboardPin(int index) { (void)index; }
         virtual void OnClipboardDelete(int index) { (void)index; }
         virtual void OnClipboardFilter(int filter) { (void)filter; }
@@ -59,11 +90,12 @@ public:
     void ShowUrl(const std::wstring& text, const RECT& caret);
     void ShowModeBadge(bool chinese, const RECT& caret);
     // Clipboard panel: a searchable list with tabs, type tags and pin marks.
-    // `filter` is 0 all, 1 text, 2 links, 3 files, 4 pinned; `selected` is the
-    // absolute index in `items`.
+    // `filter` is 0 all, 1 text, 2 images, 3 links, 4 files, 5 pinned;
+    // `selected` is the absolute index in `items`.
     void ShowClipboard(const std::vector<CandidateItem>& items,
                        const std::wstring& query, uint32_t filter, int selected,
                        const RECT& caret);
+    void SetClipboardStyle(const ClipboardStyle& style);
     void Hide();
 
     HWND hwnd() const { return hwnd_; }
@@ -82,6 +114,7 @@ private:
     void LayoutClipboard();
     void Paint();
     void PaintClipboard(ID2D1SolidColorBrush* brush);
+    ID2D1Bitmap* Thumbnail(const std::wstring& relative);
     bool EnsureTargets(float width_dip, float height_dip);
     float Scale() const;
     int HitTest(int x, int y) const;  // -2 prev, -1 next, >=0 slot, -100 chip
@@ -108,6 +141,7 @@ private:
     std::wstring url_text_;
     std::wstring query_;
     uint32_t filter_ = 0;
+    ClipboardStyle style_;
     int clipboard_first_ = 0;
     int wheel_delta_ = 0;  // sub-notch wheel remainder, so trackpads scroll
     bool chinese_ = true;
@@ -140,6 +174,9 @@ private:
     Microsoft::WRL::ComPtr<IDWriteTextFormat> label_format_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> comment_format_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> chip_format_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> clip_format_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> meta_format_;
+    std::map<std::wstring, Microsoft::WRL::ComPtr<ID2D1Bitmap>> thumbnails_;
 
     Microsoft::WRL::ComPtr<IWICBitmap> bitmap_;
     Microsoft::WRL::ComPtr<ID2D1RenderTarget> target_;
