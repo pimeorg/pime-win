@@ -765,6 +765,23 @@ struct EngineUi final : CandidateWindow::Delegate {
         ApplyLocal(session, CoreEngine::Instance().ClipboardAction(
                                 session, PIME_CLIPBOARD_FILTER, 0, filter));
     }
+    void OnClipboardScrolled(int rows) override {
+        if (!g_shown || rows == 0) return;
+        const SessionId session = g_shown;
+        {
+            std::lock_guard<std::mutex> lock(g_state_mutex);
+            const auto it = g_ui.find(session);
+            if (it == g_ui.end() || !it->second.clipboard_mode) return;
+            SessionUi& ui = it->second;
+            const int total = static_cast<int>(ui.all_items.size());
+            if (total == 0) return;
+            const int selected = std::clamp(static_cast<int>(ui.selected) + rows,
+                                            0, total - 1);
+            if (selected == static_cast<int>(ui.selected)) return;
+            ui.selected = static_cast<uint32_t>(selected);
+        }
+        Render(session);
+    }
     void OnClipboardClose() override {
         if (!g_shown) return;
         CloseClipboardList(g_shown);

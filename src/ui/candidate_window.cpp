@@ -35,6 +35,8 @@ constexpr float kClipboardTabs = 34.0f;
 constexpr float kClipboardRow = 46.0f;
 constexpr float kClipboardFooter = 30.0f;
 constexpr int kClipboardMaxRows = 9;
+// One wheel notch moves the highlight three rows, the Windows line default.
+constexpr int kClipboardWheelRows = 3;
 // Hit kinds above the item range. Items use their absolute list index.
 constexpr int kHitNone = -1000;
 constexpr int kHitPinBase = 1000;
@@ -255,7 +257,7 @@ void CandidateWindow::SetStyle(bool vertical, uint32_t font_dip) {
         ShowUrl(url_text_, caret_);
     } else if (clipboard_) {
         LayoutClipboard();
-        ShowAt(caret_);
+        Paint();
     } else {
         LayoutCandidates();
         ShowAt(caret_);
@@ -347,6 +349,10 @@ void CandidateWindow::ShowClipboard(const std::vector<CandidateItem>& items,
                                     const std::wstring& query, uint32_t filter,
                                     int selected, const RECT& caret) {
     if (!hwnd_) return;
+    // The panel keeps the spot it opened at: filtering and scrolling update its
+    // contents, not its anchor. Without a reported caret the anchor would
+    // otherwise be re-derived from the moving pointer on every redraw.
+    const bool anchored = visible_ && clipboard_;
     badge_ = false;
     url_ = false;
     clipboard_ = true;
@@ -363,7 +369,11 @@ void CandidateWindow::ShowClipboard(const std::vector<CandidateItem>& items,
     }
     raw_items_ = items;
     LayoutClipboard();
-    ShowAt(caret);
+    if (anchored) {
+        Paint();
+    } else {
+        ShowAt(caret);
+    }
 }
 
 void CandidateWindow::LayoutClipboard() {
@@ -813,7 +823,7 @@ void CandidateWindow::PaintClipboard(ID2D1SolidColorBrush* brush) {
 
     // Footer hint.
     const float footer_y = top + card_height_ - kClipboardFooter;
-    draw(L"↑↓ 选择 · Enter 粘贴 · Del 删除 · Ctrl+P 置顶 · Esc 关闭",
+    draw(L"↑↓/滚轮 选择 · Enter 粘贴 · Del 删除 · Ctrl+P 置顶 · Esc 关闭",
          comment_format_.Get(),
          D2D1::RectF(left, footer_y + 2.0f, right, footer_y + 28.0f),
          palette.secondary);
@@ -1094,6 +1104,33 @@ LRESULT CandidateWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wparam,
             SetCursor(LoadCursorW(nullptr, hand ? IDC_HAND : IDC_ARROW));
             return TRUE;
         }
+        case WM_MOUSEWHEEL:
+            // Windows' "scroll inactive windows" routing (on by default)
+            // delivers the wheel to the hovered window, so it arrives even
+            // though this panel never activates. Scroll the clipboard
+            // highlight; the list follows it.
+            if (clipboard_ && visible_ && delegate_) {
+                const POINT point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+                RECT bounds{};
+                GetWindowRect(hwnd_, &bounds);
+                if (PtInRect(&bounds, point)) {
+                    wheel_delta_ += GET_WHEEL_DELTA_WPARAM(wparam);
+                    const int notches = wheel_delta_ / WHEEL_DELTA;
+                    if (notches != 0) {
+                        wheel_delta_ -= notches * WHEEL_DELTA;
+                        delegate_->OnClipboardScrolled(-notches *
+                                                       kClipboardWheelRows);
+                        // The list moved under a still pointer: the hover must
+                        // follow the row now under it, not the old index.
+                        POINT cursor{};
+                        GetCursorPos(&cursor);
+                        ScreenToClient(hwnd_, &cursor);
+                        UpdateHover(HitTest(cursor.x, cursor.y));
+                    }
+                    return 0;
+                }
+            }
+            break;
         case WM_LBUTTONDOWN:
             return 0;
         case WM_LBUTTONUP: {
@@ -1130,7 +1167,13 @@ LRESULT CandidateWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wparam,
             return 0;
         case WM_DPICHANGED: {
             dpi_ = HIWORD(wparam);
-            if (visible_) ShowAt(caret_);
+            if (!visible_) return 0;
+            if (clipboard_) {
+                LayoutClipboard();
+                Paint();
+            } else {
+                ShowAt(caret_);
+            }
             return 0;
         }
         default:

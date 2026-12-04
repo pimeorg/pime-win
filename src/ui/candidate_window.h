@@ -31,6 +31,8 @@ public:
         virtual void OnClipboardPin(int index) { (void)index; }
         virtual void OnClipboardDelete(int index) { (void)index; }
         virtual void OnClipboardFilter(int filter) { (void)filter; }
+        // Mouse wheel: moves the highlight by `rows` (negative scrolls up).
+        virtual void OnClipboardScrolled(int rows) { (void)rows; }
         virtual void OnClipboardClose() {}
         virtual ~Delegate() = default;
     };
@@ -107,6 +109,7 @@ private:
     std::wstring query_;
     uint32_t filter_ = 0;
     int clipboard_first_ = 0;
+    int wheel_delta_ = 0;  // sub-notch wheel remainder, so trackpads scroll
     bool chinese_ = true;
     bool vertical_ = false;
     uint32_t font_dip_ = 15;
