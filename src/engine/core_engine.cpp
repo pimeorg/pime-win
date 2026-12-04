@@ -531,6 +531,26 @@ pime_status SinkHideCandidates(void* ud) {
     return PIME_OK;
 }
 
+// A single key may produce several commits (the core replays Space before a
+// mark); the shell applies one textual commit per edit, so fold them in order.
+void CollapseCommits(std::vector<UiCommand>* commands) {
+    std::vector<UiCommand> out;
+    size_t at = static_cast<size_t>(-1);
+    for (UiCommand& command : *commands) {
+        if (command.kind == UiKind::Commit) {
+            if (at == static_cast<size_t>(-1)) {
+                at = out.size();
+                out.push_back(std::move(command));
+            } else {
+                out[at].text += command.text;
+            }
+        } else {
+            out.push_back(std::move(command));
+        }
+    }
+    *commands = std::move(out);
+}
+
 pime_status SinkStrip(void* ud, const pime_text* value) {
     if (!ud || !value) return PIME_INVALID;
     UiCommand command;
@@ -765,6 +785,7 @@ KeyResult CoreEngine::Key(SessionId id, const KeyEvent& event,
         result.handled = handled != 0;
         result.commands = std::move(impl_->capture);
         impl_->capture.clear();
+        CollapseCommits(&result.commands);
         if (status != PIME_OK) {
             WriteLog(LogLevel::Warn, "key",
                      std::string("pime_core_key: ") + pime_status_string(status) +
@@ -800,6 +821,7 @@ KeyResult CoreEngine::Select(SessionId id, uint32_t index) {
         result.handled = status == PIME_OK;
         result.commands = std::move(impl_->capture);
         impl_->capture.clear();
+        CollapseCommits(&result.commands);
     });
     return result;
 }
@@ -932,6 +954,7 @@ KeyResult CoreEngine::Focus(SessionId id, bool focused) {
         result.handled = status == PIME_OK;
         result.commands = std::move(impl_->capture);
         impl_->capture.clear();
+        CollapseCommits(&result.commands);
     });
     return result;
 }

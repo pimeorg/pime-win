@@ -150,44 +150,6 @@ bool IsAsciiLetter(const std::string& text) {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
 }
 
-// A mark is a single printable ASCII symbol: punctuation to convert, a quote
-// to alternate, or (idle only) an apostrophe. Inside a preedit an apostrophe
-// is a syllable separator and v-mode keeps its operators, so neither is a mark.
-bool IsMarkText(const SessionUi& ui, const KeyEvent& event) {
-    if (event.text.size() != 1) return false;
-    const unsigned char c = static_cast<unsigned char>(event.text[0]);
-    if (c <= 0x20 || c >= 0x7F) return false;
-    const bool alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                       (c >= '0' && c <= '9');
-    if (alnum) return false;
-    if ((event.modifiers & ~1u) != 0) return false;
-    // "." (and a scheme ":" after http/ftp/file) following uncommitted pinyin
-    // starts a URL inside the chain; hand those keys to the parse plugin.
-    if ((c == '.' || c == ':') && !ui.composition.empty() &&
-        !IsVMode(ui.composition)) {
-        return false;
-    }
-    if (c == '\'' && !ui.composition.empty()) return false;
-    if (IsVMode(ui.composition)) {
-        switch (c) {
-            case '+': case '-': case '*': case '/': case '%': case '^':
-            case '(': case ')': case '.': case '=':
-                return false;
-            default:
-                break;
-        }
-    }
-    // While a strip is up the paging aliases page it instead of becoming a
-    // mark (the keymap maps them by keycode, whatever Shift produced).
-    const uint32_t keycode = event.keycode;
-    if ((!ui.composition.empty() || ui.candidates_up) &&
-        (keycode == VK_OEM_MINUS || keycode == VK_OEM_PLUS ||
-         keycode == VK_ADD || keycode == VK_SUBTRACT)) {
-        return false;
-    }
-    return true;
-}
-
 std::mutex g_state_mutex;
 std::set<Client*> g_clients;
 std::map<SessionId, Client*> g_session_owner;
@@ -2159,8 +2121,6 @@ void HandleMessage(Client* client, const Message& request) {
             bool toggle_target = false;
             bool shift_commit = false;
             std::wstring shift_commit_text;
-            bool mark_key = false;
-            bool mark_had_composition = false;
             bool literal = false;
             std::vector<UiCommand> local_commands;
             {
@@ -2355,19 +2315,10 @@ void HandleMessage(Client* client, const Message& request) {
                             ui.page = PageAfter(ui.page, event.keycode);
                         }
                     }
-                    // A mark first commits whatever preedit is up, then asks the
-                    // punctuation plugin to convert it; a declined mark falls
-                    // back to its raw character at the call site below.
-                    if (!handled_locally && !ui.url_mode && IsMarkText(ui, event)) {
-                        mark_key = true;
-                        mark_had_composition =
-                            !ui.composition.empty() || ui.candidates_up;
-                    }
-                    // A key typed while a preedit exists, or while the chain
-                    // owns a URL strip, is raw input to the chain: the
-                    // punctuation plugin must not rewrite it.
-                    literal = ui.url_mode ||
-                              (!ui.composition.empty() && !ui.clipboard_mode);
+                    // Keys go to the chain as-is; plugins decide what they
+                    // mean, and the core replays a Space first when a plugin
+                    // asks to commit a preedit (precommit).
+                    literal = false;
                 }
             }
             // Engine-owned modes answer before the chain.
@@ -2386,70 +2337,6 @@ void HandleMessage(Client* client, const Message& request) {
                 CoreEngine::Instance().Reset(request.session);
                 SendKeyReply(client, request.session, request, true,
                              local_commands);
-                PostUi([session = request.session] { Render(session); });
-                return;
-            }
-            if (mark_key) {
-                std::vector<UiCommand> commands;
-                // Commits in one batch would overwrite each other in the
-                // shell, so the word about to be finished and the mark are
-                // merged into a single commit in the right order.
-                std::string prefix;
-                // Finish the preedit first, the way a desktop IME does: the
-                // punctuation lands after the word being typed.
-                if (mark_had_composition) {
-                    KeyEvent space;
-                    space.keycode = VK_SPACE;
-                    space.action = PIME_KEY_DOWN;
-                    const KeyResult commit =
-                        CoreEngine::Instance().Key(request.session, space);
-                    const std::vector<UiCommand> applied =
-                        ApplyCommands(request.session, commit.commands);
-                    for (const UiCommand& command : applied) {
-                        if (command.kind == UiKind::Commit) {
-                            prefix += command.text;
-                        } else {
-                            commands.push_back(command);
-                        }
-                    }
-                }
-                // The word about to be finished is not in the shell's surrounding
-                // hint yet; add it so smart punctuation sees the real context.
-                const std::string hint = prefix.empty() ? before : prefix + before;
-                const KeyResult result = CoreEngine::Instance().Key(
-                    request.session, event, hint, after, false);
-                std::string converted;
-                for (const UiCommand& command : result.commands) {
-                    if (command.kind == UiKind::Commit) converted = command.text;
-                }
-                const std::vector<UiCommand> applied =
-                    ApplyCommands(request.session, result.commands);
-                for (const UiCommand& command : applied) {
-                    if (command.kind != UiKind::Commit) {
-                        commands.push_back(command);
-                    }
-                }
-                UiCommand out;
-                out.kind = UiKind::Commit;
-                if (!converted.empty()) {
-                    out.text = prefix + converted;
-                } else {
-                    // The chain echoed the mark into its buffer instead of
-                    // converting it: drop that copy and type the raw character.
-                    CoreEngine::Instance().Reset(request.session);
-                    {
-                        std::lock_guard<std::mutex> lock(g_state_mutex);
-                        const auto it = g_ui.find(request.session);
-                        if (it != g_ui.end()) {
-                            ClearCandidates(it->second);
-                            it->second.composition.clear();
-                        }
-                    }
-                    PushInputState(request.session);
-                    out.text = prefix + event.text;
-                }
-                commands.push_back(std::move(out));
-                SendKeyReply(client, request.session, request, true, commands);
                 PostUi([session = request.session] { Render(session); });
                 return;
             }
