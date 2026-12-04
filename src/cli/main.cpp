@@ -209,6 +209,16 @@ int Run(const Options& options) {
         show(L"update second",
              engine.Clipboard(session, PIME_CLIPBOARD_UPDATE, "second"));
         show(L"open", engine.Clipboard(session, PIME_CLIPBOARD_OPEN, std::string()));
+        show(L"filter links",
+             engine.ClipboardAction(session, PIME_CLIPBOARD_FILTER, 0, 2));
+        show(L"pin 0",
+             engine.ClipboardAction(session, PIME_CLIPBOARD_PIN, 0, 0));
+        show(L"filter pinned",
+             engine.ClipboardAction(session, PIME_CLIPBOARD_FILTER, 0, 4));
+        show(L"delete 0",
+             engine.ClipboardAction(session, PIME_CLIPBOARD_DELETE, 0, 0));
+        show(L"filter all",
+             engine.ClipboardAction(session, PIME_CLIPBOARD_FILTER, 0, 0));
         show(L"search sec",
              engine.Clipboard(session, PIME_CLIPBOARD_SEARCH, "sec"));
         show(L"select 0", engine.Select(session, 0));

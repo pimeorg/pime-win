@@ -913,6 +913,13 @@ private:
             }
             return IsEditingKey(vkey) || !KeyText(vkey, lparam).empty();
         }
+        // Ctrl+P pins/unpins the highlighted clipboard entry; everything else
+        // with a modifier stays with the app.
+        if (clipboard_up_ && vkey == 'P' && ModifierDown(VK_CONTROL) &&
+            !ModifierDown(VK_MENU) && !ModifierDown(VK_SHIFT) &&
+            !ModifierDown(VK_LWIN) && !ModifierDown(VK_RWIN)) {
+            return true;
+        }
         if (ModifierDown(VK_CONTROL) || ModifierDown(VK_MENU) ||
             ModifierDown(VK_LWIN) || ModifierDown(VK_RWIN)) {
             return false;

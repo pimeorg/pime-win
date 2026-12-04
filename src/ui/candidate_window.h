@@ -26,6 +26,12 @@ public:
         virtual void OnCandidatePicked(int slot) = 0;
         virtual void OnPageRequested(int direction) = 0;  // -1 previous, +1 next
         virtual void OnModeToggled() = 0;
+        // Clipboard panel (the default no-ops keep the strip delegate small).
+        virtual void OnClipboardPicked(int index) { (void)index; }
+        virtual void OnClipboardPin(int index) { (void)index; }
+        virtual void OnClipboardDelete(int index) { (void)index; }
+        virtual void OnClipboardFilter(int filter) { (void)filter; }
+        virtual void OnClipboardClose() {}
         virtual ~Delegate() = default;
     };
 
@@ -50,6 +56,12 @@ public:
     // 网址, showing the tail of a long address.
     void ShowUrl(const std::wstring& text, const RECT& caret);
     void ShowModeBadge(bool chinese, const RECT& caret);
+    // Clipboard panel: a searchable list with tabs, type tags and pin marks.
+    // `filter` is 0 all, 1 text, 2 links, 3 files, 4 pinned; `selected` is the
+    // absolute index in `items`.
+    void ShowClipboard(const std::vector<CandidateItem>& items,
+                       const std::wstring& query, uint32_t filter, int selected,
+                       const RECT& caret);
     void Hide();
 
     HWND hwnd() const { return hwnd_; }
@@ -65,7 +77,9 @@ private:
 
     void CreateFormats();
     void LayoutCandidates();
+    void LayoutClipboard();
     void Paint();
+    void PaintClipboard(ID2D1SolidColorBrush* brush);
     bool EnsureTargets(float width_dip, float height_dip);
     float Scale() const;
     int HitTest(int x, int y) const;  // -2 prev, -1 next, >=0 slot, -100 chip
@@ -75,6 +89,7 @@ private:
     struct ItemBox {
         D2D1_RECT_F rect{};
         CandidateItem item;
+        int index = 0;  // absolute index in the clipboard panel
     };
     struct HitBox {
         D2D1_RECT_F rect{};
@@ -87,7 +102,11 @@ private:
     bool dark_ = false;
     bool badge_ = false;
     bool url_ = false;
+    bool clipboard_ = false;
     std::wstring url_text_;
+    std::wstring query_;
+    uint32_t filter_ = 0;
+    int clipboard_first_ = 0;
     bool chinese_ = true;
     bool vertical_ = false;
     uint32_t font_dip_ = 15;

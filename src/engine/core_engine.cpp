@@ -823,6 +823,32 @@ KeyResult CoreEngine::Clipboard(SessionId id, uint32_t action,
     return result;
 }
 
+KeyResult CoreEngine::ClipboardAction(SessionId id, uint32_t action,
+                                      uint32_t index, uint32_t filter) {
+    KeyResult result;
+    if (!impl_ || !impl_->ready) return result;
+    impl_->Run([&] {
+        Session* session = impl_->Find(id);
+        if (!session) return;
+        impl_->capture.clear();
+        impl_->capturing = true;
+        const pime_status status = pime_core_clipboard_action(
+            session->session, action, index, filter);
+        pime_core_pump(impl_->core);
+        impl_->capturing = false;
+
+        result.handled = status == PIME_OK;
+        result.commands = std::move(impl_->capture);
+        impl_->capture.clear();
+        if (status != PIME_OK) {
+            WriteLog(LogLevel::Warn, "clipboard",
+                     std::string("pime_core_clipboard_action: ") +
+                         pime_status_string(status));
+        }
+    });
+    return result;
+}
+
 KeyResult CoreEngine::Surrounding(SessionId id, const std::string& before,
                                   const std::string& after) {
     KeyResult result;

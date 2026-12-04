@@ -1,6 +1,7 @@
 #include "ui/candidate_window.h"
 
 #include <d2d1helper.h>
+#include <shellscalingapi.h>
 #include <windowsx.h>
 
 #include <algorithm>
@@ -26,6 +27,22 @@ constexpr float kArrowWidth = 22.0f;
 constexpr float kItemGap = 2.0f;
 // A URL strip stops growing here; longer addresses show their tail.
 constexpr float kMaxUrlWidth = 560.0f;
+
+// Clipboard panel geometry (DIPs).
+constexpr float kClipboardWidth = 420.0f;
+constexpr float kClipboardHeader = 46.0f;
+constexpr float kClipboardTabs = 34.0f;
+constexpr float kClipboardRow = 46.0f;
+constexpr float kClipboardFooter = 30.0f;
+constexpr int kClipboardMaxRows = 9;
+// Hit kinds above the item range. Items use their absolute list index.
+constexpr int kHitNone = -1000;
+constexpr int kHitPinBase = 1000;
+constexpr int kHitDeleteBase = 2000;
+constexpr int kHitTabBase = 3000;
+constexpr int kHitClose = 4000;
+constexpr wchar_t kClipboardTabsText[5][8] = {L"全部", L"文本", L"链接", L"文件",
+                                              L"置顶"};
 
 struct Palette {
     D2D1_COLOR_F card;
@@ -98,6 +115,16 @@ ComPtr<IDWriteTextFormat> MakeFormat(IDWriteFactory* factory,
         format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
     }
     return format;
+}
+
+UINT DpiForRect(const RECT& rect) {
+    const HMONITOR monitor = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
+    UINT x = 96, y = 96;
+    if (monitor &&
+        SUCCEEDED(GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &x, &y))) {
+        return x;
+    }
+    return 96;
 }
 
 float MeasureText(IDWriteFactory* factory, IDWriteTextFormat* format,
@@ -226,6 +253,9 @@ void CandidateWindow::SetStyle(bool vertical, uint32_t font_dip) {
         ShowModeBadge(chinese_, caret_);
     } else if (url_) {
         ShowUrl(url_text_, caret_);
+    } else if (clipboard_) {
+        LayoutClipboard();
+        ShowAt(caret_);
     } else {
         LayoutCandidates();
         ShowAt(caret_);
@@ -255,6 +285,7 @@ void CandidateWindow::ShowCandidates(const std::vector<CandidateItem>& items,
     if (!hwnd_) return;
     badge_ = false;
     url_ = false;
+    clipboard_ = false;
     page_ = page;
     selected_ = selected;
     has_prev_ = has_prev;
@@ -274,6 +305,7 @@ void CandidateWindow::ShowUrl(const std::wstring& text, const RECT& caret) {
     if (!hwnd_) return;
     badge_ = false;
     url_ = true;
+    clipboard_ = false;
     url_text_ = text;
     caret_ = caret;
     if (badge_timer_) {
@@ -311,6 +343,91 @@ void CandidateWindow::ShowUrl(const std::wstring& text, const RECT& caret) {
     ShowAt(caret);
 }
 
+void CandidateWindow::ShowClipboard(const std::vector<CandidateItem>& items,
+                                    const std::wstring& query, uint32_t filter,
+                                    int selected, const RECT& caret) {
+    if (!hwnd_) return;
+    badge_ = false;
+    url_ = false;
+    clipboard_ = true;
+    query_ = query;
+    filter_ = filter > 4 ? 4 : filter;
+    selected_ = selected;
+    caret_ = caret;
+    page_ = 0;
+    has_prev_ = false;
+    has_next_ = false;
+    if (badge_timer_) {
+        KillTimer(hwnd_, kBadgeTimer);
+        badge_timer_ = 0;
+    }
+    raw_items_ = items;
+    LayoutClipboard();
+    ShowAt(caret);
+}
+
+void CandidateWindow::LayoutClipboard() {
+    items_.clear();
+    hits_.clear();
+    const float top = kShadowMargin;
+    const int total = static_cast<int>(raw_items_.size());
+    const int rows = std::max(1, std::min(total, kClipboardMaxRows));
+    if (selected_ < 0) selected_ = 0;
+    if (selected_ >= total) selected_ = total > 0 ? total - 1 : 0;
+    if (selected_ < clipboard_first_) clipboard_first_ = selected_;
+    if (selected_ >= clipboard_first_ + rows) {
+        clipboard_first_ = selected_ - rows + 1;
+    }
+    const int max_first = std::max(0, total - rows);
+    clipboard_first_ = std::clamp(clipboard_first_, 0, max_first);
+
+    const float list_top = top + kClipboardHeader + kClipboardTabs;
+    const float left = kShadowMargin + 8.0f;
+    const float right = kShadowMargin + kClipboardWidth - 8.0f;
+    for (int i = 0; i < rows && clipboard_first_ + i < total; ++i) {
+        const int index = clipboard_first_ + i;
+        ItemBox box;
+        box.rect = D2D1::RectF(left, list_top + i * kClipboardRow, right,
+                               list_top + (i + 1) * kClipboardRow);
+        box.item = raw_items_[index];
+        box.index = index;
+        items_.push_back(std::move(box));
+
+        HitBox pin;
+        pin.kind = kHitPinBase + index;
+        pin.rect = D2D1::RectF(box.rect.right - 30.0f, box.rect.top + 6.0f,
+                               box.rect.right - 6.0f, box.rect.bottom - 6.0f);
+        hits_.push_back(pin);
+        HitBox del;
+        del.kind = kHitDeleteBase + index;
+        del.rect = D2D1::RectF(box.rect.right - 58.0f, box.rect.top + 6.0f,
+                               box.rect.right - 34.0f, box.rect.bottom - 6.0f);
+        hits_.push_back(del);
+    }
+
+    const float tab_y = top + kClipboardHeader;
+    const float tab_w = (kClipboardWidth - 16.0f) / 5.0f;
+    for (int f = 0; f < 5; ++f) {
+        HitBox tab;
+        tab.kind = kHitTabBase + f;
+        tab.rect = D2D1::RectF(left + f * tab_w, tab_y, left + (f + 1) * tab_w,
+                               tab_y + kClipboardTabs);
+        hits_.push_back(tab);
+    }
+    HitBox close;
+    close.kind = kHitClose;
+    close.rect = D2D1::RectF(kShadowMargin + kClipboardWidth - 34.0f,
+                             top + 9.0f, kShadowMargin + kClipboardWidth - 10.0f,
+                             top + 33.0f);
+    hits_.push_back(close);
+
+    card_width_ = kClipboardWidth;
+    card_height_ = kClipboardHeader + kClipboardTabs +
+                   rows * kClipboardRow + kClipboardFooter;
+    window_width_ = card_width_ + kShadowMargin * 2.0f;
+    window_height_ = card_height_ + kShadowMargin * 2.0f;
+}
+
 void CandidateWindow::LayoutCandidates() {
     items_.clear();
     hits_.clear();
@@ -345,6 +462,7 @@ void CandidateWindow::LayoutCandidates() {
             box.rect = D2D1::RectF(kShadowMargin + 8.0f, y + 1.0f,
                                    kShadowMargin + 8.0f + widest, y + row - 1.0f);
             box.item = item;
+            box.index = static_cast<int>(items_.size());
             items_.push_back(std::move(box));
             y += row;
         }
@@ -381,6 +499,7 @@ void CandidateWindow::LayoutCandidates() {
             ItemBox box;
             box.rect = D2D1::RectF(x, top + 3.0f, x + width, bottom - 3.0f);
             box.item = item;
+            box.index = static_cast<int>(items_.size());
             items_.push_back(std::move(box));
             x += width + kItemGap;
         }
@@ -415,6 +534,7 @@ void CandidateWindow::ShowModeBadge(bool chinese, const RECT& caret) {
     if (!hwnd_) return;
     badge_ = true;
     url_ = false;
+    clipboard_ = false;
     chinese_ = chinese;
     items_.clear();
     hits_.clear();
@@ -434,7 +554,7 @@ void CandidateWindow::ShowModeBadge(bool chinese, const RECT& caret) {
 }
 
 void CandidateWindow::ShowAt(const RECT& caret) {
-    dpi_ = hwnd_ ? SystemDpiForWindow(hwnd_) : 96;
+    dpi_ = DpiForRect(caret);
     const float scale = Scale();
     const UINT width = static_cast<UINT>(std::ceil(window_width_ * scale));
     const UINT height = static_cast<UINT>(std::ceil(window_height_ * scale));
@@ -521,6 +641,184 @@ bool CandidateWindow::EnsureTargets(float width_dip, float height_dip) {
     return true;
 }
 
+void CandidateWindow::PaintClipboard(ID2D1SolidColorBrush* brush) {
+    const Palette palette = PaletteFor(dark_);
+    const float top = kShadowMargin;
+    const float left = kShadowMargin + 8.0f;
+    const float right = kShadowMargin + kClipboardWidth - 8.0f;
+    auto draw = [&](const std::wstring& text, IDWriteTextFormat* format,
+                    D2D1_RECT_F box, const D2D1_COLOR_F& color) {
+        if (text.empty() || !format) return;
+        ComPtr<IDWriteTextLayout> layout;
+        if (FAILED(dwrite_->CreateTextLayout(
+                text.c_str(), static_cast<UINT32>(text.size()), format,
+                box.right - box.left, box.bottom - box.top, &layout))) {
+            return;
+        }
+        brush->SetColor(color);
+        target_->DrawTextLayout(D2D1::Point2F(box.left, box.top), layout.Get(),
+                                brush);
+    };
+    auto draw_ellipsis = [&](const std::wstring& text,
+                             IDWriteTextFormat* format, D2D1_RECT_F box,
+                             const D2D1_COLOR_F& color) {
+        if (text.empty() || !format) return;
+        ComPtr<IDWriteTextLayout> layout;
+        if (FAILED(dwrite_->CreateTextLayout(
+                text.c_str(), static_cast<UINT32>(text.size()), format,
+                box.right - box.left, box.bottom - box.top, &layout))) {
+            return;
+        }
+        DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+        ComPtr<IDWriteInlineObject> ellipsis;
+        dwrite_->CreateEllipsisTrimmingSign(layout.Get(), ellipsis.GetAddressOf());
+        layout->SetTrimming(&trimming, ellipsis.Get());
+        brush->SetColor(color);
+        target_->DrawTextLayout(D2D1::Point2F(box.left, box.top), layout.Get(),
+                                brush);
+    };
+
+    // Search header: a small magnifier, the query (or placeholder), close.
+    {
+        const float cy = top + kClipboardHeader / 2.0f;
+        brush->SetColor(palette.secondary);
+        target_->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(left + 7.0f, cy - 1.0f),
+                                           5.0f, 5.0f),
+                             brush, 1.4f);
+        target_->DrawLine(D2D1::Point2F(left + 11.0f, cy + 3.0f),
+                          D2D1::Point2F(left + 15.0f, cy + 7.0f), brush,
+                          1.4f);
+        const bool empty = query_.empty();
+        draw_ellipsis(empty ? L"搜索剪贴板" : query_, text_format_.Get(),
+                      D2D1::RectF(left + 24.0f, top + 6.0f, right - 40.0f,
+                                  top + kClipboardHeader - 4.0f),
+                      empty ? palette.secondary : palette.text);
+        draw(L"×", comment_format_.Get(),
+             D2D1::RectF(right - 28.0f, top + 8.0f, right - 6.0f,
+                         top + 34.0f),
+             palette.secondary);
+    }
+
+    // Tabs.
+    {
+        const float tab_y = top + kClipboardHeader;
+        const float tab_w = (kClipboardWidth - 16.0f) / 5.0f;
+        for (int f = 0; f < 5; ++f) {
+            const bool active = static_cast<uint32_t>(f) == filter_;
+            draw(kClipboardTabsText[f], label_format_.Get(),
+                 D2D1::RectF(left + f * tab_w, tab_y, left + (f + 1) * tab_w,
+                             tab_y + kClipboardTabs - 4.0f),
+                 active ? palette.accent : palette.secondary);
+            if (active) {
+                brush->SetColor(palette.accent);
+                target_->DrawLine(
+                    D2D1::Point2F(left + f * tab_w + 10.0f,
+                                  tab_y + kClipboardTabs - 3.0f),
+                    D2D1::Point2F(left + (f + 1) * tab_w - 10.0f,
+                                  tab_y + kClipboardTabs - 3.0f),
+                    brush, 2.0f);
+            }
+        }
+        brush->SetColor(palette.border);
+        target_->DrawLine(D2D1::Point2F(left, tab_y + kClipboardTabs),
+                          D2D1::Point2F(right, tab_y + kClipboardTabs),
+                          brush, 1.0f);
+    }
+
+    // Rows.
+    for (size_t i = 0; i < items_.size(); ++i) {
+        const ItemBox& box = items_[i];
+        const bool selected = box.index == selected_;
+        const bool hovered = hot_ == box.index ||
+                             hot_ == kHitPinBase + box.index ||
+                             hot_ == kHitDeleteBase + box.index;
+        if (selected || hovered) {
+            D2D1_COLOR_F fill = palette.accent;
+            fill.a = selected ? (dark_ ? 0.26f : 0.14f)
+                              : (dark_ ? 0.14f : 0.07f);
+            brush->SetColor(fill);
+            target_->FillRoundedRectangle(
+                D2D1::RoundedRect(
+                    D2D1::RectF(box.rect.left + 2.0f, box.rect.top + 1.0f,
+                                box.rect.right - 2.0f, box.rect.bottom - 1.0f),
+                    6.0f, 6.0f),
+                brush);
+        }
+        const float row_top = box.rect.top;
+        const float row_bottom = box.rect.bottom;
+        // Slot number for the first nine visible rows.
+        if (i < 9) {
+            draw(std::to_wstring(i + 1), label_format_.Get(),
+                 D2D1::RectF(left + 2.0f, row_top, left + 18.0f, row_bottom),
+                 palette.secondary);
+        }
+        float x = left + 22.0f;
+        // Type pill.
+        if (!box.item.comment.empty()) {
+            const float tag_w = std::max(
+                30.0f, MeasureText(dwrite_.Get(), comment_format_.Get(),
+                                   box.item.comment) + 10.0f);
+            const D2D1_ROUNDED_RECT pill = D2D1::RoundedRect(
+                D2D1::RectF(x, row_top + 12.0f, x + tag_w, row_bottom - 12.0f),
+                5.0f, 5.0f);
+            D2D1_COLOR_F fill = palette.accent;
+            fill.a = dark_ ? 0.22f : 0.12f;
+            brush->SetColor(fill);
+            target_->FillRoundedRectangle(pill, brush);
+            draw(box.item.comment, comment_format_.Get(),
+                 D2D1::RectF(x + 5.0f, row_top + 10.0f, x + tag_w,
+                             row_bottom - 10.0f),
+                 palette.accent);
+            x += tag_w + 8.0f;
+        }
+        draw_ellipsis(box.item.text, text_format_.Get(),
+                      D2D1::RectF(x, row_top + 3.0f, box.rect.right - 66.0f,
+                                  row_bottom - 3.0f),
+                      palette.text);
+        // Pin star and delete cross.
+        const bool pinned = box.item.label == L"★";
+        if (pinned) {
+            draw(L"★", comment_format_.Get(),
+                 D2D1::RectF(box.rect.right - 30.0f, row_top,
+                             box.rect.right - 6.0f, row_bottom),
+                 palette.accent);
+        } else if (selected || hovered) {
+            draw(L"☆", comment_format_.Get(),
+                 D2D1::RectF(box.rect.right - 30.0f, row_top,
+                             box.rect.right - 6.0f, row_bottom),
+                 palette.secondary);
+        }
+        if (selected || hovered) {
+            draw(L"×", comment_format_.Get(),
+                 D2D1::RectF(box.rect.right - 58.0f, row_top,
+                             box.rect.right - 34.0f, row_bottom),
+                 palette.secondary);
+        }
+        if (i + 1 < items_.size()) {
+            brush->SetColor(palette.border);
+            target_->DrawLine(
+                D2D1::Point2F(left + 20.0f, box.rect.bottom),
+                D2D1::Point2F(box.rect.right - 8.0f, box.rect.bottom),
+                brush, 1.0f);
+        }
+    }
+
+    // Empty state (the plugin normally sends a placeholder item instead).
+    if (items_.empty()) {
+        draw(L"剪贴板是空的", text_format_.Get(),
+             D2D1::RectF(left, top + kClipboardHeader + kClipboardTabs,
+                         right, top + kClipboardHeader + kClipboardTabs + 46.0f),
+             palette.secondary);
+    }
+
+    // Footer hint.
+    const float footer_y = top + card_height_ - kClipboardFooter;
+    draw(L"↑↓ 选择 · Enter 粘贴 · Del 删除 · Ctrl+P 置顶 · Esc 关闭",
+         comment_format_.Get(),
+         D2D1::RectF(left, footer_y + 2.0f, right, footer_y + 28.0f),
+         palette.secondary);
+}
+
 void CandidateWindow::Paint() {
     if (!hwnd_) return;
     if (!EnsureTargets(window_width_, window_height_)) return;
@@ -557,6 +855,9 @@ void CandidateWindow::Paint() {
     brush->SetColor(palette.border);
     target_->DrawRoundedRectangle(card, brush.Get(), 1.0f);
 
+    if (clipboard_) {
+        PaintClipboard(brush.Get());
+    } else {
     // Mode chip (badge only). Both modes use the accent fill so the 中/英
     // badge always reads as the same chip.
     if (badge_) {
@@ -667,6 +968,7 @@ void CandidateWindow::Paint() {
                 D2D1::Point2F(cx - w * sign, cy + 4.5f), brush.Get(), 1.6f);
         }
     }
+    }
 
     const HRESULT hr = target_->EndDraw();
     if (FAILED(hr)) {
@@ -707,7 +1009,7 @@ void CandidateWindow::Paint() {
 
 int CandidateWindow::HitTest(int x, int y) const {
     // The URL strip is a status display: nothing in it is clickable.
-    if (url_) return -1000;
+    if (url_) return kHitNone;
     const float scale = Scale();
     const D2D1_POINT_2F point{static_cast<float>(x) / scale,
                               static_cast<float>(y) / scale};
@@ -715,6 +1017,15 @@ int CandidateWindow::HitTest(int x, int y) const {
         return point.x >= rect.left && point.x <= rect.right &&
                point.y >= rect.top && point.y <= rect.bottom;
     };
+    if (clipboard_) {
+        for (const HitBox& hit : hits_) {
+            if (inside(hit.rect)) return hit.kind;
+        }
+        for (const ItemBox& item : items_) {
+            if (inside(item.rect)) return item.index;
+        }
+        return kHitNone;
+    }
     if (badge_ && inside(chip_rect_)) return -100;
     for (const HitBox& hit : hits_) {
         if (inside(hit.rect)) return hit.kind;
@@ -740,7 +1051,8 @@ void CandidateWindow::Hide() {
     visible_ = false;
     badge_ = false;
     url_ = false;
-    hot_ = -1000;
+    clipboard_ = false;
+    hot_ = kHitNone;
     ShowWindow(hwnd_, SW_HIDE);
 }
 
@@ -777,7 +1089,8 @@ LRESULT CandidateWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wparam,
             GetCursorPos(&point);
             ScreenToClient(hwnd_, &point);
             const int hit = HitTest(point.x, point.y);
-            const bool hand = hit >= -2 || hit == -100;
+            const bool hand = clipboard_ ? hit != kHitNone
+                                         : (hit >= -2 || hit == -100);
             SetCursor(LoadCursorW(nullptr, hand ? IDC_HAND : IDC_ARROW));
             return TRUE;
         }
@@ -785,6 +1098,21 @@ LRESULT CandidateWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wparam,
             return 0;
         case WM_LBUTTONUP: {
             const int hit = HitTest(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam));
+            if (clipboard_) {
+                if (!delegate_) return 0;
+                if (hit >= 0 && hit < kHitPinBase) {
+                    delegate_->OnClipboardPicked(hit);
+                } else if (hit >= kHitPinBase && hit < kHitDeleteBase) {
+                    delegate_->OnClipboardPin(hit - kHitPinBase);
+                } else if (hit >= kHitDeleteBase && hit < kHitTabBase) {
+                    delegate_->OnClipboardDelete(hit - kHitDeleteBase);
+                } else if (hit >= kHitTabBase && hit < kHitClose) {
+                    delegate_->OnClipboardFilter(hit - kHitTabBase);
+                } else if (hit == kHitClose) {
+                    delegate_->OnClipboardClose();
+                }
+                return 0;
+            }
             if (hit >= 0 && delegate_) delegate_->OnCandidatePicked(hit);
             else if (hit == -2 && delegate_) delegate_->OnPageRequested(-1);
             else if (hit == -1 && delegate_) delegate_->OnPageRequested(1);

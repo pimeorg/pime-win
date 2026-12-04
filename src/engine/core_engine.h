@@ -115,6 +115,11 @@ public:
     // OPEN asks for the candidate list, CLOSE dismisses it.
     KeyResult Clipboard(SessionId session, uint32_t action,
                         const std::string& text);
+    // Panel commands: PIN/DELETE act on the index in the plugin's current
+    // filtered list; FILTER switches the tab (0 all, 1 text, 2 links,
+    // 3 files, 4 pinned).
+    KeyResult ClipboardAction(SessionId session, uint32_t action, uint32_t index,
+                              uint32_t filter);
     // Text around the caret, UTF-8. Dispatches a `surrounding` event so the
     // predict plugins can suggest continuations; when no plugin proposes a
     // strip the returned commands hide the prediction-only one.
