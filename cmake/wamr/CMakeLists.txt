@@ -16,10 +16,18 @@ set(WAMR_BUILD_JIT 0)
 set(WAMR_BUILD_FAST_JIT 0)
 set(WAMR_BUILD_LIBC_BUILTIN 0)
 set(WAMR_BUILD_LIBC_WASI 0)
-set(WAMR_BUILD_MULTI_MODULE 0)
+# Multi-module is not used by pime, but enabling it skips WAMR's "one big
+# page" shrink: that shrink pins max pages to 1 whenever a module never runs
+# memory.grow, which would make the host's on-demand allocator unable to grow
+# the plugin's linear memory.
+set(WAMR_BUILD_MULTI_MODULE 1)
 set(WAMR_BUILD_LIB_PTHREAD 0)
 set(WAMR_BUILD_LIB_WASI_THREADS 0)
 set(WAMR_BUILD_APP_FRAMEWORK 0)
+# Keep declared linear-memory pages and the real max page count. Shrinking a
+# plugin that never executes memory.grow to one page also pins its max page
+# count to 1, which breaks the host's on-demand growth allocator.
+set(WAMR_BUILD_SHRUNK_MEMORY 0)
 set(WAMR_BUILD_SIMD 0)
 set(WAMR_BUILD_TAIL_CALL 1)
 set(WAMR_BUILD_BULK_MEMORY 1)
