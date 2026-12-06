@@ -93,6 +93,9 @@ std::vector<ProbeKey> ParseKeys(const std::string& text) {
                 else if (name == "DEL") vkey = VK_DELETE;
                 else if (name == "HOME") vkey = VK_HOME;
                 else if (name == "END") vkey = VK_END;
+                else if (name == "ENTER") vkey = VK_RETURN;
+                else if (name == "SPACE") vkey = VK_SPACE;
+                else if (name == "ESC") vkey = VK_ESCAPE;
                 if (vkey) {
                     out.push_back({std::string(), vkey});
                     i = close + 1;
