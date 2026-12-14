@@ -15,14 +15,14 @@ if(NOT MSVC)
 endif()
 
 # ---------------------------------------------------------------------------
-# Sources of the reused pieces: pime-core (native kernel), pime-android's
-# vendored WAMR runtime and the released plugin packages under assets/.
+# Sources of the reused pieces: pime-core (native kernel), shared third_party
+# (WAMR + Lua 5.4) and the released scheme packages from pime-public-plugin.
 # ---------------------------------------------------------------------------
 set(PIME_CORE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../pime-core" CACHE PATH
     "pime-core checkout")
-set(PIME_ANDROID_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../pime-android" CACHE PATH
-    "pime-android checkout (vendored WAMR)")
-set(PIME_WAMR_DIR "${PIME_ANDROID_DIR}/third_party/wamr" CACHE PATH
+set(PIME_THIRD_PARTY_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../third_party" CACHE PATH
+    "shared third_party directory (wamr, lua-5.4.8)")
+set(PIME_WAMR_DIR "${PIME_THIRD_PARTY_DIR}/wamr" CACHE PATH
     "WAMR source tree")
 set(PIME_DIST_DIR "${CMAKE_BINARY_DIR}/dist" CACHE PATH "Staging directory")
 
@@ -38,10 +38,10 @@ endif()
 add_subdirectory(cmake/wamr)
 
 # Lua 5.4 for Lua plugins (pime-clipboard, the learn/service Lua plugins).
-# Built from the copy vendored for pime-android; the kernel's Lua host removes
-# io/os/package/debug from the sandbox after luaL_openlibs, so the full
-# standard library is linked here.
-set(PIME_LUA_DIR "${PIME_ANDROID_DIR}/third_party/lua-5.4.8/src")
+# The kernel's Lua host removes io/os/package/debug from the sandbox after
+# luaL_openlibs, so the full standard library is linked here.
+set(PIME_LUA_DIR "${PIME_THIRD_PARTY_DIR}/lua-5.4.8/src" CACHE PATH
+    "Lua 5.4 source directory")
 if(NOT EXISTS "${PIME_LUA_DIR}/lua.h")
     message(FATAL_ERROR "Lua 5.4 source not found at ${PIME_LUA_DIR}")
 endif()
@@ -237,3 +237,24 @@ add_custom_target(pime_run
     COMMAND "${PIME_DIST_DIR}/pime.exe" --keys nihao --res "${PIME_DIST_DIR}"
     DEPENDS pime_dist
     COMMENT "Probe: nihao -> candidates")
+
+# ---------------------------------------------------------------------------
+# Automated host & end-to-end regression tests (CTest)
+# ---------------------------------------------------------------------------
+option(PIME_WIN_BUILD_TESTS "Build pime-win automated tests" ON)
+if(PIME_WIN_BUILD_TESTS)
+    enable_testing()
+    add_executable(pime_win_tests
+        tests/test_main.cpp
+        src/app/rime_dict.cpp
+    )
+    target_compile_definitions(pime_win_tests PRIVATE
+        UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_include_directories(pime_win_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_compile_options(pime_win_tests PRIVATE /utf-8 /W4 /permissive-)
+    target_link_libraries(pime_win_tests PRIVATE
+        pime_host advapi32 shell32 ole32 user32)
+    add_dependencies(pime_win_tests pime_dist)
+    add_test(NAME pime_win_tests
+        COMMAND pime_win_tests --res "${PIME_DIST_DIR}")
+endif()
