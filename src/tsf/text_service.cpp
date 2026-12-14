@@ -520,6 +520,7 @@ public:
     // ---- ITfThreadFocusSink ---------------------------------------------
     STDMETHODIMP OnSetThreadFocus() override {
         shift_down_ = shift_used_ = false;
+        shift_down_tick_ = 0;
         thread_focused_ = true;
         // The engine may have finished starting while this service was idle.
         if (!engine_ready_ && IpcClient::Instance().ready()) OnEngineReady();
@@ -530,6 +531,7 @@ public:
     }
     STDMETHODIMP OnKillThreadFocus() override {
         shift_down_ = shift_used_ = false;
+        shift_down_tick_ = 0;
         thread_focused_ = false;
         if (composition_) CancelComposition();
         if (session_) {
@@ -564,8 +566,11 @@ public:
         if (!eaten) return E_INVALIDARG;
         *eaten = FALSE;
         if (vkey == VK_SHIFT) {
-            shift_down_ = true;
-            shift_used_ = false;
+            if (!shift_down_ && (lparam & 0x40000000) == 0) {
+                shift_down_ = true;
+                shift_used_ = false;
+                shift_down_tick_ = GetTickCount64();
+            }
             return S_OK;
         }
         if (shift_down_) shift_used_ = true;
@@ -630,9 +635,12 @@ public:
         if (vkey != VK_SHIFT) return S_OK;
         // The shell reports the gesture mechanically; the engine decides
         // whether it is a tap and whether 中/英 changes.
-        const bool used = shift_used_;
+        const bool held_long =
+            shift_down_tick_ != 0 && GetTickCount64() - shift_down_tick_ > 500;
+        const bool used = shift_used_ || held_long;
         shift_down_ = false;
         shift_used_ = false;
+        shift_down_tick_ = 0;
         if (!engine_ready_ || !session_) return S_OK;
         KeyEvent event;
         event.keycode = VK_SHIFT;
@@ -755,12 +763,22 @@ private:
             }
             return false;
         }
-        // Shift+arrows select text in the app; only plain arrows move the
+        // Shift+navigation selects text in the app; only plain arrows move the
         // candidate selection.
-        if ((vkey == VK_LEFT || vkey == VK_RIGHT) && (modifiers & 1)) {
+        if ((modifiers & 1) &&
+            (vkey == VK_LEFT || vkey == VK_RIGHT || vkey == VK_UP ||
+             vkey == VK_DOWN || vkey == VK_HOME || vkey == VK_END ||
+             vkey == VK_PRIOR || vkey == VK_NEXT)) {
             return false;
         }
-        return (state.claim & KeyClassOf(vkey, KeyText(vkey, lparam))) != 0;
+        const uint32_t cls = KeyClassOf(vkey, KeyText(vkey, lparam));
+        // CapsLock ON while idle passes uppercase English directly to the app.
+        if (cls == kKeyClassLetter && (GetKeyState(VK_CAPITAL) & 1) != 0 &&
+            (state.flags & (kInputComposing | kInputClipboard | kInputStrip)) ==
+                0) {
+            return false;
+        }
+        return (state.claim & cls) != 0;
     }
 
     // Mechanical classification of a key, shared with the engine's vocabulary.
@@ -1476,6 +1494,7 @@ private:
     bool chinese_ = true;
     bool shift_down_ = false;
     bool shift_used_ = false;
+    ULONGLONG shift_down_tick_ = 0;
 
     HWND notify_hwnd_ = nullptr;
     UINT config_message_ = 0;

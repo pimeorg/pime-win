@@ -92,18 +92,24 @@ bool DarkFor(uint32_t theme) {
 
 // The host used to compute the page itself; the engine does now, from the same
 // keys, because only it renders the page arrows.
-uint32_t PageAfter(uint32_t page, uint32_t vkey) {
+uint32_t PageAfter(uint32_t page, uint32_t vkey, bool vertical) {
     switch (vkey) {
         case VK_PRIOR:
-        case VK_UP:
         case VK_OEM_MINUS:
         case VK_SUBTRACT:
             return page > 0 ? page - 1 : 0;
         case VK_NEXT:
-        case VK_DOWN:
         case VK_OEM_PLUS:
         case VK_ADD:
             return page + 1;
+        case VK_UP:
+            return vertical ? page : (page > 0 ? page - 1 : 0);
+        case VK_DOWN:
+            return vertical ? page : page + 1;
+        case VK_LEFT:
+            return vertical ? (page > 0 ? page - 1 : 0) : page;
+        case VK_RIGHT:
+            return vertical ? page + 1 : page;
         default:
             return 0;
     }
@@ -631,7 +637,8 @@ struct EngineUi final : CandidateWindow::Delegate {
         {
             std::lock_guard<std::mutex> lock(g_state_mutex);
             SessionUi& ui = g_ui[session];
-            ui.page = PageAfter(ui.page, direction < 0 ? VK_PRIOR : VK_NEXT);
+            ui.page = PageAfter(ui.page, direction < 0 ? VK_PRIOR : VK_NEXT,
+                                ui.vertical);
         }
         KeyEvent event;
         event.keycode = direction < 0 ? VK_PRIOR : VK_NEXT;
@@ -1005,6 +1012,7 @@ void HandleMessage(Client* client, const Message& request) {
             uint32_t pick_index = 0;
             int page_step = 0;       // left/right rolled over a page edge
             bool page_last = false;  // rolling back selects the previous tail
+            bool roll_edge = false;  // rolling forward from the last slot
             uint32_t old_start = 0;
             bool toggle_mode = false;
             bool toggle_target = false;
@@ -1051,14 +1059,13 @@ void HandleMessage(Client* client, const Message& request) {
 
                     // Shift+letter finishes the preedit as raw pinyin and
                     // types the letter itself, so "Zhang" is never parsed as
-                    // the syllable "zhang".
-                    if (!handled_locally && ui.chinese &&
-                        (event.modifiers & 1) && IsAsciiLetter(event.text)) {
-                        std::wstring letter = ToWide(event.text);
-                        if (letter[0] >= L'a' && letter[0] <= L'z')
-                            letter[0] = static_cast<wchar_t>(letter[0] - L'a' +
-                                                            L'A');
-                        shift_commit_text = ToWide(ui.composition) + letter;
+                    // the syllable "zhang". Skip in URL/clipboard modes so
+                    // uppercase characters like "GitHub" stay in the strip/query.
+                    if (!handled_locally && ui.chinese && !ui.url_mode &&
+                        !ui.clipboard_mode && (event.modifiers & 1) &&
+                        IsAsciiLetter(event.text)) {
+                        shift_commit_text =
+                            ToWide(ui.composition) + ToWide(event.text);
                         shift_commit = true;
                         ui.composition.clear();
                         ClearCandidates(ui);
@@ -1152,9 +1159,11 @@ void HandleMessage(Client* client, const Message& request) {
                         search_query = ui.clipboard_query;
                     }
                     if (!handled_locally) {
-                        if (list_up && (event.keycode == VK_LEFT ||
-                                        event.keycode == VK_RIGHT)) {
-                            const bool forward = event.keycode == VK_RIGHT;
+                        const uint32_t prev_key = ui.vertical ? VK_UP : VK_LEFT;
+                        const uint32_t next_key = ui.vertical ? VK_DOWN : VK_RIGHT;
+                        if (list_up && (event.keycode == prev_key ||
+                                        event.keycode == next_key)) {
+                            const bool forward = event.keycode == next_key;
                             if (forward && ui.selected + 1 < ui.items.size()) {
                                 ++ui.selected;
                                 handled_locally = true;
@@ -1166,8 +1175,20 @@ void HandleMessage(Client* client, const Message& request) {
                                 ui.page = static_cast<uint32_t>(
                                     static_cast<int>(ui.page) + page_step);
                                 page_last = !forward;
+                                roll_edge = forward;
                             } else {
                                 handled_locally = true;  // first slot, first page
+                            }
+                        } else if (list_up && ui.vertical &&
+                                   (event.keycode == VK_LEFT ||
+                                    event.keycode == VK_RIGHT)) {
+                            const bool forward = event.keycode == VK_RIGHT;
+                            if (forward || ui.page > 0) {
+                                page_step = forward ? 1 : -1;
+                                ui.page = static_cast<uint32_t>(
+                                    static_cast<int>(ui.page) + page_step);
+                            } else {
+                                handled_locally = true;
                             }
                         } else if (event.keycode == VK_RETURN &&
                                    ui.clipboard_mode && list_up) {
@@ -1201,7 +1222,7 @@ void HandleMessage(Client* client, const Message& request) {
                                 handled_locally = true;  // no such slot
                             }
                         } else {
-                            ui.page = PageAfter(ui.page, event.keycode);
+                            ui.page = PageAfter(ui.page, event.keycode, ui.vertical);
                         }
                     }
                     // Keys go to the chain as-is; plugins decide what they
@@ -1314,7 +1335,7 @@ void HandleMessage(Client* client, const Message& request) {
                     SessionUi& ui = it->second;
                     // Rolling back lands on the previous page's tail. If a
                     // forward roll found no next page, stay on the last slot.
-                    if (page_last || ui.page_start == old_start) {
+                    if (page_last || (roll_edge && ui.page_start == old_start)) {
                         ui.selected = static_cast<uint32_t>(ui.items.size() - 1);
                     }
                 }

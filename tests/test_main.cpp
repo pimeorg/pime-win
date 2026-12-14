@@ -274,18 +274,38 @@ void TestCoreEngineEndToEnd() {
     CHECK(r.handled);
     CHECK(FindCommit(r).empty());
 
-    // 4b. URL mode preserves '.', '-', '=' and commits intact on Space
-    r = TypeAscii(engine, session, "https://my-site.com?a=1");
+    // 4b. URL mode preserves '.', '-', '=', uppercase and commits intact on Space
+    r = TypeAscii(engine, session, "https://github.com/MyRepo?a=1-2");
     CHECK(r.handled);
     bool strip_ok = false;
     for (const auto& cmd : r.commands) {
-        if (cmd.kind == UiKind::Strip && cmd.text == "https://my-site.com?a=1") {
+        if (cmd.kind == UiKind::Strip &&
+            cmd.text == "https://github.com/MyRepo?a=1-2") {
             strip_ok = true;
         }
     }
     CHECK(strip_ok);
     r = PressVKey(engine, session, VK_SPACE);
-    CHECK(FindCommit(r) == "https://my-site.com?a=1");
+    CHECK(FindCommit(r) == "https://github.com/MyRepo?a=1-2");
+
+    // 4c. Apostrophe syllable separation (xi'an -> 西安, not 先)
+    r = TypeAscii(engine, session, "xi'an");
+    CHECK(r.handled);
+    const auto xian_cands = FindCandidates(r);
+    CHECK(!xian_cands.empty() &&
+          xian_cands[0].text == "\xE8\xA5\xBF\xE5\xAE\x89");
+    r = PressVKey(engine, session, VK_SPACE);
+    CHECK(FindCommit(r) == "\xE8\xA5\xBF\xE5\xAE\x89");
+
+    // 4d. Long sentence & v->ü spelling
+    TypeAscii(engine, session, "jintiantianqizhenhao");
+    r = PressVKey(engine, session, VK_SPACE);
+    CHECK(FindCommit(r) ==
+          "\xE4\xBB\x8A\xE5\xA4\xA9\xE5\xA4\xA9\xE6\xB0\x94\xE7\x9C\x9F\xE5\xA5\xBD");
+
+    TypeAscii(engine, session, "lvse");
+    r = PressVKey(engine, session, VK_SPACE);
+    CHECK(FindCommit(r) == "\xE7\xBB\xBF\xE8\x89\xB2");
 
     // 5. User dictionary CRUD
     UserDictReply reply;
