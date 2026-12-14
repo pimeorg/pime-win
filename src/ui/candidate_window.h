@@ -64,6 +64,7 @@ public:
         virtual void OnClipboardFilter(int filter) { (void)filter; }
         // Mouse wheel: moves the highlight by `rows` (negative scrolls up).
         virtual void OnClipboardScrolled(int rows) { (void)rows; }
+        virtual void OnClipboardClearQuery() {}
         virtual void OnClipboardClose() {}
         virtual ~Delegate() = default;
     };
@@ -94,10 +95,10 @@ public:
     // `selected` is the absolute index in `items`.
     void ShowClipboard(const std::vector<CandidateItem>& items,
                        const std::wstring& query, uint32_t filter, int selected,
-                       const RECT& caret);
+                       int first, const RECT& caret);
+    void ShowClipboardToast(const std::wstring& text);
     void SetClipboardStyle(const ClipboardStyle& style);
     void Hide();
-
     HWND hwnd() const { return hwnd_; }
     bool visible() const { return visible_; }
     bool showing_badge() const { return visible_ && badge_; }
@@ -166,6 +167,9 @@ private:
     int origin_y_ = 0;
     int hot_ = -100;
     UINT_PTR badge_timer_ = 0;
+    UINT_PTR toast_timer_ = 0;
+    std::wstring toast_text_;
+    bool ignore_next_lbutton_up_ = false;
 
     Microsoft::WRL::ComPtr<ID2D1Factory> d2d_;
     Microsoft::WRL::ComPtr<IDWriteFactory> dwrite_;

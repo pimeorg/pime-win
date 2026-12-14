@@ -39,6 +39,7 @@ struct SessionUi {
     bool clipboard_mode = false;
     std::string clipboard_query;
     uint32_t clipboard_filter = 0;
+    int clipboard_first = 0;
     uint32_t selected = 0;
     std::string composition;
     std::vector<CandidateItem> all_items;

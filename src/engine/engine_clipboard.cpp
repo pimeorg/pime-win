@@ -411,6 +411,7 @@ void OpenClipboardList() {
         it->second.clipboard_mode = true;
         it->second.clipboard_query.clear();
         it->second.clipboard_filter = 0;
+        it->second.clipboard_first = 0;
         it->second.clipboard_multi.clear();
         it->second.selected = 0;
     }
@@ -434,6 +435,7 @@ void OpenClipboardList() {
                 it->second.clipboard_mode = false;
                 it->second.clipboard_query.clear();
                 it->second.clipboard_filter = 0;
+                it->second.clipboard_first = 0;
                 ClearCandidates(it->second);
             }
         }
@@ -456,6 +458,8 @@ void CloseClipboardList(SessionId session) {
             it->second.clipboard_mode = false;
             it->second.clipboard_query.clear();
             it->second.clipboard_filter = 0;
+            it->second.clipboard_first = 0;
+            it->second.clipboard_multi.clear();
             ClearCandidates(it->second);
             was_up = true;
         }
@@ -513,6 +517,7 @@ std::vector<ClipMeta> SelectedEntries(SessionId session, int fallback) {
 }
 
 void CopyClipboardEntry(SessionId session, const ClipMeta& meta, bool plain) {
+    (void)session;
     if (plain) {
         ClipMeta text = meta;
         text.kind = L"text";
@@ -522,10 +527,9 @@ void CopyClipboardEntry(SessionId session, const ClipMeta& meta, bool plain) {
     } else {
         WriteClipboardEntry(meta, false);
     }
-    ClipFields used;
-    used["op"] = "used";
-    used["id"] = ClipEscape(meta.id);
-    RunClipboardCommand(session, used);
+    // Keep the list order stable on single-click copy so a fast double-click
+    // still hits the same entry before pasting.
+    g_window.ShowClipboardToast(plain ? L"已复制为纯文本" : L"已复制到剪贴板");
 }
 
 void PasteClipboardEntry(SessionId session, const ClipMeta& meta) {
@@ -547,12 +551,26 @@ void DeleteClipboardEntries(SessionId session,
         ids += entry.id;
         RemoveClipAssets(entry.id);
     }
+    {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        const auto it = g_ui.find(session);
+        if (it != g_ui.end()) {
+            for (const ClipMeta& entry : entries) {
+                it->second.clipboard_multi.erase(entry.id);
+            }
+        }
+    }
     ClipFields fields;
     fields["op"] = "batch";
     fields["action"] = "delete";
     fields["ids"] = ClipEscape(ids);
     SaveAssetIndex();
     RunClipboardCommand(session, fields);
+    g_window.ShowClipboardToast(entries.size() > 1
+                                    ? L"已删除 " +
+                                          std::to_wstring(entries.size()) +
+                                          L" 项"
+                                    : L"已删除");
 }
 
 void PinClipboardEntries(SessionId session,
@@ -564,6 +582,11 @@ void PinClipboardEntries(SessionId session,
         ids += entry.id;
         SetAssetPinned(entry.id, pinned);
     }
+    {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        const auto it = g_ui.find(session);
+        if (it != g_ui.end()) it->second.clipboard_multi.clear();
+    }
     ClipFields fields;
     fields["op"] = "batch";
     fields["action"] = "pin";
@@ -571,6 +594,7 @@ void PinClipboardEntries(SessionId session,
     fields["ids"] = ClipEscape(ids);
     SaveAssetIndex();
     RunClipboardCommand(session, fields);
+    g_window.ShowClipboardToast(pinned ? L"已收藏" : L"已取消收藏");
 }
 
 void ClearClipboardUnpinned(SessionId session) {

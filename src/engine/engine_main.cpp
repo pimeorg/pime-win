@@ -540,7 +540,8 @@ void Render(SessionId session, bool badge) {
         g_window.SetClipboardStyle(PanelStyle());
         g_window.ShowClipboard(ui.all_items, ToWide(ui.clipboard_query),
                                ui.clipboard_filter,
-                               static_cast<int>(ui.selected), caret);
+                               static_cast<int>(ui.selected),
+                               ui.clipboard_first, caret);
         g_shown = session;
         return;
     }
@@ -733,6 +734,14 @@ struct EngineUi final : CandidateWindow::Delegate {
                 PasteClipboardEntry(session, meta);
             }
         } else {
+            {
+                std::lock_guard<std::mutex> lock(g_state_mutex);
+                const auto it = g_ui.find(session);
+                if (it != g_ui.end()) {
+                    it->second.selected = static_cast<uint32_t>(index);
+                }
+            }
+            Render(session);
             CopyClipboardEntry(session, meta, shift);
         }
     }
@@ -782,6 +791,7 @@ struct EngineUi final : CandidateWindow::Delegate {
             if (it != g_ui.end()) {
                 it->second.clipboard_filter = static_cast<uint32_t>(filter);
                 it->second.selected = 0;
+                it->second.clipboard_first = 0;
             }
         }
         ApplyLocal(session, CoreEngine::Instance().ClipboardAction(
@@ -797,12 +807,34 @@ struct EngineUi final : CandidateWindow::Delegate {
             SessionUi& ui = it->second;
             const int total = static_cast<int>(ui.all_items.size());
             if (total == 0) return;
+            const int vis = std::max(1, std::min(total, ClipboardRows()));
             const int selected = std::clamp(static_cast<int>(ui.selected) + rows,
                                             0, total - 1);
             if (selected == static_cast<int>(ui.selected)) return;
             ui.selected = static_cast<uint32_t>(selected);
+            if (selected < ui.clipboard_first) ui.clipboard_first = selected;
+            if (selected >= ui.clipboard_first + vis) {
+                ui.clipboard_first = selected - vis + 1;
+            }
+            ui.clipboard_first =
+                std::clamp(ui.clipboard_first, 0, std::max(0, total - vis));
         }
         Render(session);
+    }
+    void OnClipboardClearQuery() override {
+        if (!g_shown) return;
+        const SessionId session = g_shown;
+        {
+            std::lock_guard<std::mutex> lock(g_state_mutex);
+            const auto it = g_ui.find(session);
+            if (it == g_ui.end() || !it->second.clipboard_mode) return;
+            it->second.clipboard_query.clear();
+            it->second.selected = 0;
+            it->second.clipboard_first = 0;
+            it->second.page = 0;
+        }
+        ApplyLocal(session, CoreEngine::Instance().Clipboard(
+                                session, PIME_CLIPBOARD_SEARCH, std::string()));
     }
     void OnClipboardClose() override {
         if (!g_shown) return;
@@ -1080,12 +1112,37 @@ void HandleMessage(Client* client, const Message& request) {
                         const int total = static_cast<int>(ui.all_items.size());
                         const int rows =
                             std::max(1, std::min(total, ClipboardRows()));
-                        const int max_first = std::max(0, total - rows);
-                        int first = static_cast<int>(ui.selected) - rows + 1;
-                        first = std::clamp(first, 0, max_first);
+                        auto sync_scroll = [&]() {
+                            if (total <= 0) {
+                                ui.selected = 0;
+                                ui.clipboard_first = 0;
+                                return;
+                            }
+                            if (static_cast<int>(ui.selected) >= total) {
+                                ui.selected = static_cast<uint32_t>(total - 1);
+                            }
+                            if (static_cast<int>(ui.selected) <
+                                ui.clipboard_first) {
+                                ui.clipboard_first =
+                                    static_cast<int>(ui.selected);
+                            }
+                            if (static_cast<int>(ui.selected) >=
+                                ui.clipboard_first + rows) {
+                                ui.clipboard_first =
+                                    static_cast<int>(ui.selected) - rows + 1;
+                            }
+                            const int max_first = std::max(0, total - rows);
+                            ui.clipboard_first =
+                                std::clamp(ui.clipboard_first, 0, max_first);
+                        };
+                        sync_scroll();
                         if (event.keycode == VK_ESCAPE) {
-                            if (!ui.clipboard_query.empty()) {
+                            if (!ui.clipboard_multi.empty()) {
+                                ui.clipboard_multi.clear();
+                            } else if (!ui.clipboard_query.empty()) {
                                 ui.clipboard_query.clear();
+                                ui.selected = 0;
+                                ui.clipboard_first = 0;
                                 ui.page = 0;
                                 clipboard_search = true;
                             } else {
@@ -1095,6 +1152,8 @@ void HandleMessage(Client* client, const Message& request) {
                         } else if (event.keycode == VK_BACK) {
                             if (!ui.clipboard_query.empty()) {
                                 PopUtf8(&ui.clipboard_query);
+                                ui.selected = 0;
+                                ui.clipboard_first = 0;
                                 ui.page = 0;
                                 clipboard_search = true;
                             }
@@ -1120,12 +1179,39 @@ void HandleMessage(Client* client, const Message& request) {
                                            static_cast<uint32_t>(total)) {
                                 ++ui.selected;
                             }
+                            sync_scroll();
+                            handled_locally = true;
+                        } else if (event.keycode == VK_PRIOR ||
+                                   event.keycode == VK_NEXT) {
+                            if (total > 0) {
+                                const int delta =
+                                    event.keycode == VK_PRIOR ? -rows : rows;
+                                ui.selected = static_cast<uint32_t>(std::clamp(
+                                    static_cast<int>(ui.selected) + delta, 0,
+                                    total - 1));
+                                sync_scroll();
+                            }
+                            handled_locally = true;
+                        } else if (event.keycode == VK_HOME ||
+                                   event.keycode == VK_END) {
+                            if (total > 0) {
+                                ui.selected =
+                                    event.keycode == VK_HOME
+                                        ? 0
+                                        : static_cast<uint32_t>(total - 1);
+                                sync_scroll();
+                            }
                             handled_locally = true;
                         } else if (event.keycode == VK_LEFT ||
-                                   event.keycode == VK_RIGHT) {
+                                   event.keycode == VK_RIGHT ||
+                                   event.keycode == VK_TAB) {
                             const ClipboardPolicy policy = CurrentPolicy();
                             const int direction =
-                                event.keycode == VK_LEFT ? -1 : 1;
+                                (event.keycode == VK_LEFT ||
+                                 (event.keycode == VK_TAB &&
+                                  (event.modifiers & 1)))
+                                    ? -1
+                                    : 1;
                             int next = static_cast<int>(ui.clipboard_filter);
                             for (int step = 0; step < 6; ++step) {
                                 next = (next + direction + 6) % 6;
@@ -1133,18 +1219,23 @@ void HandleMessage(Client* client, const Message& request) {
                             }
                             ui.clipboard_filter = static_cast<uint32_t>(next);
                             ui.selected = 0;
+                            ui.clipboard_first = 0;
                             clipboard_command = true;
                             clipboard_command_action = PIME_CLIPBOARD_FILTER;
                             clipboard_filter_value = ui.clipboard_filter;
                             handled_locally = true;
                         } else if (event.keycode == VK_RETURN ||
                                    event.keycode == VK_SPACE) {
-                            clipboard_pick = true;
-                            clipboard_pick_index = ui.selected;
+                            if (ui.selected < ui.all_items.size() &&
+                                ui.all_items[ui.selected].clip_entry) {
+                                clipboard_pick = true;
+                                clipboard_pick_index = ui.selected;
+                            }
                             handled_locally = true;
                         } else if (digit > 0) {
-                            const int slot = first + digit - 1;
-                            if (slot >= 0 && slot < total) {
+                            const int slot = ui.clipboard_first + digit - 1;
+                            if (slot >= 0 && slot < total &&
+                                ui.all_items[slot].clip_entry) {
                                 clipboard_pick = true;
                                 clipboard_pick_index =
                                     static_cast<uint32_t>(slot);
@@ -1152,6 +1243,8 @@ void HandleMessage(Client* client, const Message& request) {
                             handled_locally = true;
                         } else if (!event.text.empty()) {
                             ui.clipboard_query += event.text;
+                            ui.selected = 0;
+                            ui.clipboard_first = 0;
                             ui.page = 0;
                             clipboard_search = true;
                             handled_locally = true;
@@ -1284,15 +1377,19 @@ void HandleMessage(Client* client, const Message& request) {
             if (clipboard_command) {
                 if (clipboard_command_action == PIME_CLIPBOARD_PIN ||
                     clipboard_command_action == PIME_CLIPBOARD_DELETE) {
-                    ClipMeta meta;
-                    if (RowMeta(request.session, static_cast<int>(
-                                                     clipboard_command_index),
-                                &meta)) {
+                    const std::vector<ClipMeta> entries = SelectedEntries(
+                        request.session,
+                        static_cast<int>(clipboard_command_index));
+                    if (!entries.empty()) {
                         if (clipboard_command_action == PIME_CLIPBOARD_PIN) {
-                            PinClipboardEntries(request.session, {meta},
-                                                !meta.pinned);
+                            bool all_pinned = true;
+                            for (const ClipMeta& e : entries) {
+                                if (!e.pinned) all_pinned = false;
+                            }
+                            PinClipboardEntries(request.session, entries,
+                                                !all_pinned);
                         } else {
-                            DeleteClipboardEntries(request.session, {meta});
+                            DeleteClipboardEntries(request.session, entries);
                         }
                     }
                     SendKeyReply(client, request.session, request, true, {});
