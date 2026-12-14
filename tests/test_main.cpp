@@ -274,6 +274,19 @@ void TestCoreEngineEndToEnd() {
     CHECK(r.handled);
     CHECK(FindCommit(r).empty());
 
+    // 4b. URL mode preserves '.', '-', '=' and commits intact on Space
+    r = TypeAscii(engine, session, "https://my-site.com?a=1");
+    CHECK(r.handled);
+    bool strip_ok = false;
+    for (const auto& cmd : r.commands) {
+        if (cmd.kind == UiKind::Strip && cmd.text == "https://my-site.com?a=1") {
+            strip_ok = true;
+        }
+    }
+    CHECK(strip_ok);
+    r = PressVKey(engine, session, VK_SPACE);
+    CHECK(FindCommit(r) == "https://my-site.com?a=1");
+
     // 5. User dictionary CRUD
     UserDictReply reply;
     engine.UserDictSet({{"pimetest", "\xE6\xB5\x8B\xE8\xAF\x95\xE8\xAF\x8D", 500}},

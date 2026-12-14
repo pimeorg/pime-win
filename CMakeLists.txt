@@ -135,6 +135,7 @@ set_target_properties(pime_tsf PROPERTIES
 # ---------------------------------------------------------------------------
 add_executable(pime_engine WIN32
     src/engine/engine_main.cpp
+    src/engine/engine_clipboard.cpp
     src/engine/clipboard_io.cpp
     src/ui/candidate_window.cpp
 )
@@ -156,6 +157,8 @@ set_target_properties(pime_engine PROPERTIES
 add_executable(pime WIN32
     src/app/main.cpp
     src/app/settings_window.cpp
+    src/app/settings_draw.cpp
+    src/app/settings_actions.cpp
     src/app/rime_dict.cpp
     src/app/pime.rc
     src/tsf/register.cpp
