@@ -5,8 +5,8 @@
 #include <windowsx.h>
 
 #include <algorithm>
+#include <cmath>
 #include <string>
-#include <vector>
 
 #include "app/resource.h"
 #include "common/win_util.h"
@@ -95,9 +95,9 @@ void ActivateById(AppState& s, HWND window, int id) {
             return;
         case kChain:
             s.menu = s.menu == Menu::Chain ? Menu::None : Menu::Chain;
+            s.menu_focus = s.menu == Menu::Chain ? ChainIndex(s) : -1;
             Invalidate(s, window);
             return;
-        case kThemeSystem:
         case kThemeLight:
         case kThemeDark:
             s.settings.theme = static_cast<uint32_t>(id - kThemeSystem);
@@ -362,6 +362,68 @@ std::vector<int> FocusOrder(const AppState& s) {
 }
 
 // ---- window plumbing -------------------------------------------------------
+void UpdateScrollbarDrag(AppState& s, float dip_y) {
+    if (s.scroll_drag == kScrollGeneral) {
+        const Box& tr = s.layout.general_sb_track;
+        const Box& th = s.layout.general_sb_thumb;
+        const float usable = std::max(1.f, tr.H() - th.H());
+        const float ratio = std::clamp(
+            (dip_y - s.scroll_drag_offset - tr.t) / usable, 0.f, 1.f);
+        s.general_scroll = ratio * s.layout.general_max_scroll;
+    } else if (s.scroll_drag == kScrollPlugins) {
+        const Box& tr = s.layout.plug_sb_track;
+        const Box& th = s.layout.plug_sb_thumb;
+        const float usable = std::max(1.f, tr.H() - th.H());
+        const float ratio = std::clamp(
+            (dip_y - s.scroll_drag_offset - tr.t) / usable, 0.f, 1.f);
+        const float max_scroll =
+            std::max(0.f, s.layout.plug_content - s.layout.plug_view.H());
+        s.plugin_scroll = ratio * max_scroll;
+    } else if (s.scroll_drag == kScrollDict) {
+        const Box& tr = s.layout.dict_sb_track;
+        const Box& th = s.layout.dict_sb_thumb;
+        const float usable = std::max(1.f, tr.H() - th.H());
+        const float ratio = std::clamp(
+            (dip_y - s.scroll_drag_offset - tr.t) / usable, 0.f, 1.f);
+        const int visible = DictVisibleRows(s);
+        const int max_scroll =
+            std::max(0, static_cast<int>(s.dict_rows.size()) - visible);
+        s.dict_scroll = static_cast<int>(std::lround(ratio * max_scroll));
+    }
+}
+
+void StartScrollbarDrag(AppState& s, HWND window, int sb_id, float dip_y) {
+    const Box* tr = nullptr;
+    const Box* th = nullptr;
+    if (sb_id == kScrollGeneral) {
+        tr = &s.layout.general_sb_track;
+        th = &s.layout.general_sb_thumb;
+    } else if (sb_id == kScrollPlugins) {
+        tr = &s.layout.plug_sb_track;
+        th = &s.layout.plug_sb_thumb;
+    } else if (sb_id == kScrollDict) {
+        tr = &s.layout.dict_sb_track;
+        th = &s.layout.dict_sb_thumb;
+    }
+    if (!tr || !th || tr->H() <= 0.f) return;
+    if (dip_y >= th->t && dip_y <= th->b) {
+        s.scroll_drag_offset = dip_y - th->t;
+    } else {
+        s.scroll_drag_offset = th->H() * 0.5f;
+    }
+    s.scroll_drag = sb_id;
+    UpdateScrollbarDrag(s, dip_y);
+    SetCapture(window);
+    Invalidate(s, window);
+}
+
+void ApplyWindowChromeTheme(HWND window, bool dark) {
+    const BOOL use_dark = dark ? TRUE : FALSE;
+    DwmSetWindowAttribute(window, 20, &use_dark, sizeof(use_dark));
+    // Win11 seamless titlebar matching sidebar tone (COLORREF is 0x00BBGGRR).
+    const COLORREF caption = dark ? RGB(28, 30, 35) : RGB(238, 241, 247);
+    DwmSetWindowAttribute(window, 35, &caption, sizeof(caption));
+}
 
 bool EnsureTarget(AppState& s) {
     if (!s.d2d) return false;
@@ -381,6 +443,7 @@ bool EnsureTarget(AppState& s) {
             s.rt.GetAddressOf()))) {
         return false;
     }
+    s.brush.Reset();
     s.rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     s.rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
     return true;
@@ -388,8 +451,7 @@ bool EnsureTarget(AppState& s) {
 
 void UpdateTheme(AppState& s, HWND window) {
     s.system_dark = !SystemUsesLightTheme();
-    const BOOL dark = s.system_dark ? TRUE : FALSE;
-    DwmSetWindowAttribute(window, 20, &dark, sizeof(dark));
+    ApplyWindowChromeTheme(window, s.system_dark);
     InvalidateRect(window, nullptr, FALSE);
 }
 
@@ -428,6 +490,13 @@ LRESULT CALLBACK WndProc(HWND window, UINT message, WPARAM wparam,
 
             D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,
                               self->d2d.GetAddressOf());
+            if (self->d2d) {
+                D2D1_STROKE_STYLE_PROPERTIES sp = D2D1::StrokeStyleProperties(
+                    D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
+                    D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND);
+                self->d2d->CreateStrokeStyle(sp, nullptr, 0,
+                                             self->round_stroke.GetAddressOf());
+            }
             DWriteCreateFactory(
                 DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
                 reinterpret_cast<IUnknown**>(self->dwrite.GetAddressOf()));
@@ -438,8 +507,7 @@ LRESULT CALLBACK WndProc(HWND window, UINT message, WPARAM wparam,
             self->width = rc.right * 96.f / static_cast<float>(self->dpi);
             self->height = rc.bottom * 96.f / static_cast<float>(self->dpi);
             BuildLayout(*self);
-            const BOOL dark = self->system_dark ? TRUE : FALSE;
-            DwmSetWindowAttribute(window, 20, &dark, sizeof(dark));
+            ApplyWindowChromeTheme(window, self->system_dark);
             return 0;
         }
         case WM_PAINT: {
@@ -451,6 +519,7 @@ LRESULT CALLBACK WndProc(HWND window, UINT message, WPARAM wparam,
                     Draw(*s);
                     const HRESULT hr = s->rt->EndDraw();
                     if (hr == static_cast<HRESULT>(D2DERR_RECREATE_TARGET)) {
+                        s->brush.Reset();
                         s->rt.Reset();
                     }
                 }
@@ -471,6 +540,7 @@ LRESULT CALLBACK WndProc(HWND window, UINT message, WPARAM wparam,
         case WM_DPICHANGED: {
             if (!s) break;
             s->dpi = HIWORD(wparam);
+            s->brush.Reset();
             s->rt.Reset();
             const RECT* suggested = reinterpret_cast<const RECT*>(lparam);
             s->width = kWidth;
@@ -494,6 +564,11 @@ LRESULT CALLBACK WndProc(HWND window, UINT message, WPARAM wparam,
             const float y = static_cast<float>(GET_Y_LPARAM(lparam));
             s->mx = x * 96.f / static_cast<float>(s->dpi);
             s->my = y * 96.f / static_cast<float>(s->dpi);
+            if (s->scroll_drag != kNone) {
+                UpdateScrollbarDrag(*s, s->my);
+                Invalidate(*s, window);
+                return 0;
+            }
             if (s->plugin_drag != kNone) {
                 DragPluginSetting(*s, s->plugin_drag, s->mx);
                 InvalidateRect(window, nullptr, FALSE);
@@ -510,6 +585,15 @@ LRESULT CALLBACK WndProc(HWND window, UINT message, WPARAM wparam,
         case WM_MOUSELEAVE:
             if (s) {
                 s->mouse_in = false;
+                if (s->pressed_id != kNone) s->pressed_id = kNone;
+                InvalidateRect(window, nullptr, FALSE);
+            }
+            return 0;
+        case WM_CAPTURECHANGED:
+            if (s) {
+                s->plugin_drag = kNone;
+                s->scroll_drag = kNone;
+                s->pressed_id = kNone;
                 InvalidateRect(window, nullptr, FALSE);
             }
             return 0;
@@ -517,15 +601,39 @@ LRESULT CALLBACK WndProc(HWND window, UINT message, WPARAM wparam,
             if (!s) break;
             const float x = static_cast<float>(GET_X_LPARAM(lparam));
             const float y = static_cast<float>(GET_Y_LPARAM(lparam));
-            Click(*s, window, x * 96.f / static_cast<float>(s->dpi),
-                  y * 96.f / static_cast<float>(s->dpi));
+            const float dip_x = x * 96.f / static_cast<float>(s->dpi);
+            const float dip_y = y * 96.f / static_cast<float>(s->dpi);
+            const int hit = HitTest(*s, dip_x, dip_y);
+            if (hit == kScrollGeneral || hit == kScrollPlugins ||
+                hit == kScrollDict) {
+                StartScrollbarDrag(*s, window, hit, dip_y);
+                return 0;
+            }
+            s->pressed_id = hit;
+            Click(*s, window, dip_x, dip_y);
             return 0;
         }
         case WM_LBUTTONUP:
-            if (s && s->plugin_drag != kNone) {
-                s->plugin_drag = kNone;
-                ReleaseCapture();
-                return 0;
+            if (s) {
+                bool repaint = false;
+                if (s->pressed_id != kNone) {
+                    s->pressed_id = kNone;
+                    repaint = true;
+                }
+                if (s->scroll_drag != kNone) {
+                    s->scroll_drag = kNone;
+                    ReleaseCapture();
+                    repaint = true;
+                }
+                if (s->plugin_drag != kNone) {
+                    s->plugin_drag = kNone;
+                    ReleaseCapture();
+                    repaint = true;
+                }
+                if (repaint) {
+                    InvalidateRect(window, nullptr, FALSE);
+                    return 0;
+                }
             }
             break;
         case WM_LBUTTONDBLCLK: {
@@ -589,7 +697,7 @@ LRESULT CALLBACK WndProc(HWND window, UINT message, WPARAM wparam,
                 0, static_cast<int>(s->dict_rows.size()) - visible);
             s->dict_scroll =
                 std::clamp(s->dict_scroll + step, 0, max_scroll);
-            InvalidateRect(window, nullptr, FALSE);
+            Invalidate(*s, window);
             return 0;
         }
         case WM_SETCURSOR:
@@ -607,13 +715,106 @@ LRESULT CALLBACK WndProc(HWND window, UINT message, WPARAM wparam,
             break;
         case WM_KEYDOWN: {
             if (!s) break;
+            const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+            if (ctrl && wparam == 'S') {
+                ApplySettings(*s, window);
+                return 0;
+            }
+            if (ctrl && wparam >= '1' && wparam <= '6') {
+                ActivateById(*s, window,
+                             kNavGeneral + static_cast<int>(wparam - '1'));
+                return 0;
+            }
+            if (s->menu == Menu::Chain && s->layout.menu_items > 0) {
+                if (wparam == VK_ESCAPE) {
+                    s->menu = Menu::None;
+                    s->menu_focus = -1;
+                    InvalidateRect(window, nullptr, FALSE);
+                    return 0;
+                }
+                if (wparam == VK_DOWN || wparam == VK_UP) {
+                    const int n = s->layout.menu_items;
+                    if (s->menu_focus < 0) s->menu_focus = ChainIndex(*s);
+                    s->menu_focus =
+                        (s->menu_focus + (wparam == VK_DOWN ? 1 : n - 1)) % n;
+                    InvalidateRect(window, nullptr, FALSE);
+                    return 0;
+                }
+                if (wparam == VK_RETURN || wparam == VK_SPACE) {
+                    if (s->menu_focus >= 0 &&
+                        s->menu_focus < s->layout.menu_items) {
+                        SelectPreset(*s, window, s->menu_focus);
+                    }
+                    s->menu = Menu::None;
+                    s->menu_focus = -1;
+                    Invalidate(*s, window);
+                    return 0;
+                }
+            }
             if (wparam == VK_ESCAPE) {
                 if (s->menu != Menu::None) {
                     s->menu = Menu::None;
+                    s->menu_focus = -1;
                 } else {
                     s->focus = kNone;
                 }
                 InvalidateRect(window, nullptr, FALSE);
+                return 0;
+            }
+            if (s->page == Page::Dictionary && !ctrl) {
+                const int total = static_cast<int>(s->dict_rows.size());
+                const int visible = std::max(1, DictVisibleRows(*s));
+                if (total > 0 &&
+                    (wparam == VK_UP || wparam == VK_DOWN ||
+                     wparam == VK_PRIOR || wparam == VK_NEXT ||
+                     wparam == VK_HOME || wparam == VK_END)) {
+                    int next = s->dict_selected < 0 ? 0 : s->dict_selected;
+                    if (wparam == VK_UP) next -= 1;
+                    else if (wparam == VK_DOWN) next += 1;
+                    else if (wparam == VK_PRIOR) next -= visible;
+                    else if (wparam == VK_NEXT) next += visible;
+                    else if (wparam == VK_HOME) next = 0;
+                    else if (wparam == VK_END) next = total - 1;
+                    s->dict_selected = std::clamp(next, 0, total - 1);
+                    if (s->dict_selected < s->dict_scroll) {
+                        s->dict_scroll = s->dict_selected;
+                    } else if (s->dict_selected >= s->dict_scroll + visible) {
+                        s->dict_scroll = s->dict_selected - visible + 1;
+                    }
+                    Invalidate(*s, window);
+                    return 0;
+                }
+                if (wparam == VK_DELETE && ButtonEnabled(*s, kDictDelete)) {
+                    DeleteDictEntry(*s, window);
+                    return 0;
+                }
+                if (wparam == VK_RETURN && s->focus == kNone &&
+                    ButtonEnabled(*s, kDictEdit)) {
+                    EditDictEntry(*s, window);
+                    return 0;
+                }
+            }
+            if (s->page == Page::Dictionary && ctrl && wparam == 'N') {
+                AddDictEntry(*s, window);
+                return 0;
+            }
+            if ((wparam == VK_PRIOR || wparam == VK_NEXT) &&
+                (s->page == Page::General || s->page == Page::Clipboard ||
+                 s->page == Page::Plugins)) {
+                const float dir = wparam == VK_PRIOR ? -1.f : 1.f;
+                if (s->page == Page::Plugins) {
+                    const float max_scroll = std::max(
+                        0.f, s->layout.plug_content - s->layout.plug_view.H());
+                    s->plugin_scroll = std::clamp(
+                        s->plugin_scroll + dir * s->layout.plug_view.H() * 0.8f,
+                        0.f, max_scroll);
+                } else {
+                    s->general_scroll = std::clamp(
+                        s->general_scroll +
+                            dir * s->layout.general_view.H() * 0.8f,
+                        0.f, s->layout.general_max_scroll);
+                }
+                Invalidate(*s, window);
                 return 0;
             }
             if (wparam == VK_TAB) {
@@ -738,10 +939,17 @@ int RunSettingsApp(HINSTANCE instance, bool open_clipboard_page) {
     RECT rect{0, 0, MulDiv(static_cast<int>(kWidth), dpi, 96),
               MulDiv(static_cast<int>(kHeight), dpi, 96)};
     AdjustWindowRectExForDpi(&rect, style, FALSE, 0, dpi);
-    HWND window = CreateWindowExW(0, kClassName, kWindowTitle, style,
-                                  CW_USEDEFAULT, CW_USEDEFAULT,
-                                  rect.right - rect.left,
-                                  rect.bottom - rect.top, nullptr, nullptr,
+    const int win_w = rect.right - rect.left;
+    const int win_h = rect.bottom - rect.top;
+    int pos_x = CW_USEDEFAULT;
+    int pos_y = CW_USEDEFAULT;
+    RECT work{};
+    if (SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0)) {
+        pos_x = work.left + ((work.right - work.left) - win_w) / 2;
+        pos_y = work.top + ((work.bottom - work.top) - win_h) / 2;
+    }
+    HWND window = CreateWindowExW(0, kClassName, kWindowTitle, style, pos_x,
+                                  pos_y, win_w, win_h, nullptr, nullptr,
                                   instance, &state);
     if (!window) return 1;
 

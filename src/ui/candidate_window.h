@@ -223,6 +223,7 @@ private:
     Microsoft::WRL::ComPtr<IDWriteFactory> dwrite_;
     Microsoft::WRL::ComPtr<IWICImagingFactory> wic_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> text_format_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> text_bold_format_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> label_format_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> comment_format_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> center_small_format_;

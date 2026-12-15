@@ -72,6 +72,9 @@ enum : int {
     kImportScheme = 80,
     kImportPlugin = 81,
     kClipOpenDir = 82,
+    kScrollGeneral = 90,
+    kScrollPlugins = 91,
+    kScrollDict = 92,
     kMenuItem = 100,
     kDictRow = 200,
     kPlugCard = 3000,
@@ -143,6 +146,12 @@ struct Layout {
     Box plug_view;
     std::vector<PlugRow> plug_rows;
     float plug_content = 0;
+    Box general_sb_track;
+    Box general_sb_thumb;
+    Box plug_sb_track;
+    Box plug_sb_thumb;
+    Box dict_sb_track;
+    Box dict_sb_thumb;
     Box menu;
     int menu_items = 0;
 };
@@ -188,6 +197,8 @@ struct AppState {
     Microsoft::WRL::ComPtr<ID2D1Factory> d2d;
     Microsoft::WRL::ComPtr<IDWriteFactory> dwrite;
     Microsoft::WRL::ComPtr<ID2D1HwndRenderTarget> rt;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush;
+    Microsoft::WRL::ComPtr<ID2D1StrokeStyle> round_stroke;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> f_logo;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> f_app;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> f_page;
@@ -198,10 +209,16 @@ struct AppState {
     Microsoft::WRL::ComPtr<IDWriteTextFormat> f_small;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> f_button;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> f_badge;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> f_keycap;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> f_preview[3];
 
     Page page = Page::General;
     Menu menu = Menu::None;
+    int menu_focus = -1;
     int focus = kNone;
+    int pressed_id = kNone;
+    int scroll_drag = kNone;
+    float scroll_drag_offset = 0.f;
     bool focus_visible = false;
     float mx = -1000, my = -1000;
     bool mouse_in = false;
@@ -266,6 +283,7 @@ std::vector<std::wstring> PresetList(const AppState& s);
 int ChainIndex(const AppState& s);
 bool SameSettings(const Settings& a, const Settings& b);
 bool Dirty(const AppState& s);
+bool ButtonEnabled(const AppState& s, int id);
 bool CreateFormats(AppState& s);
 void BuildLayout(AppState& s);
 int DictVisibleRows(const AppState& s);
