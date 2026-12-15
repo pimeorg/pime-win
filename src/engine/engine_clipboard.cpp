@@ -117,6 +117,7 @@ LRESULT CALLBACK ClipboardMouseHookProc(int code, WPARAM wparam,
 
 int g_deferred_paste_attempts = 0;
 bool g_deferred_paste_need_settle = false;
+std::deque<ClipMeta> g_paste_queue;
 
 DWORD ProcessIntegrityRid(HANDLE process) {
     if (!process) return 0;
@@ -148,8 +149,14 @@ bool IsTargetHigherIntegrity(HWND target) {
     DWORD pid = 0;
     GetWindowThreadProcessId(target, &pid);
     if (!pid || pid == GetCurrentProcessId()) return false;
-    static const DWORD self_rid = ProcessIntegrityRid(GetCurrentProcess());
-    if (!self_rid) return false;
+    DWORD self_rid = ProcessIntegrityRid(GetCurrentProcess());
+    if (!self_rid) {
+        // A token duplicated from an elevated Administrator context and
+        // downgraded to Medium IL can retain an Admin-only DACL, causing
+        // OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY) to fail.
+        self_rid = IsElevated() ? SECURITY_MANDATORY_HIGH_RID
+                                : SECURITY_MANDATORY_MEDIUM_RID;
+    }
     HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!proc) {
         // Access denied opening target process usually means higher IL.
@@ -204,6 +211,10 @@ void SyncClipboardMouseHook(bool want) {
         UnhookWindowsHookEx(g_mouse_hook);
         g_mouse_hook = nullptr;
     }
+}
+
+bool ClipboardModalOpen() {
+    return g_modal_depth.load() > 0;
 }
 
 ClipboardPolicy CurrentPolicy() {
@@ -853,6 +864,9 @@ void OnDeferredPasteTick() {
              "send_paste ok=" + std::to_string(sent ? 1 : 0) +
                  " fg_match=" + std::to_string(fg_match ? 1 : 0) +
                  " uipi_blocked=" + std::to_string(uipi_higher ? 1 : 0));
+    if (!g_paste_queue.empty() && g_wake) {
+        SetTimer(g_wake, kPasteQueueTimer, kPasteQueueStepMs, nullptr);
+    }
 }
 
 // ---- summon / dismiss ------------------------------------------------------
@@ -872,7 +886,10 @@ void OpenClipboardList() {
     }
 
     const HWND fg = GetForegroundWindow();
-    if (fg && fg != g_window.hwnd() && fg != g_wake) {
+    DWORD fg_pid = 0;
+    if (fg) GetWindowThreadProcessId(fg, &fg_pid);
+    if (fg && fg != g_window.hwnd() && fg != g_wake &&
+        fg_pid != GetCurrentProcessId()) {
         g_paste_target_hwnd = fg;
     }
 
@@ -899,9 +916,11 @@ void OpenClipboardList() {
         session = g_active_session;
         auto it = g_ui.find(session);
         // Guard against stale TSF sessions (e.g. app switched to a non-TSF
-        // window like Terminal/Explorer without firing OnBlur): if the active
-        // session's app does not match the current foreground process, fall
-        // back to matching an open session for fg_norm, or standalone mode.
+        // window like Terminal/Explorer without firing OnBlur) and never treat
+        // an internal pime_engine session as the external TSF target.
+        if (it != g_ui.end() && norm_app(it->second.app) == "pime_engine") {
+            it = g_ui.end();
+        }
         if (it != g_ui.end() && !fg_norm.empty() && !it->second.app.empty() &&
             fg_norm != norm_app(it->second.app)) {
             WriteLog(LogLevel::Info, "clipboard",
@@ -909,13 +928,13 @@ void OpenClipboardList() {
                          " app=[" + it->second.app + "] fg=[" + fg_app + "]");
             it = g_ui.end();
         }
-        if (it == g_ui.end() && !fg_norm.empty()) {
+        if (it == g_ui.end() && !fg_norm.empty() && fg_norm != "pime_engine") {
             SessionId best = 0;
             for (const auto& entry : g_ui) {
                 if (entry.first == g_clipboard_session) continue;
-                if (!entry.second.app.empty() &&
-                    norm_app(entry.second.app) == fg_norm &&
-                    entry.first > best) {
+                const std::string entry_norm = norm_app(entry.second.app);
+                if (!entry_norm.empty() && entry_norm != "pime_engine" &&
+                    entry_norm == fg_norm && entry.first > best) {
                     best = entry.first;
                 }
             }
@@ -1337,16 +1356,12 @@ void ClearClipboardUnpinned(SessionId session) {
         std::lock_guard<std::mutex> lock(g_state_mutex);
         const auto it = g_ui.find(session);
         if (it != g_ui.end()) {
-            for (const CandidateItem& item : it->second.all_items) {
-                if (!item.clip_entry || item.clip.pinned) continue;
-                RemoveClipAssets(item.clip.id);
-            }
             it->second.clipboard_multi.clear();
             it->second.selected = 0;
             it->second.clipboard_first = 0;
         }
     }
-    SaveAssetIndex();
+    ClearUnpinnedClipAssets();
     ClipFields fields;
     fields["op"] = "clear_unpinned";
     RunClipboardCommand(session, fields, false);
@@ -1811,6 +1826,13 @@ bool PromptText(HWND owner, const wchar_t* title, const wchar_t* hint,
     }
     if (owner) {
         EnableWindow(owner, TRUE);
+        const LONG_PTR ex = GetWindowLongPtrW(owner, GWL_EXSTYLE);
+        if ((ex & WS_EX_NOACTIVATE) == 0) {
+            SetForegroundWindow(owner);
+            SetFocus(owner);
+        } else if (g_paste_target_hwnd && IsWindow(g_paste_target_hwnd)) {
+            ForceTargetForeground(g_paste_target_hwnd);
+        }
     }
     if (state.ok && value) *value = state.value;
     return state.ok;
@@ -1834,7 +1856,10 @@ void EditClipboardEntry(SessionId session, int index, const ClipMeta& meta,
     const wchar_t* hint =
         note ? L"备注支持直接检索（含汉字拼音首字母），并显示在条目下方。"
              : L"修改后正文和预览会同步保存。";
-    if (!PromptText(g_window.hwnd(), title, hint, !note, &text)) return;
+    if (!PromptText(g_window.hwnd(), title, hint, !note, &text)) {
+        Render(session);
+        return;
+    }
     ClipFields fields;
     fields["id"] = ClipEscape(meta.id);
     fields["index"] = std::to_string(index);
@@ -1858,6 +1883,10 @@ void EditClipboardEntry(SessionId session, int index, const ClipMeta& meta,
     fields["text_file"] = ClipEscape(relative);
     fields["preview"] = ClipEscape(ClipPreview(text, 120));
     fields["bytes"] = std::to_string(bytes.size());
+    std::wstring color_hex;
+    if (ParseColorText(text, &color_hex)) {
+        fields["color"] = ClipEscape(color_hex);
+    }
     RememberAsset(meta.id, meta.time_ms, bytes.size(), meta.pinned);
     SaveAssetIndex();
     RunClipboardCommand(session, fields, true);
@@ -1909,11 +1938,9 @@ void ImportClipboardFiles(SessionId session) {
 
 // ---- paste queue -----------------------------------------------------------
 
-std::deque<ClipMeta> g_paste_queue;
-
 void PasteQueueStep() {
     if (g_paste_queue.empty()) {
-        KillTimer(g_wake, kPasteQueueTimer);
+        if (g_wake) KillTimer(g_wake, kPasteQueueTimer);
         return;
     }
     const ClipMeta meta = g_paste_queue.front();
@@ -1924,30 +1951,34 @@ void PasteQueueStep() {
     used["id"] = ClipEscape(meta.id);
     SendClipboardCommand(ClipboardSession(), used);
     if (g_paste_target_hwnd && IsWindow(g_paste_target_hwnd)) {
-        SetForegroundWindow(g_paste_target_hwnd);
+        ForceTargetForeground(g_paste_target_hwnd);
     }
     SendPasteKey();
-    if (g_paste_queue.empty()) KillTimer(g_wake, kPasteQueueTimer);
+    if (g_paste_queue.empty() && g_wake) KillTimer(g_wake, kPasteQueueTimer);
 }
 
 void StartPasteQueue(SessionId session, std::vector<ClipMeta> entries) {
     if (entries.empty()) return;
+    if (g_wake) KillTimer(g_wake, kPasteQueueTimer);
+    bool was_standalone = false;
+    {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        const auto it = g_ui.find(session);
+        if (it != g_ui.end()) was_standalone = it->second.clipboard_standalone;
+    }
     g_paste_queue.clear();
     for (auto& entry : entries) g_paste_queue.push_back(std::move(entry));
+    const ClipMeta first = g_paste_queue.front();
+    g_paste_queue.pop_front();
+    WriteClipboardEntry(first, false);
+    ClipFields used;
+    used["op"] = "used";
+    used["id"] = ClipEscape(first.id);
+    SendClipboardCommand(ClipboardSession(), used);
     CloseClipboardList(session);
-    SetTimer(g_wake, kPasteQueueTimer, kPasteQueueStepMs, nullptr);
-    PostUi([] { ScheduleDeferredPaste(); });
-    // First item is pasted on kDeferredPasteTimer; advance queue head now.
-    if (!g_paste_queue.empty()) {
-        const ClipMeta first = g_paste_queue.front();
-        g_paste_queue.pop_front();
-        WriteClipboardEntry(first, false);
-        ClipFields used;
-        used["op"] = "used";
-        used["id"] = ClipEscape(first.id);
-        SendClipboardCommand(ClipboardSession(), used);
-        if (g_paste_queue.empty()) KillTimer(g_wake, kPasteQueueTimer);
-    }
+    // First item is pasted on kDeferredPasteTimer; OnDeferredPasteTick chains
+    // kPasteQueueTimer for remaining items after focus restoration finishes.
+    PostUi([was_standalone] { ScheduleDeferredPaste(was_standalone); });
 }
 
 // ---- context menus ---------------------------------------------------------

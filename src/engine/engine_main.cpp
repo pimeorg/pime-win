@@ -5,6 +5,7 @@
 // CoreEngine::Run, so a pipe reader thread may call straight through.
 #include <windows.h>
 #include <commdlg.h>
+#include <sddl.h>
 #include <shellapi.h>
 
 #include <algorithm>
@@ -47,6 +48,15 @@ bool IsVMode(const std::string& composition) {
            (composition[0] == 'v' || composition[0] == 'V');
 }
 
+
+bool IsSelfEngineApp(std::string s) {
+    const size_t slash = s.find_last_of("\\/");
+    if (slash != std::string::npos) s.erase(0, slash + 1);
+    for (char& c : s) {
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32);
+    }
+    return s == "pime_engine" || s == "pime_engine.exe";
+}
 
 std::mutex g_state_mutex;
 std::set<Client*> g_clients;
@@ -752,6 +762,8 @@ struct EngineUi final : CandidateWindow::Delegate {
             paste = true;
         } else if (policy.click_behavior == "copy_single_paste_double") {
             paste = double_click;
+        } else if (policy.click_behavior == "copy_single") {
+            if (double_click) return;
         } else if (policy.click_behavior == "copy_double") {
             if (!double_click) {
                 {
@@ -1036,19 +1048,29 @@ void ReloadAllEngineSettings() {
     }
     CoreEngine::Instance().ReloadActiveChain();
     RefreshClipboardPolicy();
+    std::vector<SessionId> reset_filter_sessions;
     {
         const ClipboardPolicy policy = CurrentPolicy();
         CollectClipAssets(policy.max_items, policy.retention_days);
-    }
-    {
         std::lock_guard<std::mutex> lock(g_state_mutex);
         g_settings = settings;
         const uint32_t page_size = CoreEngine::Instance().page_size();
         for (auto& entry : g_ui) {
             entry.second.page_size = page_size;
             entry.second.vertical = settings.candidate_vertical != 0;
+            if (entry.second.clipboard_mode &&
+                entry.second.clipboard_filter < 6 &&
+                !policy.tabs[entry.second.clipboard_filter]) {
+                entry.second.clipboard_filter = 0;
+                reset_filter_sessions.push_back(entry.first);
+            }
             if (entry.second.candidates_up) SlicePage(entry.second);
         }
+    }
+    for (SessionId sid : reset_filter_sessions) {
+        const KeyResult res = CoreEngine::Instance().ClipboardAction(
+            sid, PIME_CLIPBOARD_FILTER, 0, 0);
+        PushHostCommands(sid, ApplyCommands(sid, res.commands));
     }
     PostUi([vertical = settings.candidate_vertical != 0,
             font = settings.candidate_font] {
@@ -1154,7 +1176,9 @@ void HandleMessage(Client* client, const Message& request) {
                     page_size ? page_size : CoreEngine::Instance().page_size();
                 ui.vertical = g_settings.candidate_vertical != 0;
                 g_ui[id] = std::move(ui);
-                if (id && g_active_session == 0) g_active_session = id;
+                if (id && g_active_session == 0 && !IsSelfEngineApp(app)) {
+                    g_active_session = id;
+                }
             }
             Message reply = Reply(MsgKind::OpenSessionReply, request);
             reply.session = id;
@@ -1195,10 +1219,12 @@ void HandleMessage(Client* client, const Message& request) {
             bool in_clipboard_mode = false;
             {
                 std::lock_guard<std::mutex> lock(g_state_mutex);
-                g_active_session = request.session;
                 const auto it = g_ui.find(request.session);
                 if (it != g_ui.end()) {
                     const SessionUi& ui = it->second;
+                    if (!IsSelfEngineApp(ui.app) || ClipboardModalOpen()) {
+                        g_active_session = request.session;
+                    }
                     in_clipboard_mode = !ui.url_mode && ui.clipboard_mode &&
                                         ui.candidates_up;
                 }
@@ -1450,23 +1476,47 @@ void HandleMessage(Client* client, const Message& request) {
             return;
         }
         case MsgKind::HideCandidates: {
+            if (ClipboardModalOpen()) {
+                std::lock_guard<std::mutex> lock(g_state_mutex);
+                const auto it = g_ui.find(request.session);
+                if (it != g_ui.end() && it->second.clipboard_mode) return;
+            }
             HideStrip(request.session);
             return;
         }
         case MsgKind::Focus: {
             const bool focused = request.flags != 0;
-            // Plugins see focus too; losing it flushes whatever they own (a
-            // URL strip), and the reply carries those commits to the shell.
-            const KeyResult focus_result =
-                CoreEngine::Instance().Focus(request.session, focused);
+            bool keep_modal_clip = false;
             {
                 std::lock_guard<std::mutex> lock(g_state_mutex);
-                if (focused) {
-                    g_active_session = request.session;
+                const auto it = g_ui.find(request.session);
+                const bool self_app =
+                    it != g_ui.end() && IsSelfEngineApp(it->second.app);
+                if (!focused && ClipboardModalOpen() && it != g_ui.end() &&
+                    it->second.clipboard_mode) {
+                    keep_modal_clip = true;
+                } else if (focused) {
+                    if (!self_app || ClipboardModalOpen()) {
+                        g_active_session = request.session;
+                    }
                 } else if (g_active_session == request.session) {
                     g_active_session = 0;
                 }
             }
+            if (keep_modal_clip) {
+                Message reply = Reply(MsgKind::FocusReply, request);
+                reply.flags = 1;
+                ByteWriter writer;
+                EncodeCommands(writer, {});
+                AppendInputState(writer, request.session);
+                reply.payload = std::move(writer.data());
+                SendTo(client, reply);
+                return;
+            }
+            // Plugins see focus too; losing it flushes whatever they own (a
+            // URL strip), and the reply carries those commits to the shell.
+            const KeyResult focus_result =
+                CoreEngine::Instance().Focus(request.session, focused);
             std::vector<UiCommand> commands =
                 ApplyCommands(request.session, focus_result.commands);
             if (!focused) {
@@ -1513,6 +1563,11 @@ void HandleMessage(Client* client, const Message& request) {
             return;
         }
         case MsgKind::Reset: {
+            if (ClipboardModalOpen()) {
+                std::lock_guard<std::mutex> lock(g_state_mutex);
+                const auto it = g_ui.find(request.session);
+                if (it != g_ui.end() && it->second.clipboard_mode) return;
+            }
             CoreEngine::Instance().Reset(request.session);
             // The chain dropped its buffer, so no preedit is left to select in.
             bool was_clip = false;
@@ -1594,9 +1649,24 @@ void HandleMessage(Client* client, const Message& request) {
             // re-read the chain file before answering with fresh settings.
             CoreEngine::Instance().ReloadActiveChain();
             RefreshClipboardPolicy();
+            std::vector<SessionId> reset_filter_sessions;
             {
                 const ClipboardPolicy policy = CurrentPolicy();
                 CollectClipAssets(policy.max_items, policy.retention_days);
+                std::lock_guard<std::mutex> lock(g_state_mutex);
+                for (auto& entry : g_ui) {
+                    if (entry.second.clipboard_mode &&
+                        entry.second.clipboard_filter < 6 &&
+                        !policy.tabs[entry.second.clipboard_filter]) {
+                        entry.second.clipboard_filter = 0;
+                        reset_filter_sessions.push_back(entry.first);
+                    }
+                }
+            }
+            for (SessionId sid : reset_filter_sessions) {
+                const KeyResult res = CoreEngine::Instance().ClipboardAction(
+                    sid, PIME_CLIPBOARD_FILTER, 0, 0);
+                PushHostCommands(sid, ApplyCommands(sid, res.commands));
             }
             PostUi([] {
                 ApplyClipboardHotkey();
@@ -1793,13 +1863,22 @@ void ClientLoop(Client* client) {
 
 DWORD WINAPI ServeThread(void*) {
     const std::wstring name = EnginePipeName();
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)", SDDL_REVISION_1, &sd,
+            nullptr)) {
+        sa.lpSecurityDescriptor = sd;
+    }
     for (;;) {
         HANDLE pipe = CreateNamedPipeW(
             name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, PIPE_UNLIMITED_INSTANCES,
-            1 << 20, 1 << 20, 0, nullptr);
+            1 << 20, 1 << 20, 0, sa.lpSecurityDescriptor ? &sa : nullptr);
         if (pipe == INVALID_HANDLE_VALUE) {
             WriteLog(LogLevel::Error, "ipc", "CreateNamedPipe failed");
+            if (sd) LocalFree(sd);
             return 0;
         }
         OVERLAPPED connect{};
@@ -1868,18 +1947,110 @@ bool AttachInteractiveDesktop() {
     return true;
 }
 
-bool AlreadyRunning() {
+HANDLE g_singleton_mutex = nullptr;
+
+std::wstring SingletonMutexName() {
     std::wstring name = EnginePipeName();
     const size_t slash = name.rfind(L'\\');
     if (slash != std::wstring::npos) name = name.substr(slash + 1);
-    name = L"Local\\" + name + L"-singleton";
-    HANDLE mutex = CreateMutexW(nullptr, TRUE, name.c_str());
+    return L"Local\\" + name + L"-singleton";
+}
+
+bool AlreadyRunning() {
+    const std::wstring name = SingletonMutexName();
+    PSECURITY_DESCRIPTOR sd = nullptr;
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    if (ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;IU)", SDDL_REVISION_1, &sd,
+            nullptr)) {
+        sa.lpSecurityDescriptor = sd;
+    }
+    HANDLE mutex =
+        CreateMutexW(sa.lpSecurityDescriptor ? &sa : nullptr, TRUE, name.c_str());
+    const DWORD err = GetLastError();
+    if (sd) LocalFree(sd);
     if (!mutex) return true;
-    if (GetLastError() == ERROR_ALREADY_EXISTS) return true;
+    if (err == ERROR_ALREADY_EXISTS) {
+        CloseHandle(mutex);
+        return true;
+    }
+    g_singleton_mutex = mutex;
     return false;  // mutex stays alive for the process lifetime
 }
 
-void RunServer() {
+DWORD ProcessRidById(DWORD pid) {
+    if (!pid) return 0;
+    HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!proc) {
+        return GetLastError() == ERROR_ACCESS_DENIED
+                   ? SECURITY_MANDATORY_HIGH_RID
+                   : 0;
+    }
+    HANDLE tok = nullptr;
+    DWORD rid = 0;
+    if (OpenProcessToken(proc, TOKEN_QUERY, &tok)) {
+        DWORD len = 0;
+        GetTokenInformation(tok, TokenIntegrityLevel, nullptr, 0, &len);
+        if (len > 0) {
+            std::vector<uint8_t> buf(len);
+            if (GetTokenInformation(tok, TokenIntegrityLevel, buf.data(), len,
+                                    &len)) {
+                const auto* label =
+                    reinterpret_cast<const TOKEN_MANDATORY_LABEL*>(buf.data());
+                if (label->Label.Sid) {
+                    const UCHAR count =
+                        *GetSidSubAuthorityCount(label->Label.Sid);
+                    if (count > 0) {
+                        rid = *GetSidSubAuthority(label->Label.Sid, count - 1);
+                    }
+                }
+            }
+        }
+        CloseHandle(tok);
+    } else if (GetLastError() == ERROR_ACCESS_DENIED) {
+        rid = SECURITY_MANDATORY_HIGH_RID;
+    }
+    CloseHandle(proc);
+    return rid;
+}
+
+DWORD SelfIntegrityRid() {
+    HANDLE tok = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) {
+        return SECURITY_MANDATORY_MEDIUM_RID;
+    }
+    DWORD len = 0;
+    GetTokenInformation(tok, TokenIntegrityLevel, nullptr, 0, &len);
+    DWORD rid = SECURITY_MANDATORY_MEDIUM_RID;
+    if (len > 0) {
+        std::vector<uint8_t> buf(len);
+        if (GetTokenInformation(tok, TokenIntegrityLevel, buf.data(), len,
+                                &len)) {
+            const auto* label =
+                reinterpret_cast<const TOKEN_MANDATORY_LABEL*>(buf.data());
+            if (label->Label.Sid) {
+                const UCHAR count =
+                    *GetSidSubAuthorityCount(label->Label.Sid);
+                if (count > 0) {
+                    rid = *GetSidSubAuthority(label->Label.Sid, count - 1);
+                }
+            }
+        }
+    }
+    CloseHandle(tok);
+    return rid;
+}
+
+bool ShellRunsAtHighIntegrity() {
+    const HWND shell = GetShellWindow();
+    if (!shell) return false;
+    DWORD shell_pid = 0;
+    GetWindowThreadProcessId(shell, &shell_pid);
+    return ProcessRidById(shell_pid) >= SECURITY_MANDATORY_HIGH_RID;
+}
+
+void RunServer(bool allow_elevate) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     InitLog(DataDirectory());
 
@@ -1889,9 +2060,104 @@ void RunServer() {
         ExitProcess(1);
     }
 
+    const DWORD self_rid = SelfIntegrityRid();
+    // On High-IL desktops (e.g. built-in Administrator or ConsentPromptBehaviorAdmin=0),
+    // an older in-memory pime_tsf.dll host can spawn pime_engine.exe at Medium IL,
+    // causing UIPI to silently block SendInput/SetForegroundWindow paste into High-IL
+    // apps. Yield so High-IL hosts win the singleton race, attempt runas relaunch, and
+    // allow any High-IL engine startup to supersede an existing Medium-IL instance.
+    if (self_rid < SECURITY_MANDATORY_HIGH_RID && ShellRunsAtHighIntegrity()) {
+        Sleep(150);
+    }
+    if (allow_elevate && self_rid < SECURITY_MANDATORY_HIGH_RID &&
+        ShellRunsAtHighIntegrity()) {
+        const std::wstring singleton_name = SingletonMutexName();
+        if (HANDLE existing =
+                OpenMutexW(SYNCHRONIZE, FALSE, singleton_name.c_str())) {
+            CloseHandle(existing);
+            ExitProcess(0);
+        }
+        const std::wstring elev_name = singleton_name + L"-elevate";
+        HANDLE gate = CreateMutexW(nullptr, FALSE, elev_name.c_str());
+        if (gate) WaitForSingleObject(gate, 3000);
+        if (HANDLE existing =
+                OpenMutexW(SYNCHRONIZE, FALSE, singleton_name.c_str())) {
+            CloseHandle(existing);
+            if (gate) {
+                ReleaseMutex(gate);
+                CloseHandle(gate);
+            }
+            ExitProcess(0);
+        }
+        const std::wstring self_exe = ModulePath(nullptr);
+        SHELLEXECUTEINFOW sei{};
+        sei.cbSize = sizeof(sei);
+        sei.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+        sei.lpVerb = L"runas";
+        sei.lpFile = self_exe.c_str();
+        sei.lpParameters = L"--serve --no-elevate";
+        sei.nShow = SW_HIDE;
+        if (ShellExecuteExW(&sei)) {
+            WriteLog(LogLevel::Info, "engine",
+                     "relaunching at High IL to match shell desktop");
+            for (int i = 0; i < 80; ++i) {
+                if (HANDLE ready =
+                        OpenMutexW(SYNCHRONIZE, FALSE, singleton_name.c_str())) {
+                    CloseHandle(ready);
+                    break;
+                }
+                Sleep(25);
+            }
+            if (gate) {
+                ReleaseMutex(gate);
+                CloseHandle(gate);
+            }
+            ExitProcess(0);
+        }
+        if (gate) {
+            ReleaseMutex(gate);
+            CloseHandle(gate);
+        }
+    }
+
     if (AlreadyRunning()) {
-        WriteLog(LogLevel::Info, "engine", "already running");
-        ExitProcess(0);
+        bool took_over = false;
+        if (self_rid >= SECURITY_MANDATORY_HIGH_RID) {
+            HWND old_wake = nullptr;
+            for (int w = 0; w < 16 && !old_wake; ++w) {
+                old_wake = FindWindowW(L"PimeEngineWake", nullptr);
+                if (!old_wake) Sleep(50);
+            }
+            DWORD old_pid = 0;
+            if (old_wake) GetWindowThreadProcessId(old_wake, &old_pid);
+            if (old_pid && old_pid != GetCurrentProcessId()) {
+                const DWORD old_rid = ProcessRidById(old_pid);
+                if (old_rid > 0 && old_rid < self_rid) {
+                    WriteLog(LogLevel::Info, "engine",
+                             "superseding lower-IL engine pid=" +
+                                 std::to_string(old_pid));
+                    PostMessageW(old_wake, kEngineQuitMessage, 0, 0);
+                    HANDLE old_proc = OpenProcess(
+                        SYNCHRONIZE | PROCESS_TERMINATE, FALSE, old_pid);
+                    if (old_proc) {
+                        if (WaitForSingleObject(old_proc, 800) !=
+                            WAIT_OBJECT_0) {
+                            TerminateProcess(old_proc, 0);
+                            WaitForSingleObject(old_proc, 500);
+                        }
+                        CloseHandle(old_proc);
+                    }
+                    for (int i = 0; i < 20 && !took_over; ++i) {
+                        took_over = !AlreadyRunning();
+                        if (!took_over) Sleep(25);
+                    }
+                }
+            }
+        }
+        if (!took_over) {
+            WriteLog(LogLevel::Info, "engine", "already running");
+            ExitProcess(0);
+        }
     }
 
     WriteLog(LogLevel::Info, "engine",
@@ -1962,19 +2228,25 @@ void RunServer() {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+    if (g_singleton_mutex) {
+        ReleaseMutex(g_singleton_mutex);
+        CloseHandle(g_singleton_mutex);
+        g_singleton_mutex = nullptr;
+    }
 }
-
 }  // namespace pimewin
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     bool serve = false;
+    bool allow_elevate = true;
     for (int i = 1; i < argc; ++i) {
         if (wcscmp(argv[i], L"--serve") == 0) serve = true;
+        if (wcscmp(argv[i], L"--no-elevate") == 0) allow_elevate = false;
     }
     if (argv) LocalFree(argv);
     if (!serve) return 0;
-    pimewin::RunServer();
+    pimewin::RunServer(allow_elevate);
     return 0;
 }

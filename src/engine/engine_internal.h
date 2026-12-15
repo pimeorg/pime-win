@@ -139,6 +139,7 @@ void OnDeferredPasteTick();
 void OpenClipboardList();
 void CloseClipboardList(SessionId session);
 void SyncClipboardMouseHook(bool want);
+bool ClipboardModalOpen();
 
 // Shared keyboard handler for both TSF clipboard mode and standalone focus mode.
 bool HandleClipboardKey(SessionId session, uint32_t keycode, uint32_t modifiers,

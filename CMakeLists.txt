@@ -14,6 +14,15 @@ if(NOT MSVC)
     message(FATAL_ERROR "pime-win targets MSVC (cl.exe). Use build.bat / vcvars64.")
 endif()
 
+# Under UTF-8 consoles (chcp 65001 / pwsh) on Chinese Windows, CMake can decode
+# cl.exe's UTF-8 /showIncludes prefix as CP936 mojibake ("娉ㄦ剰: ..."), breaking
+# Ninja header dependency tracking and leaving stale .obj ABI layouts.
+if(CMAKE_GENERATOR MATCHES "Ninja" AND CMAKE_CL_SHOWINCLUDES_PREFIX MATCHES "娉ㄦ剰")
+    set(CMAKE_C_CL_SHOWINCLUDES_PREFIX "注意: 包含文件:  ")
+    set(CMAKE_CXX_CL_SHOWINCLUDES_PREFIX "注意: 包含文件:  ")
+    set(CMAKE_CL_SHOWINCLUDES_PREFIX "注意: 包含文件:  ")
+endif()
+
 # ---------------------------------------------------------------------------
 # Sources of the reused pieces: pime-core (native kernel), shared third_party
 # (WAMR + Lua 5.4) and the released scheme packages from pime-public-plugin.
@@ -144,7 +153,7 @@ target_compile_definitions(pime_engine PRIVATE
     UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
 target_compile_options(pime_engine PRIVATE /utf-8 /W4 /permissive-)
 target_link_libraries(pime_engine PRIVATE
-    pime_host ole32 user32 gdi32 shell32 shcore d2d1 dwrite windowscodecs
+    pime_host ole32 user32 gdi32 imm32 shell32 shcore d2d1 dwrite windowscodecs
     comdlg32 winhttp crypt32 runtimeobject)
 set_target_properties(pime_engine PROPERTIES
     OUTPUT_NAME "pime_engine"

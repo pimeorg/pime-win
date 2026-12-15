@@ -630,6 +630,51 @@ void TestCoreEngineEndToEnd() {
         pause_off["value"] = "0";
         engine.Clipboard(session, PIME_CLIPBOARD_COMMAND,
                          EncodeClipFields(pause_off, true));
+
+        // Edit URL entry into CSS color: stale url/url_title must clear and color must update
+        ClipFields add_edit_url;
+        add_edit_url["op"] = "add";
+        add_edit_url["id"] = "edit_url_1";
+        add_edit_url["kind"] = "text";
+        add_edit_url["sub"] = "url";
+        add_edit_url["text"] = ClipEscape(L"https://example.com/old");
+        add_edit_url["preview"] = ClipEscape(L"https://example.com/old");
+        add_edit_url["url"] = ClipEscape(L"https://example.com/old");
+        add_edit_url["url_title"] = ClipEscape(L"Old Title");
+        engine.Clipboard(session, PIME_CLIPBOARD_UPDATE,
+                         EncodeClipFields(add_edit_url, true));
+
+        ClipFields edit_color;
+        edit_color["op"] = "edit";
+        edit_color["id"] = "edit_url_1";
+        edit_color["text"] = ClipEscape(L"rgb(47, 107, 255)");
+        edit_color["preview"] = ClipEscape(L"rgb(47, 107, 255)");
+        edit_color["color"] = ClipEscape(L"#2F6BFF");
+        r = engine.Clipboard(session, PIME_CLIPBOARD_COMMAND,
+                             EncodeClipFields(edit_color, true));
+        r = engine.Clipboard(session, PIME_CLIPBOARD_SEARCH, "2f6bff");
+        r = engine.Clipboard(session, PIME_CLIPBOARD_SEARCH, "rgb(47");
+        s_cands = FindCandidates(r);
+        CHECK(s_cands.size() == 1 &&
+              DecodeClipFields(s_cands[0].label, &label_fields) &&
+              label_fields["id"] == "edit_url_1" &&
+              label_fields["sub"] == "color" &&
+              ClipUnescape(label_fields["color"]) == L"#2F6BFF" &&
+              label_fields["url"].empty() &&
+              label_fields["url_title"].empty());
+
+        // Clear unpinned removes all unpinned items across all tabs while keeping pinned
+        r = engine.Clipboard(session, PIME_CLIPBOARD_SEARCH, "");
+        ClipFields clear_unpinned;
+        clear_unpinned["op"] = "clear_unpinned";
+        r = engine.Clipboard(session, PIME_CLIPBOARD_COMMAND,
+                             EncodeClipFields(clear_unpinned, true));
+        r = engine.ClipboardAction(session, PIME_CLIPBOARD_FILTER, 0, 0);
+        s_cands = FindCandidates(r);
+        CHECK(s_cands.size() == 1 &&
+              DecodeClipFields(s_cands[0].label, &label_fields) &&
+              label_fields["id"] == "img_ocr_1");
+
         engine.Clipboard(session, PIME_CLIPBOARD_CLOSE, "");
     }
 

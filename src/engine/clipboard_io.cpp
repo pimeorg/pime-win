@@ -372,13 +372,43 @@ std::vector<uint8_t> DibToBmp(const std::vector<uint8_t>& dib) {
     if (header.biSize < sizeof(BITMAPINFOHEADER) || header.biSize > dib.size()) {
         return {};
     }
+    const uint64_t w = static_cast<uint64_t>(
+        header.biWidth < 0 ? -static_cast<int64_t>(header.biWidth)
+                           : static_cast<int64_t>(header.biWidth));
+    const uint64_t h = static_cast<uint64_t>(
+        header.biHeight < 0 ? -static_cast<int64_t>(header.biHeight)
+                            : static_cast<int64_t>(header.biHeight));
+    if (!w || !h || w > 32768 || h > 32768) return {};
+    const uint64_t stride = ((w * header.biBitCount + 31ull) / 32ull) * 4ull;
+    const uint64_t pixel_bytes = stride * h;
+
     uint32_t palette = 0;
     if (header.biBitCount <= 8) {
         palette = header.biClrUsed ? header.biClrUsed : (1u << header.biBitCount);
         palette *= 4;
-    } else if (header.biSize == sizeof(BITMAPINFOHEADER) &&
-               header.biCompression == BI_BITFIELDS) {
-        palette = 12;
+    } else {
+        if (header.biCompression == BI_BITFIELDS) {
+            if (header.biSize == sizeof(BITMAPINFOHEADER)) {
+                palette = 12;
+            } else if ((header.biSizeImage > 0 &&
+                        dib.size() == static_cast<size_t>(header.biSize) + 12 +
+                                          header.biSizeImage) ||
+                       (pixel_bytes > 0 &&
+                        dib.size() >= static_cast<size_t>(header.biSize) + 12 +
+                                          pixel_bytes &&
+                        dib.size() < static_cast<size_t>(header.biSize) + 12 +
+                                         pixel_bytes + 16)) {
+                // Several Win32 CF_DIBV5 producers append 3 DWORD masks after
+                // BITMAPV5HEADER even though masks already live inside the header.
+                palette = 12;
+            }
+        }
+        if (header.biClrUsed > 0 && header.biClrUsed <= 256 &&
+            static_cast<size_t>(header.biSize) + palette +
+                    static_cast<size_t>(header.biClrUsed) * 4 + pixel_bytes <=
+                dib.size()) {
+            palette += header.biClrUsed * 4;
+        }
     }
     const size_t offset = 14 + header.biSize + palette;
     if (header.biSize + palette > dib.size()) return {};
@@ -987,9 +1017,9 @@ void ClearClipAssets() {
     DeleteFileW(ClipboardIndexPath().c_str());
 }
 
-void SaveAssetIndex() {
-    std::lock_guard<std::mutex> lock(g_asset_mutex);
-    LoadAssetsLocked();
+namespace {
+
+void SaveAssetsLocked() {
     std::string text;
     for (const auto& entry : g_assets) {
         text += ToUtf8(entry.first);
@@ -1009,6 +1039,30 @@ void SaveAssetIndex() {
         MoveFileExW(temp.c_str(), path.c_str(),
                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
     }
+}
+
+}  // namespace
+
+void ClearUnpinnedClipAssets() {
+    std::lock_guard<std::mutex> lock(g_asset_mutex);
+    LoadAssetsLocked();
+    bool removed = false;
+    for (auto it = g_assets.begin(); it != g_assets.end();) {
+        if (!it->second.pinned) {
+            RemoveAssetFilesLocked(it->first);
+            it = g_assets.erase(it);
+            removed = true;
+        } else {
+            ++it;
+        }
+    }
+    if (removed) SaveAssetsLocked();
+}
+
+void SaveAssetIndex() {
+    std::lock_guard<std::mutex> lock(g_asset_mutex);
+    LoadAssetsLocked();
+    SaveAssetsLocked();
 }
 
 void RememberAsset(const std::wstring& id, uint64_t time_ms, uint64_t bytes,
@@ -1079,6 +1133,7 @@ void CollectClipAssets(uint32_t max_items, uint32_t retention_days) {
         RemoveAssetFilesLocked(id);
         g_assets.erase(id);
     }
+    if (!remove.empty()) SaveAssetsLocked();
 }
 
 void ClipboardCacheStats(uint32_t* entry_count, uint64_t* total_bytes) {
@@ -1188,17 +1243,29 @@ bool SnapshotClipboard(const CaptureOptions& options, ClipboardSnapshot* out,
         if (g_format_html && IsClipboardFormatAvailable(g_format_html)) {
             if (ReadGlobalBytes(GetClipboardData(g_format_html),
                                 &out->html_bytes)) {
-                out->kind = L"rich";
-                out->sub = L"html";
+                while (!out->html_bytes.empty() && out->html_bytes.back() == 0) {
+                    out->html_bytes.pop_back();
+                }
+                if (!out->html_bytes.empty()) {
+                    out->kind = L"rich";
+                    out->sub = L"html";
+                }
             }
         }
         if (g_format_rtf && IsClipboardFormatAvailable(g_format_rtf)) {
             if (ReadGlobalBytes(GetClipboardData(g_format_rtf),
                                 &out->rtf_bytes)) {
-                if (out->kind.empty() || out->kind == L"text") {
-                    out->kind = L"rich";
+                while (!out->rtf_bytes.empty() && out->rtf_bytes.back() == 0) {
+                    out->rtf_bytes.pop_back();
                 }
-                if (out->sub == L"plain" || out->sub.empty()) out->sub = L"rtf";
+                if (!out->rtf_bytes.empty()) {
+                    if (out->kind.empty() || out->kind == L"text") {
+                        out->kind = L"rich";
+                    }
+                    if (out->sub == L"plain" || out->sub.empty()) {
+                        out->sub = L"rtf";
+                    }
+                }
             }
         }
         if (out->kind.empty() && !out->text.empty()) out->kind = L"text";
@@ -1808,8 +1875,14 @@ bool WriteClipboardEntry(const ClipMeta& meta, bool plain_text) {
         if (!text.empty()) wrote = SetClipboardText(text) || wrote;
     } else {
         wrote = SetClipboardText(text);
-        if (!html.empty()) SetClipboardBytes(g_format_html, html);
-        if (!rtf.empty()) SetClipboardBytes(g_format_rtf, rtf);
+        if (!html.empty()) {
+            while (!html.empty() && html.back() == 0) html.pop_back();
+            if (!html.empty()) SetClipboardBytes(g_format_html, html, 1);
+        }
+        if (!rtf.empty()) {
+            while (!rtf.empty() && rtf.back() == 0) rtf.pop_back();
+            if (!rtf.empty()) SetClipboardBytes(g_format_rtf, rtf, 1);
+        }
     }
     CloseClipboard();
     return wrote;
@@ -1828,14 +1901,25 @@ bool SendPasteKey() {
     };
 
     // Release any held modifiers so Shift+Paste, Ctrl+Click, or hotkey
-    // invocation never synthesizes a wrong chord or gets stuck.
-    const WORD release_vks[] = {VK_LSHIFT,   VK_RSHIFT,   VK_SHIFT,
-                                VK_LMENU,    VK_RMENU,    VK_MENU,
-                                VK_LWIN,     VK_RWIN,     VK_LCONTROL,
-                                VK_RCONTROL, VK_CONTROL};
-    for (WORD vk : release_vks) {
-        if ((GetAsyncKeyState(vk) & 0x8000) != 0) {
-            push_key(vk, KEYEVENTF_KEYUP);
+    // invocation never synthesizes a wrong chord or gets stuck. Right-Ctrl,
+    // Right-Alt (AltGr), and Win keys require KEYEVENTF_EXTENDEDKEY.
+    struct ModKey {
+        WORD vk;
+        DWORD ext;
+    };
+    const ModKey release_vks[] = {
+        {VK_LSHIFT, 0},
+        {VK_RSHIFT, 0},
+        {VK_LMENU, 0},
+        {VK_RMENU, KEYEVENTF_EXTENDEDKEY},
+        {VK_LWIN, KEYEVENTF_EXTENDEDKEY},
+        {VK_RWIN, KEYEVENTF_EXTENDEDKEY},
+        {VK_LCONTROL, 0},
+        {VK_RCONTROL, KEYEVENTF_EXTENDEDKEY},
+    };
+    for (const ModKey& mod : release_vks) {
+        if ((GetAsyncKeyState(mod.vk) & 0x8000) != 0) {
+            push_key(mod.vk, KEYEVENTF_KEYUP | mod.ext);
         }
     }
 

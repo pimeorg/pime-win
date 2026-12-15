@@ -1,6 +1,7 @@
 #include "ui/candidate_window.h"
 
 #include <d2d1helper.h>
+#include <imm.h>
 #include <shellapi.h>
 #include <shellscalingapi.h>
 #include <windowsx.h>
@@ -534,6 +535,10 @@ bool CandidateWindow::Create(Delegate* delegate) {
         return false;
     }
     SetWindowLongPtrW(hwnd_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+    // Disable IMM32/TSF input context on the layered candidate/clipboard popup
+    // so standalone clipboard mode never activates pime_tsf.dll (or another IME)
+    // on PimeCandidateWindow and hijacks ASCII search keys.
+    ImmAssociateContext(hwnd_, nullptr);
     DragAcceptFiles(hwnd_, TRUE);
     dpi_ = SystemDpiForWindow(hwnd_);
     return true;
@@ -2695,6 +2700,9 @@ LRESULT CandidateWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wparam,
             }
             break;
         }
+        case WM_SYSCHAR:
+            if (standalone_focus_ && visible_ && clipboard_) return 0;
+            break;
         case WM_CHAR: {
             if (standalone_focus_ && visible_ && clipboard_ && delegate_) {
                 const wchar_t ch = static_cast<wchar_t>(wparam);

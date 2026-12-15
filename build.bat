@@ -1,5 +1,6 @@
 @echo off
 setlocal
+chcp 65001 >nul
 
 rem Builds pime-win with MSVC + Ninja and stages everything into build\dist.
 rem Set VCVARS to override the Visual Studio environment script.

@@ -121,6 +121,7 @@ void LoadAssetIndex();
 void ReloadAssetIndex();
 void SaveAssetIndex();
 void ClearClipAssets();
+void ClearUnpinnedClipAssets();
 void RememberAsset(const std::wstring& id, uint64_t time_ms, uint64_t bytes,
                    bool pinned);
 void SetAssetPinned(const std::wstring& id, bool pinned);
