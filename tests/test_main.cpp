@@ -368,6 +368,52 @@ void TestCoreEngineEndToEnd() {
     r = PressVKey(engine, session, VK_SPACE);
     CHECK(FindCommit(r) == "\xE7\xBB\xBF\xE8\x89\xB2");
 
+    // 4e. Real-world Pinyin typo correction E2E (hard, soft, tail-merge,
+    //     cross-boundary, English-prefix yield, fallback preservation, and DP)
+    r = TypeAscii(engine, session, "beijign");
+    CHECK(r.handled);
+    {
+        const auto cands = FindCandidates(r);
+        CHECK(!cands.empty() && cands[0].text == "\xE5\x8C\x97\xE4\xBA\xAC");
+        // Verify "纠错" badge is rendered on the top corrected candidate
+        CHECK(cands[0].comment == "\xE7\xBA\xA0\xE9\x94\x99");
+    }
+    r = PressVKey(engine, session, VK_SPACE);
+    CHECK(FindCommit(r) == "\xE5\x8C\x97\xE4\xBA\xAC");
+
+    r = TypeAscii(engine, session, "zhonggou");
+    CHECK(r.handled);
+    {
+        const auto cands = FindCandidates(r);
+        CHECK(cands.size() >= 2 && cands[0].text == "\xE4\xB8\xAD\xE5\x9B\xBD");
+        bool has_literal_fallback = false;
+        for (const auto& c : cands) {
+            if (c.text == "\xE9\x87\x8D\xE9\x92\xA9") has_literal_fallback = true;
+        }
+        CHECK(has_literal_fallback);
+    }
+    r = PressVKey(engine, session, VK_SPACE);
+    CHECK(FindCommit(r) == "\xE4\xB8\xAD\xE5\x9B\xBD");
+
+    TypeAscii(engine, session, "nihap");
+    r = PressVKey(engine, session, VK_SPACE);
+    CHECK(FindCommit(r) == "\xE4\xBD\xA0\xE5\xA5\xBD");
+
+    TypeAscii(engine, session, "zemneyang");
+    r = PressVKey(engine, session, VK_SPACE);
+    CHECK(FindCommit(r) == "\xE6\x80\x8E\xE4\xB9\x88\xE6\xA0\xB7");
+
+    TypeAscii(engine, session, "wishi");
+    r = PressVKey(engine, session, VK_SPACE);
+    CHECK(FindCommit(r) == "\xE6\x88\x91\xE6\x98\xAF");
+
+    TypeAscii(engine, session, "nanguo");
+    r = PressVKey(engine, session, VK_SPACE);
+    CHECK(FindCommit(r) == "\xE9\x9A\xBE\xE8\xBF\x87");
+
+    TypeAscii(engine, session, "hello");
+    r = PressVKey(engine, session, VK_SPACE);
+    CHECK(FindCommit(r) == "hello");
     // 5. User dictionary CRUD
     UserDictReply reply;
     engine.UserDictSet({{"pimetest", "\xE6\xB5\x8B\xE8\xAF\x95\xE8\xAF\x8D", 500}},
