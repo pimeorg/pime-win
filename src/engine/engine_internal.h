@@ -131,6 +131,8 @@ KeyResult SendClipboardCommand(SessionId session, const ClipFields& fields);
 void RunClipboardCommand(SessionId session, const ClipFields& fields,
                          bool preserve_selection = true);
 LRESULT CALLBACK CopyChordProc(int code, WPARAM wparam, LPARAM lparam);
+void NoteShiftedKey();
+bool ShiftTapUsedAsChord();
 void OnClipboardUpdate();
 void OnClipboardCaptureTick();
 void OnDeferredPasteTick();

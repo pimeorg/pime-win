@@ -527,17 +527,99 @@ void StopClipboardWorker() {
     g_worker_running = false;
 }
 
+namespace {
+
+std::atomic<bool> g_ll_shift_down{false};
+std::atomic<bool> g_ll_shift_chord{false};
+std::atomic<bool> g_ll_last_shift_up_chord{false};
+std::atomic<uint64_t> g_ll_last_shift_up_tick{0};
+std::atomic<uint64_t> g_ll_last_chord_tick{0};
+
+bool OtherModifierOrMouseDown(bool check_mouse_history) {
+    const SHORT mouse_mask = check_mouse_history ? static_cast<SHORT>(0x8001)
+                                                 : static_cast<SHORT>(0x8000);
+    return (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0 ||
+           (GetAsyncKeyState(VK_MENU) & 0x8000) != 0 ||
+           (GetAsyncKeyState(VK_LWIN) & 0x8000) != 0 ||
+           (GetAsyncKeyState(VK_RWIN) & 0x8000) != 0 ||
+           (GetAsyncKeyState(VK_LBUTTON) & mouse_mask) != 0 ||
+           (GetAsyncKeyState(VK_RBUTTON) & mouse_mask) != 0 ||
+           (GetAsyncKeyState(VK_MBUTTON) & mouse_mask) != 0;
+}
+
+}  // namespace
+
+void NoteShiftedKey() {
+    g_ll_shift_chord.store(true, std::memory_order_relaxed);
+    g_ll_last_chord_tick.store(GetTickCount64(), std::memory_order_relaxed);
+}
+
+bool ShiftTapUsedAsChord() {
+    const uint64_t now = GetTickCount64();
+    const uint64_t chord_tick =
+        g_ll_last_chord_tick.load(std::memory_order_relaxed);
+    if (chord_tick != 0 && now - chord_tick <= 600) {
+        return true;
+    }
+    if (g_ll_shift_down.load(std::memory_order_relaxed)) {
+        return g_ll_shift_chord.load(std::memory_order_relaxed) ||
+               OtherModifierOrMouseDown(true);
+    }
+    const uint64_t up_tick =
+        g_ll_last_shift_up_tick.load(std::memory_order_relaxed);
+    if (up_tick != 0 && now - up_tick <= 1000) {
+        return g_ll_last_shift_up_chord.load(std::memory_order_relaxed);
+    }
+    return false;
+}
+
 // Double Ctrl+C pin gesture + low-level hotkey fallback when RegisterHotKey
-// is blocked by Explorer (Win+V) or another app (ERROR_HOTKEY_ALREADY_REGISTERED).
+// is blocked by Explorer (Win+V) or another app (ERROR_HOTKEY_ALREADY_REGISTERED),
+// plus physical Shift-chord tracking so Shift combos never trigger mode toggle.
 LRESULT CALLBACK CopyChordProc(int code, WPARAM wparam, LPARAM lparam) {
     static bool s_c_down = false;
     static bool s_hotkey_down = false;
+    static DWORD s_shift_vk = 0;
     if (code == HC_ACTION && lparam) {
         const auto* info = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lparam);
         const bool is_down = (wparam == WM_KEYDOWN || wparam == WM_SYSKEYDOWN);
         const bool is_up = (wparam == WM_KEYUP || wparam == WM_SYSKEYUP);
         const bool injected = (info->flags & LLKHF_INJECTED) != 0;
 
+        if (!injected) {
+            const bool is_shift = info->vkCode == VK_LSHIFT ||
+                                  info->vkCode == VK_RSHIFT ||
+                                  info->vkCode == VK_SHIFT;
+            if (is_shift) {
+                if (is_down) {
+                    if (!g_ll_shift_down.load(std::memory_order_relaxed)) {
+                        s_shift_vk = info->vkCode;
+                        g_ll_shift_down.store(true, std::memory_order_relaxed);
+                        // Clear sticky LSB on mouse buttons and record if any
+                        // modifier or mouse button is already held.
+                        const bool held = OtherModifierOrMouseDown(false);
+                        g_ll_shift_chord.store(held, std::memory_order_relaxed);
+                    } else if (s_shift_vk != 0 && info->vkCode != s_shift_vk) {
+                        NoteShiftedKey();
+                    }
+                } else if (is_up) {
+                    const bool chord =
+                        g_ll_shift_chord.load(std::memory_order_relaxed) ||
+                        OtherModifierOrMouseDown(true);
+                    g_ll_last_shift_up_chord.store(chord,
+                                                   std::memory_order_relaxed);
+                    g_ll_last_shift_up_tick.store(GetTickCount64(),
+                                                  std::memory_order_relaxed);
+                    g_ll_shift_down.store(false, std::memory_order_relaxed);
+                    g_ll_shift_chord.store(false, std::memory_order_relaxed);
+                    s_shift_vk = 0;
+                }
+            } else if (is_down &&
+                       (g_ll_shift_down.load(std::memory_order_relaxed) ||
+                        (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0)) {
+                NoteShiftedKey();
+            }
+        }
         if (info->vkCode == 'C' && is_up) s_c_down = false;
         if (info->vkCode == g_hotkey_vk && is_up && s_hotkey_down) {
             s_hotkey_down = false;

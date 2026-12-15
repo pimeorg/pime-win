@@ -644,6 +644,9 @@ std::vector<UiCommand> ChangeMode(SessionId session, bool chinese,
             SaveAppMode(ToWide(ui.app), chinese);
         }
     }
+    WriteLog(LogLevel::Info, "mode",
+             "session=" + std::to_string(session) +
+                 " chinese=" + std::to_string(chinese ? 1 : 0));
     if (!chinese) CoreEngine::Instance().Reset(session);
     PushModeChanged(session, chinese);
     PushInputState(session);
@@ -1006,26 +1009,22 @@ void DrainSessions() {
 }
 
 void SyncCopyHook() {
-    const ClipboardPolicy policy = CurrentPolicy();
-    const bool want = policy.enabled &&
-                      (policy.double_copy == "pin" ||
-                       ClipboardHotkeyNeedsHookFallback());
-    if (want && !g_copy_hook) {
+    // Always keep the low-level keyboard hook active: in addition to clipboard
+    // hotkey fallback and double-Ctrl+C pin, it tracks physical Shift chords so
+    // Shift+combo shortcuts never trigger a Chinese/English toggle on release.
+    if (!g_copy_hook) {
         g_copy_hook = SetWindowsHookExW(WH_KEYBOARD_LL, CopyChordProc,
                                         GetModuleHandleW(nullptr), 0);
         if (g_copy_hook) {
             WriteLog(LogLevel::Info, "engine",
                      ClipboardHotkeyNeedsHookFallback()
-                         ? "keyboard hook active (hotkey fallback)"
-                         : "keyboard hook active (double-copy)");
+                         ? "keyboard hook active (hotkey fallback + shift guard)"
+                         : "keyboard hook active (shift guard)");
         } else {
             WriteLog(LogLevel::Warn, "engine",
                      "keyboard hook failed err=" +
                          std::to_string(GetLastError()));
         }
-    } else if (!want && g_copy_hook) {
-        UnhookWindowsHookEx(g_copy_hook);
-        g_copy_hook = nullptr;
     }
 }
 
@@ -1261,6 +1260,10 @@ void HandleMessage(Client* client, const Message& request) {
                     // Shift tap: the shell reports only the mechanical fact
                     // that another key was pressed while Shift was held; the
                     // gesture decision lives here.
+                    if (event.keycode != VK_SHIFT &&
+                        (event.modifiers & 1) != 0) {
+                        NoteShiftedKey();
+                    }
                     if (event.keycode == VK_SHIFT &&
                         event.action == PIME_KEY_UP) {
                         const bool plain = (event.modifiers & ~1u) == 0;
@@ -1270,8 +1273,11 @@ void HandleMessage(Client* client, const Message& request) {
                             toggle_key == 0 ||
                             (toggle_key == 1 && !right_shift) ||
                             (toggle_key == 2 && right_shift);
-                        if (plain && !(request.flags & kKeyFlagShiftUsed) &&
-                            key_allowed && !ui.url_mode) {
+                        const bool chord_used =
+                            (request.flags & kKeyFlagShiftUsed) != 0 ||
+                            ShiftTapUsedAsChord();
+                        if (plain && !chord_used && key_allowed &&
+                            !ui.url_mode) {
                             toggle_mode = true;
                             toggle_target = !ui.chinese;
                         }
@@ -1931,7 +1937,6 @@ void RunServer() {
     }
     StartClipboardWorker();
     ApplyClipboardHotkey();
-    SyncCopyHook();
     g_clipboard_session = CoreEngine::Instance().OpenSession(
         g_wake, L"pime-clipboard", 0, 0, 0);
 
@@ -1945,6 +1950,9 @@ void RunServer() {
              g_window.Create(&g_ui_delegate) ? "candidate window created"
                                              : "candidate window create failed");
 
+    // Install the low-level keyboard hook right before entering the message
+    // loop so slow Direct2D window creation cannot trigger LowLevelHooksTimeout.
+    SyncCopyHook();
     CloseHandle(CreateThread(nullptr, 0, ServeThread, nullptr, 0, nullptr));
     WriteLog(LogLevel::Info, "engine", "serving " + ToUtf8(EnginePipeName()));
 
