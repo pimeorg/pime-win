@@ -365,7 +365,6 @@ inline HANDLE ThreadPipeEvent() {
         }
     };
     thread_local CachedEvent cached;
-    if (cached.handle) ResetEvent(cached.handle);
     return cached.handle;
 }
 

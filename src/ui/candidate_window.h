@@ -156,13 +156,28 @@ private:
         int index = 0;  // absolute index in the clipboard panel
         float label_width = 0.0f;
         float text_width = 0.0f;
-        float bold_text_width = 0.0f;
         float comment_width = 0.0f;
         Microsoft::WRL::ComPtr<IDWriteTextLayout> label_layout;
         Microsoft::WRL::ComPtr<IDWriteTextLayout> text_layout;
-        Microsoft::WRL::ComPtr<IDWriteTextLayout> bold_text_layout;
         Microsoft::WRL::ComPtr<IDWriteTextLayout> comment_layout;
     };
+    struct LayoutCacheKey {
+        IDWriteTextFormat* format = nullptr;
+        int32_t w_q = 0;
+        int32_t h_q = 0;
+        std::wstring text;
+        bool operator==(const LayoutCacheKey& o) const {
+            return format == o.format && w_q == o.w_q && h_q == o.h_q &&
+                   text == o.text;
+        }
+    };
+    struct LayoutCacheEntry {
+        Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
+        float width = 0.0f;
+    };
+    Microsoft::WRL::ComPtr<IDWriteTextLayout> CachedLayout(
+        IDWriteTextFormat* format, const std::wstring& text, float max_w,
+        float max_h, float* out_width = nullptr);
     struct HitBox {
         D2D1_RECT_F rect{};
         int kind = -100;
@@ -176,6 +191,8 @@ private:
     bool url_ = false;
     bool clipboard_ = false;
     bool standalone_focus_ = false;
+    bool focusable_applied_ = false;
+    bool focusable_mode_ = false;
     bool digit_search_mode_ = false;
     bool user_dragged_ = false;
     bool dragging_window_ = false;
@@ -244,6 +261,10 @@ private:
     Microsoft::WRL::ComPtr<IDWriteTextFormat> clip_tab_format_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> preview_body_format_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> meta_format_;
+    Microsoft::WRL::ComPtr<IDWriteTextLayout> digit_label_layouts_h_[9];
+    Microsoft::WRL::ComPtr<IDWriteTextLayout> digit_label_layouts_v_[9];
+    float digit_label_widths_[9] = {};
+    std::vector<std::pair<LayoutCacheKey, LayoutCacheEntry>> layout_cache_;
 
     // CPU-decoded WIC bitmaps (LRU capped) + target-bound D2D bitmaps cleared
     // whenever `target_` is recreated so EndDraw never fails across domains.
@@ -256,6 +277,10 @@ private:
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> hi_brush_;
     Microsoft::WRL::ComPtr<ID2D1StrokeStyle> round_stroke_;
     HDC memory_dc_ = nullptr;
+    HDC bound_dc_ = nullptr;
+    UINT bound_w_ = 0;
+    UINT bound_h_ = 0;
+    UINT bound_dpi_ = 0;
     HBITMAP dib_ = nullptr;
     HGDIOBJ old_bitmap_ = nullptr;
     void* dib_bits_ = nullptr;

@@ -169,33 +169,27 @@ D2D1_COLOR_F ParseHexColor(const std::wstring& hex) {
 
 std::wstring FormatRelativeTime(uint64_t ms) {
     if (!ms) return {};
-    SYSTEMTIME then{}, now{};
-    FILETIME ft{};
-    ULARGE_INTEGER value{};
-    value.QuadPart = ms * 10000ull + 116444736000000000ull;
-    ft.dwLowDateTime = value.LowPart;
-    ft.dwHighDateTime = value.HighPart;
-    FileTimeToSystemTime(&ft, &then);
-    FILETIME local_ft{};
-    FileTimeToLocalFileTime(&ft, &local_ft);
-    FileTimeToSystemTime(&local_ft, &then);
-    GetLocalTime(&now);
-    FILETIME a{}, b{};
-    SystemTimeToFileTime(&then, &a);
-    SystemTimeToFileTime(&now, &b);
-    ULARGE_INTEGER ua{}, ub{};
-    ua.LowPart = a.dwLowDateTime;
-    ua.HighPart = a.dwHighDateTime;
-    ub.LowPart = b.dwLowDateTime;
-    ub.HighPart = b.dwHighDateTime;
+    const uint64_t then_ticks = ms * 10000ull + 116444736000000000ull;
+    FILETIME now_ft{};
+    GetSystemTimeAsFileTime(&now_ft);
+    ULARGE_INTEGER now_u{};
+    now_u.LowPart = now_ft.dwLowDateTime;
+    now_u.HighPart = now_ft.dwHighDateTime;
     const int64_t seconds =
-        ub.QuadPart > ua.QuadPart
-            ? static_cast<int64_t>((ub.QuadPart - ua.QuadPart) / 10000000ull)
+        now_u.QuadPart > then_ticks
+            ? static_cast<int64_t>((now_u.QuadPart - then_ticks) / 10000000ull)
             : 0;
     if (seconds < 60) return L"刚刚";
     if (seconds < 3600) return std::to_wstring(seconds / 60) + L" 分钟前";
     if (seconds < 86400) return std::to_wstring(seconds / 3600) + L" 小时前";
     if (seconds < 172800) return L"昨天";
+    ULARGE_INTEGER then_u{};
+    then_u.QuadPart = then_ticks;
+    FILETIME ft{then_u.LowPart, then_u.HighPart};
+    FILETIME local_ft{};
+    SYSTEMTIME then{};
+    FileTimeToLocalFileTime(&ft, &local_ft);
+    FileTimeToSystemTime(&local_ft, &then);
     return std::to_wstring(then.wMonth) + L"月" + std::to_wstring(then.wDay) +
            L"日";
 }
@@ -554,6 +548,12 @@ void CandidateWindow::Destroy() {
         hwnd_ = nullptr;
     }
     items_.clear();
+    layout_cache_.clear();
+    for (int i = 0; i < 9; ++i) {
+        digit_label_layouts_h_[i].Reset();
+        digit_label_layouts_v_[i].Reset();
+        digit_label_widths_[i] = 0.0f;
+    }
     thumbnails_.clear();
     wic_cache_.clear();
     wic_lru_.clear();
@@ -561,6 +561,8 @@ void CandidateWindow::Destroy() {
     hi_brush_.Reset();
     round_stroke_.Reset();
     target_.Reset();
+    bound_dc_ = nullptr;
+    bound_w_ = bound_h_ = bound_dpi_ = 0;
     if (old_bitmap_ && memory_dc_) SelectObject(memory_dc_, old_bitmap_);
     old_bitmap_ = nullptr;
     if (dib_) {
@@ -623,6 +625,7 @@ void ForcePopupForeground(HWND hwnd) {
 
 void CandidateWindow::SetFocusableMode(bool focusable) {
     if (!hwnd_) return;
+    if (focusable_applied_ && focusable_mode_ == focusable) return;
     LONG_PTR ex = GetWindowLongPtrW(hwnd_, GWL_EXSTYLE);
     const bool currently_noactivate = (ex & WS_EX_NOACTIVATE) != 0;
     bool changed = false;
@@ -634,6 +637,8 @@ void CandidateWindow::SetFocusableMode(bool focusable) {
         SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE);
         changed = true;
     }
+    focusable_applied_ = true;
+    focusable_mode_ = focusable;
     if (changed) {
         SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
                      SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
@@ -668,8 +673,58 @@ void CandidateWindow::SetStyle(bool vertical, uint32_t font_dip) {
     }
 }
 
+ComPtr<IDWriteTextLayout> CandidateWindow::CachedLayout(
+    IDWriteTextFormat* format, const std::wstring& text, float max_w,
+    float max_h, float* out_width) {
+    if (!dwrite_ || !format || text.empty() || max_w <= 0.0f || max_h <= 0.0f) {
+        if (out_width) *out_width = 0.0f;
+        return nullptr;
+    }
+    LayoutCacheKey key;
+    key.format = format;
+    key.w_q = static_cast<int32_t>(std::lround(max_w * 4.0f));
+    key.h_q = static_cast<int32_t>(std::lround(max_h * 4.0f));
+    key.text = text;
+    for (size_t i = 0; i < layout_cache_.size(); ++i) {
+        if (layout_cache_[i].first == key) {
+            if (out_width) *out_width = layout_cache_[i].second.width;
+            return layout_cache_[i].second.layout;
+        }
+    }
+    ComPtr<IDWriteTextLayout> layout;
+    const float q_w = static_cast<float>(key.w_q) * 0.25f;
+    const float q_h = static_cast<float>(key.h_q) * 0.25f;
+    if (FAILED(dwrite_->CreateTextLayout(
+            text.c_str(), static_cast<UINT32>(text.size()), format, q_w, q_h,
+            &layout))) {
+        if (out_width) *out_width = 0.0f;
+        return nullptr;
+    }
+    float width = 0.0f;
+    DWRITE_TEXT_METRICS m{};
+    if (SUCCEEDED(layout->GetMetrics(&m))) {
+        width = m.widthIncludingTrailingWhitespace;
+    }
+    if (layout_cache_.size() >= 256) {
+        layout_cache_.erase(layout_cache_.begin(),
+                            layout_cache_.begin() + 64);
+    }
+    LayoutCacheEntry entry;
+    entry.layout = layout;
+    entry.width = width;
+    layout_cache_.emplace_back(std::move(key), std::move(entry));
+    if (out_width) *out_width = width;
+    return layout;
+}
+
 void CandidateWindow::CreateFormats() {
     if (!dwrite_) return;
+    layout_cache_.clear();
+    for (int i = 0; i < 9; ++i) {
+        digit_label_layouts_h_[i].Reset();
+        digit_label_layouts_v_[i].Reset();
+        digit_label_widths_[i] = 0.0f;
+    }
     auto attach_ellipsis = [&](IDWriteTextFormat* fmt) {
         if (!fmt) return;
         DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
@@ -706,6 +761,7 @@ void CandidateWindow::CreateFormats() {
     if (clip_format_) {
         clip_format_->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
         clip_format_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        attach_ellipsis(clip_format_.Get());
     }
     clip_search_format_ = MakeFormat(dwrite_.Get(), L"Microsoft YaHei UI",
                                      11.5f, DWRITE_TEXT_ALIGNMENT_LEADING);
@@ -725,6 +781,35 @@ void CandidateWindow::CreateFormats() {
                               DWRITE_TEXT_ALIGNMENT_LEADING);
     attach_ellipsis(meta_format_.Get());
     row_height_ = std::max(34.0f, std::ceil(size * 1.9f));
+
+    if (label_format_) {
+        const float h_box = row_height_ - 4.0f;
+        const float v_box = row_height_ - 2.0f;
+        for (int i = 0; i < 9; ++i) {
+            const wchar_t ch[2] = {static_cast<wchar_t>(L'1' + i), L'\0'};
+            if (SUCCEEDED(dwrite_->CreateTextLayout(
+                    ch, 1, label_format_.Get(), 512.0f, h_box,
+                    &digit_label_layouts_h_[i]))) {
+                DWRITE_TEXT_METRICS m{};
+                if (SUCCEEDED(digit_label_layouts_h_[i]->GetMetrics(&m))) {
+                    digit_label_widths_[i] =
+                        std::max(10.0f, m.widthIncludingTrailingWhitespace);
+                    digit_label_layouts_h_[i]->SetMaxWidth(
+                        digit_label_widths_[i]);
+                }
+            }
+            if (SUCCEEDED(dwrite_->CreateTextLayout(
+                    ch, 1, label_format_.Get(),
+                    digit_label_widths_[i] > 0.0f ? digit_label_widths_[i]
+                                                  : 512.0f,
+                    v_box, &digit_label_layouts_v_[i]))) {
+                if (digit_label_widths_[i] > 0.0f) {
+                    digit_label_layouts_v_[i]->SetMaxWidth(
+                        digit_label_widths_[i]);
+                }
+            }
+        }
+    }
 }
 
 void CandidateWindow::ShowCandidates(const std::vector<CandidateItem>& items,
@@ -1103,74 +1188,65 @@ void CandidateWindow::LayoutCandidates() {
     const float row = row_height_;
     const float box_h = vertical_ && !url_ ? (row - 2.0f) : (row - 4.0f);
 
-    auto make_box = [&](const CandidateItem& item) -> std::pair<ItemBox, float> {
+    auto make_box = [&](const CandidateItem& item,
+                        int idx) -> std::pair<ItemBox, float> {
         ItemBox box;
         box.item = item;
         if (!item.label.empty() && label_format_) {
-            if (SUCCEEDED(dwrite_->CreateTextLayout(
-                    item.label.c_str(), static_cast<UINT32>(item.label.size()),
-                    label_format_.Get(), 512.0f, box_h, &box.label_layout))) {
+            if (!url_ && item.label.size() == 1 && item.label[0] >= L'1' &&
+                item.label[0] <= L'9') {
+                const int d = item.label[0] - L'1';
+                box.label_layout = (vertical_ && !url_)
+                                       ? digit_label_layouts_v_[d]
+                                       : digit_label_layouts_h_[d];
+                box.label_width = digit_label_widths_[d];
+            } else if (SUCCEEDED(dwrite_->CreateTextLayout(
+                           item.label.c_str(),
+                           static_cast<UINT32>(item.label.size()),
+                           label_format_.Get(), 512.0f, box_h,
+                           &box.label_layout))) {
                 DWRITE_TEXT_METRICS m{};
                 if (SUCCEEDED(box.label_layout->GetMetrics(&m))) {
                     box.label_width =
                         url_ ? m.widthIncludingTrailingWhitespace
-                             : std::max(10.0f, m.widthIncludingTrailingWhitespace);
+                             : std::max(10.0f,
+                                        m.widthIncludingTrailingWhitespace);
                     box.label_layout->SetMaxWidth(box.label_width);
                 }
             }
         }
         if (!item.text.empty() && text_format_) {
-            if (SUCCEEDED(dwrite_->CreateTextLayout(
-                    item.text.c_str(), static_cast<UINT32>(item.text.size()),
-                    text_format_.Get(), 2048.0f, box_h, &box.text_layout))) {
-                DWRITE_TEXT_METRICS m{};
-                if (SUCCEEDED(box.text_layout->GetMetrics(&m))) {
-                    box.text_width = m.widthIncludingTrailingWhitespace;
-                }
-            }
-            if (text_bold_format_ &&
-                SUCCEEDED(dwrite_->CreateTextLayout(
-                    item.text.c_str(), static_cast<UINT32>(item.text.size()),
-                    text_bold_format_.Get(), 2048.0f, box_h,
-                    &box.bold_text_layout))) {
-                DWRITE_TEXT_METRICS m{};
-                if (SUCCEEDED(box.bold_text_layout->GetMetrics(&m))) {
-                    box.bold_text_width = m.widthIncludingTrailingWhitespace;
-                }
-            }
+            IDWriteTextFormat* tf =
+                (idx == selected_ && text_bold_format_)
+                    ? text_bold_format_.Get()
+                    : text_format_.Get();
+            box.text_layout =
+                CachedLayout(tf, item.text, 2048.0f, box_h, &box.text_width);
         }
         if (!item.comment.empty() && comment_format_) {
-            if (SUCCEEDED(dwrite_->CreateTextLayout(
-                    item.comment.c_str(),
-                    static_cast<UINT32>(item.comment.size()),
-                    comment_format_.Get(), 1024.0f, box_h,
-                    &box.comment_layout))) {
-                DWRITE_TEXT_METRICS m{};
-                if (SUCCEEDED(box.comment_layout->GetMetrics(&m))) {
-                    box.comment_width = m.widthIncludingTrailingWhitespace;
-                }
-            }
+            box.comment_layout =
+                CachedLayout(comment_format_.Get(), item.comment, 1024.0f,
+                             box_h, &box.comment_width);
         }
         const float lw =
-            item.label.empty() ? 0.0f : (url_ ? (box.label_width + 14.0f) : box.label_width);
-        const float tw = std::max(box.text_width, box.bold_text_width);
+            item.label.empty()
+                ? 0.0f
+                : (url_ ? (box.label_width + 14.0f) : box.label_width);
         float width = 8.0f + lw +
                       (item.label.empty() ? 0.0f : (url_ ? 8.0f : 5.0f)) +
-                      tw + 8.0f;
+                      box.text_width + 8.0f;
         if (!item.comment.empty()) width += 6.0f + box.comment_width;
         return {std::move(box), width};
     };
 
     if (vertical_ && !url_) {
         float widest = kMinVerticalWidth;
-        std::vector<float> widths;
-        widths.reserve(raw_items_.size());
         for (const auto& item : raw_items_) {
-            auto [box, w] = make_box(item);
+            const int idx = static_cast<int>(items_.size());
+            auto [box, w] = make_box(item, idx);
             widest = std::max(widest, w);
-            box.index = static_cast<int>(items_.size());
+            box.index = idx;
             items_.push_back(std::move(box));
-            widths.push_back(w);
         }
         const bool footer = has_prev_ || has_next_;
         const float footer_height = footer ? std::max(26.0f, row * 0.72f) : 0.0f;
@@ -1206,9 +1282,10 @@ void CandidateWindow::LayoutCandidates() {
         const float bottom = top + row + 4.0f;
         float x = kShadowMargin + 8.0f;
         for (const auto& item : raw_items_) {
-            auto [box, width] = make_box(item);
+            const int idx = static_cast<int>(items_.size());
+            auto [box, width] = make_box(item, idx);
             box.rect = D2D1::RectF(x, top + 4.0f, x + width, bottom - 4.0f);
-            box.index = static_cast<int>(items_.size());
+            box.index = idx;
             items_.push_back(std::move(box));
             x += width + kItemGap;
         }
@@ -1296,7 +1373,9 @@ void CandidateWindow::ShowAt(const RECT& caret) {
     origin_x_ = static_cast<int>(std::lround(x));
     origin_y_ = static_cast<int>(std::lround(y));
     Paint();
-    ShowWindow(hwnd_, standalone_focus_ ? SW_SHOW : SW_SHOWNOACTIVATE);
+    if (!visible_ || standalone_focus_) {
+        ShowWindow(hwnd_, standalone_focus_ ? SW_SHOW : SW_SHOWNOACTIVATE);
+    }
     visible_ = true;
 }
 
@@ -1331,8 +1410,10 @@ bool CandidateWindow::EnsureTargets(float width_dip, float height_dip) {
     active_height_ = req_h;
 
     if (!target_) {
+        // Software rasterizer writes directly into the GDI DIBSection in CPU
+        // cache without D3D11 command-queue flushes or PCIe GPU->CPU readbacks.
         D2D1_RENDER_TARGET_PROPERTIES properties = D2D1::RenderTargetProperties(
-            D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            D2D1_RENDER_TARGET_TYPE_SOFTWARE,
             D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
                               D2D1_ALPHA_MODE_PREMULTIPLIED),
             static_cast<float>(dpi_), static_cast<float>(dpi_),
@@ -1346,8 +1427,13 @@ bool CandidateWindow::EnsureTargets(float width_dip, float height_dip) {
         brush_.Reset();
         hi_brush_.Reset();
         thumbnails_.clear();
-    } else {
+        bound_dc_ = nullptr;
+        bound_w_ = bound_h_ = 0;
+        bound_dpi_ = dpi_;
+    } else if (bound_dpi_ != dpi_) {
         target_->SetDpi(static_cast<float>(dpi_), static_cast<float>(dpi_));
+        bound_dpi_ = dpi_;
+        bound_dc_ = nullptr;
     }
 
     if (!memory_dc_ || !dib_ || req_w > cap_width_ || req_h > cap_height_) {
@@ -1368,6 +1454,7 @@ bool CandidateWindow::EnsureTargets(float width_dip, float height_dip) {
         }
         dib_bits_ = nullptr;
         cap_width_ = cap_height_ = 0;
+        bound_dc_ = nullptr;
 
         BITMAPINFO info{};
         info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -1385,7 +1472,14 @@ bool CandidateWindow::EnsureTargets(float width_dip, float height_dip) {
     }
 
     RECT sub_rect{0, 0, static_cast<LONG>(req_w), static_cast<LONG>(req_h)};
-    return SUCCEEDED(target_->BindDC(memory_dc_, &sub_rect));
+    if (FAILED(target_->BindDC(memory_dc_, &sub_rect))) {
+        bound_dc_ = nullptr;
+        return false;
+    }
+    bound_dc_ = memory_dc_;
+    bound_w_ = req_w;
+    bound_h_ = req_h;
+    return true;
 }
 
 ID2D1Bitmap* CandidateWindow::Thumbnail(const std::wstring& relative,
@@ -1760,18 +1854,19 @@ void CandidateWindow::PaintClipboard(ID2D1SolidColorBrush* brush) {
 
     auto draw = [&](const std::wstring& text, IDWriteTextFormat* format,
                     D2D1_RECT_F box, const D2D1_COLOR_F& color) {
-        if (text.empty() || !format || box.right <= box.left) return;
+        if (text.empty() || !format || box.right <= box.left ||
+            box.bottom <= box.top) {
+            return;
+        }
+        ComPtr<IDWriteTextLayout> layout =
+            CachedLayout(format, text, box.right - box.left,
+                         box.bottom - box.top);
+        if (!layout) return;
         brush->SetColor(color);
-        target_->DrawText(text.c_str(), static_cast<UINT32>(text.size()),
-                          format, box, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        target_->DrawTextLayout(D2D1::Point2F(box.left, box.top), layout.Get(),
+                                brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
     };
-    auto draw_ellipsis = [&](const std::wstring& text, IDWriteTextFormat* format,
-                             D2D1_RECT_F box, const D2D1_COLOR_F& color) {
-        if (text.empty() || !format || box.right <= box.left) return;
-        brush->SetColor(color);
-        target_->DrawText(text.c_str(), static_cast<UINT32>(text.size()),
-                          format, box, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-    };
+    auto draw_ellipsis = draw;
     // 1. Search header + quick toolbar buttons.
     {
         const float btn_sz = 22.0f;
@@ -1835,8 +1930,9 @@ void CandidateWindow::PaintClipboard(ID2D1SolidColorBrush* brush) {
             draw(L"0-9", clip_tab_format_.Get(), badge, palette.accent);
         }
         if (!empty) {
-            const float qw =
-                MeasureText(dwrite_.Get(), clip_search_format_.Get(), query_);
+            float qw = 0.0f;
+            CachedLayout(clip_search_format_.Get(), query_, 4096.0f, 64.0f,
+                         &qw);
             const float cx =
                 std::min(query_left + qw + 1.5f, query_right - 1.0f);
             brush->SetColor(palette.accent);
@@ -2135,10 +2231,10 @@ void CandidateWindow::PaintClipboard(ID2D1SolidColorBrush* brush) {
         if (!box.item.comment.empty()) {
             const D2D1_COLOR_F tag_c =
                 TagColorFor(box.item.comment, dark_, palette);
-            const float tag_w = std::max(
-                26.0f, MeasureText(dwrite_.Get(), clip_tab_format_.Get(),
-                                   box.item.comment) +
-                           8.0f);
+            float raw_tag_w = 0.0f;
+            CachedLayout(clip_tab_format_.Get(), box.item.comment, 512.0f,
+                         24.0f, &raw_tag_w);
+            const float tag_w = std::max(26.0f, raw_tag_w + 8.0f);
             const float pill_top = compact ? (row_cy - 8.0f) : (row_top + 4.5f);
             const D2D1_RECT_F pill_r =
                 D2D1::RectF(x, pill_top, x + tag_w, pill_top + 16.0f);
@@ -2160,39 +2256,36 @@ void CandidateWindow::PaintClipboard(ID2D1SolidColorBrush* brush) {
             std::max(16.0f, row_h - (entry ? (meta_h + 6.5f) : 6.0f));
         const float text_h =
             std::min(text_max_h, lines * single_line_h + 2.0f);
-        ComPtr<IDWriteTextLayout> layout;
         const std::wstring shown_text =
             (entry && box.item.clip.kind == L"image" &&
              !box.item.clip.ocr.empty())
                 ? (box.item.text + L"  " + box.item.clip.ocr)
                 : box.item.text;
-        if (!shown_text.empty() && clip_format_ &&
-            SUCCEEDED(dwrite_->CreateTextLayout(
-                shown_text.c_str(), static_cast<UINT32>(shown_text.size()),
-                clip_format_.Get(), std::max(24.0f, text_right - text_x),
-                text_h, &layout))) {
-            if (!entry) {
-                layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-            } else if (!query_.empty() && hi_brush) {
-                ApplyQueryHighlights(layout.Get(), shown_text, query_,
-                                     hi_brush.Get());
+        if (!shown_text.empty() && clip_format_) {
+            const float avail_w = std::max(24.0f, text_right - text_x);
+            ComPtr<IDWriteTextLayout> layout;
+            if (entry && query_.empty()) {
+                layout = CachedLayout(clip_format_.Get(), shown_text, avail_w,
+                                      text_h);
+            } else if (SUCCEEDED(dwrite_->CreateTextLayout(
+                           shown_text.c_str(),
+                           static_cast<UINT32>(shown_text.size()),
+                           clip_format_.Get(), avail_w, text_h, &layout))) {
+                if (!entry) {
+                    layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+                } else if (!query_.empty() && hi_brush) {
+                    ApplyQueryHighlights(layout.Get(), shown_text, query_,
+                                         hi_brush.Get());
+                }
             }
-            DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0,
-                                     0};
-            ComPtr<IDWriteInlineObject> ellipsis;
-            dwrite_->CreateEllipsisTrimmingSign(layout.Get(),
-                                                ellipsis.GetAddressOf());
-            layout->SetTrimming(&trimming, ellipsis.Get());
-            target_->PushAxisAlignedClip(
-                D2D1::RectF(text_x, text_top, text_right,
-                            text_top + text_max_h),
-                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            brush->SetColor(entry ? (box.item.clip.missing ? palette.danger
-                                                           : palette.text)
-                                  : palette.secondary);
-            target_->DrawTextLayout(D2D1::Point2F(text_x, text_top),
-                                    layout.Get(), brush);
-            target_->PopAxisAlignedClip();
+            if (layout) {
+                brush->SetColor(entry ? (box.item.clip.missing ? palette.danger
+                                                               : palette.text)
+                                      : palette.secondary);
+                target_->DrawTextLayout(
+                    D2D1::Point2F(text_x, text_top), layout.Get(), brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
         }
 
         // Metadata line (hidden in compact single-line mode so text stays clean).
@@ -2407,11 +2500,11 @@ void CandidateWindow::Paint() {
     }
     if (!round_stroke_) round_stroke_ = MakeRoundStroke(d2d_.Get());
 
-    // Two-part directional elevation shadow: soft ambient halo + downward drop.
-    for (int i = 6; i >= 1; --i) {
-        const float spread = static_cast<float>(i) * 1.45f;
-        const float dy = static_cast<float>(i) * 0.85f;
-        brush->SetColor(D2D1::ColorF(0x000000, dark_ ? 0.036f : 0.022f));
+    // Three-layer directional elevation shadow: soft ambient halo + downward drop.
+    for (int i = 3; i >= 1; --i) {
+        const float spread = static_cast<float>(i) * 2.9f;
+        const float dy = static_cast<float>(i) * 1.7f;
+        brush->SetColor(D2D1::ColorF(0x000000, dark_ ? 0.070f : 0.043f));
         D2D1_ROUNDED_RECT shadow = card;
         shadow.rect.left -= spread;
         shadow.rect.right += spread;
@@ -2472,9 +2565,7 @@ void CandidateWindow::Paint() {
             }
 
             float x = box.rect.left + (vertical_ ? 10.0f : 7.0f);
-            const float text_width =
-                (is_selected && box.bold_text_layout) ? box.bold_text_width
-                                                      : box.text_width;
+            const float text_width = box.text_width;
             const float label_width = box.label_width;
             if (!box.item.label.empty()) {
                 if (url_) {
@@ -2514,10 +2605,7 @@ void CandidateWindow::Paint() {
                     x += label_width + 4.0f;
                 }
             }
-            IDWriteTextLayout* body_layout =
-                (is_selected && box.bold_text_layout)
-                    ? box.bold_text_layout.Get()
-                    : box.text_layout.Get();
+            IDWriteTextLayout* body_layout = box.text_layout.Get();
             if (body_layout) {
                 brush->SetColor(palette.text);
                 target_->DrawTextLayout(D2D1::Point2F(x, box.rect.top),
@@ -2579,6 +2667,8 @@ void CandidateWindow::Paint() {
         brush_.Reset();
         hi_brush_.Reset();
         target_.Reset();
+        bound_dc_ = nullptr;
+        bound_w_ = bound_h_ = bound_dpi_ = 0;
         return;
     }
 
