@@ -218,6 +218,7 @@ private:
     std::wstring toast_text_;
     bool ignore_next_lbutton_up_ = false;
     bool suppress_deactivate_close_ = false;
+    uint64_t clipboard_opened_tick_ = 0;
 
     Microsoft::WRL::ComPtr<ID2D1Factory> d2d_;
     Microsoft::WRL::ComPtr<IDWriteFactory> dwrite_;

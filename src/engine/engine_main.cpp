@@ -1397,7 +1397,7 @@ void HandleMessage(Client* client, const Message& request) {
                 return;
             }
             if (pick) {
-                WriteLog(LogLevel::Info, "clipboard",
+                WriteLog(LogLevel::Debug, "candidate",
                          "pick index=" + std::to_string(pick_index));
             }
             KeyEvent page_event;

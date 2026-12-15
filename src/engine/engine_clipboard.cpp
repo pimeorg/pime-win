@@ -115,7 +115,28 @@ LRESULT CALLBACK ClipboardMouseHookProc(int code, WPARAM wparam,
     return CallNextHookEx(g_mouse_hook, code, wparam, lparam);
 }
 
+int g_deferred_paste_attempts = 0;
+
+void ForceTargetForeground(HWND target) {
+    if (!target || !IsWindow(target)) return;
+    const HWND fg = GetForegroundWindow();
+    if (fg == target) return;
+    const DWORD cur_tid = GetCurrentThreadId();
+    const DWORD fg_tid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
+    const DWORD target_tid = GetWindowThreadProcessId(target, nullptr);
+    const bool att_fg =
+        fg_tid && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, TRUE);
+    const bool att_target = target_tid && target_tid != cur_tid &&
+                            target_tid != fg_tid &&
+                            AttachThreadInput(cur_tid, target_tid, TRUE);
+    BringWindowToTop(target);
+    SetForegroundWindow(target);
+    if (att_target) AttachThreadInput(cur_tid, target_tid, FALSE);
+    if (att_fg) AttachThreadInput(cur_tid, fg_tid, FALSE);
+}
+
 void ScheduleDeferredPaste() {
+    g_deferred_paste_attempts = 0;
     if (g_wake) {
         SetTimer(g_wake, kDeferredPasteTimer, kDeferredPasteDelayMs, nullptr);
     }
@@ -189,8 +210,7 @@ void RefreshClipboardPolicy() {
     policy.tabs[4] = PolicyBool("tabs_files", true);
     policy.tabs[5] = PolicyBool("tabs_pinned", true);
     policy.secret_mode = PolicyText("secret_mode", "mask");
-    policy.click_behavior =
-        PolicyText("click_behavior", "copy_single_paste_double");
+    policy.click_behavior = PolicyText("click_behavior", "paste_single");
     policy.double_copy = PolicyText("double_copy", "none");
     policy.hotkey = PolicyText("hotkey", "ctrl_alt_v");
     policy.excluded_apps = PolicyText("excluded_apps", "");
@@ -755,10 +775,17 @@ void OnDeferredPasteTick() {
     if (g_paste_target_hwnd && IsWindow(g_paste_target_hwnd)) {
         const HWND cur_fg = GetForegroundWindow();
         if (cur_fg != g_paste_target_hwnd) {
-            SetForegroundWindow(g_paste_target_hwnd);
+            ForceTargetForeground(g_paste_target_hwnd);
+            if (GetForegroundWindow() != g_paste_target_hwnd &&
+                ++g_deferred_paste_attempts < 10 && g_wake) {
+                SetTimer(g_wake, kDeferredPasteTimer, 25, nullptr);
+                return;
+            }
         }
     }
-    SendPasteKey();
+    if (!SendPasteKey()) {
+        WriteLog(LogLevel::Warn, "clipboard", "SendPasteKey failed");
+    }
 }
 
 // ---- summon / dismiss ------------------------------------------------------
@@ -782,12 +809,41 @@ void OpenClipboardList() {
         g_paste_target_hwnd = fg;
     }
 
+    std::wstring fg_app_w;
+    ForegroundApp(&fg_app_w, nullptr);
+    const std::string fg_app = ToUtf8(fg_app_w);
+    auto iequals_ascii = [](const std::string& a, const std::string& b) {
+        if (a.size() != b.size()) return false;
+        for (size_t i = 0; i < a.size(); ++i) {
+            const char ca = (a[i] >= 'A' && a[i] <= 'Z')
+                                ? static_cast<char>(a[i] + 32)
+                                : a[i];
+            const char cb = (b[i] >= 'A' && b[i] <= 'Z')
+                                ? static_cast<char>(b[i] + 32)
+                                : b[i];
+            if (ca != cb) return false;
+        }
+        return true;
+    };
+
     SessionId session = 0;
     bool standalone = false;
     {
         std::lock_guard<std::mutex> lock(g_state_mutex);
         session = g_active_session;
         auto it = g_ui.find(session);
+        // Guard against stale TSF sessions (e.g. app switched to a non-TSF
+        // window like Terminal/Explorer without firing OnBlur): if the active
+        // session's app does not match the current foreground process, fall
+        // back to standalone focusable mode so keyboard input works.
+        if (it != g_ui.end() && !fg_app.empty() && !it->second.app.empty() &&
+            !iequals_ascii(fg_app, it->second.app)) {
+            WriteLog(LogLevel::Info, "clipboard",
+                     "stale active session=" + std::to_string(session) +
+                         " app=[" + it->second.app + "] fg=[" + fg_app +
+                         "], using standalone");
+            it = g_ui.end();
+        }
         if (it != g_ui.end()) {
             // Never clobber an active pinyin composition or URL strip.
             if (!it->second.composition.empty() || it->second.url_mode) {
@@ -799,7 +855,11 @@ void OpenClipboardList() {
             // No TSF edit focus (Desktop, Explorer, Terminal, English layout):
             // open in standalone focusable popup mode on g_clipboard_session!
             session = g_clipboard_session;
-            if (!session) return;
+            if (!session) {
+                WriteLog(LogLevel::Warn, "clipboard",
+                         "open failed (no clipboard session)");
+                return;
+            }
             standalone = true;
             SessionUi& sui = g_ui[session];
             sui.page_size = CoreEngine::Instance().page_size();
@@ -833,6 +893,9 @@ void OpenClipboardList() {
              it->second.candidates_up && !it->second.all_items.empty();
     }
     if (!up) {
+        WriteLog(LogLevel::Warn, "clipboard",
+                 "open aborted session=" + std::to_string(session) +
+                     " (empty or closed by plugin)");
         {
             std::lock_guard<std::mutex> lock(g_state_mutex);
             const auto it = g_ui.find(session);
@@ -849,7 +912,7 @@ void OpenClipboardList() {
         PushInputState(session);
         return;
     }
-    SyncClipboardMouseHook(!standalone);
+    SyncClipboardMouseHook(true);
     WriteLog(LogLevel::Info, "clipboard",
              "open session=" + std::to_string(session) +
                  (standalone ? " (standalone)" : " (tsf)"));
@@ -890,7 +953,7 @@ void CloseClipboardList(SessionId session) {
         Render(session);
         if (restore && IsWindow(restore) &&
             GetForegroundWindow() == g_window.hwnd()) {
-            SetForegroundWindow(restore);
+            ForceTargetForeground(restore);
         }
     });
 }
@@ -949,14 +1012,21 @@ void CopyClipboardEntry(SessionId session, const ClipMeta& meta, bool plain) {
         ExtractAndCopyImageOcr(session, meta);
         return;
     }
+    bool wrote = false;
     if (plain) {
         ClipMeta text = meta;
         text.kind = L"text";
         text.html_file.clear();
         text.rtf_file.clear();
-        WriteClipboardEntry(text, true);
+        wrote = WriteClipboardEntry(text, true);
     } else {
-        WriteClipboardEntry(meta, false);
+        wrote = WriteClipboardEntry(meta, false);
+    }
+    if (!wrote) {
+        WriteLog(LogLevel::Warn, "clipboard",
+                 "copy failed kind=[" + ToUtf8(meta.kind) + "]");
+        PostUi([] { g_window.ShowClipboardToast(L"写入剪贴板失败，请重试"); });
+        return;
     }
     PostUi([plain] {
         g_window.ShowClipboardToast(plain ? L"已复制为纯文本"
@@ -968,21 +1038,28 @@ void PasteClipboardEntry(SessionId session, const ClipMeta& meta, bool plain) {
     if (meta.id.empty() || meta.kind.empty() || meta.kind == L"placeholder") {
         return;
     }
+    bool wrote = false;
     if (plain && meta.kind == L"image" && meta.ocr.empty()) {
         std::wstring ocr_text;
         if (ExtractClipImageOcr(meta, &ocr_text) && !ocr_text.empty()) {
-            WriteClipboardPlainText(ocr_text);
+            wrote = WriteClipboardPlainText(ocr_text);
         } else {
-            WriteClipboardEntry(meta, false);
+            wrote = WriteClipboardEntry(meta, false);
         }
     } else if (plain) {
         ClipMeta plain_meta = meta;
         if (plain_meta.kind != L"image") plain_meta.kind = L"text";
         plain_meta.html_file.clear();
         plain_meta.rtf_file.clear();
-        WriteClipboardEntry(plain_meta, true);
+        wrote = WriteClipboardEntry(plain_meta, true);
     } else {
-        WriteClipboardEntry(meta, false);
+        wrote = WriteClipboardEntry(meta, false);
+    }
+    if (!wrote) {
+        WriteLog(LogLevel::Warn, "clipboard",
+                 "paste write failed kind=[" + ToUtf8(meta.kind) + "]");
+        PostUi([] { g_window.ShowClipboardToast(L"写入剪贴板失败，请重试"); });
+        return;
     }
     ClipFields used;
     used["op"] = "used";

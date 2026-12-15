@@ -590,14 +590,41 @@ void CandidateWindow::InvalidateThumbnails() {
     wic_lru_.clear();
 }
 
+void ForcePopupForeground(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) return;
+    const HWND fg = GetForegroundWindow();
+    if (fg == hwnd) {
+        SetFocus(hwnd);
+        return;
+    }
+    const DWORD cur_tid = GetCurrentThreadId();
+    const DWORD fg_tid = fg ? GetWindowThreadProcessId(fg, nullptr) : 0;
+    const bool attached =
+        fg_tid && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, TRUE);
+    BringWindowToTop(hwnd);
+    SetForegroundWindow(hwnd);
+    SetActiveWindow(hwnd);
+    SetFocus(hwnd);
+    if (attached) AttachThreadInput(cur_tid, fg_tid, FALSE);
+}
+
 void CandidateWindow::SetFocusableMode(bool focusable) {
     if (!hwnd_) return;
     LONG_PTR ex = GetWindowLongPtrW(hwnd_, GWL_EXSTYLE);
     const bool currently_noactivate = (ex & WS_EX_NOACTIVATE) != 0;
+    bool changed = false;
     if (focusable && currently_noactivate) {
-        SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, ex & ~static_cast<LONG_PTR>(WS_EX_NOACTIVATE));
+        SetWindowLongPtrW(hwnd_, GWL_EXSTYLE,
+                          ex & ~static_cast<LONG_PTR>(WS_EX_NOACTIVATE));
+        changed = true;
     } else if (!focusable && !currently_noactivate) {
         SetWindowLongPtrW(hwnd_, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE);
+        changed = true;
+    }
+    if (changed) {
+        SetWindowPos(hwnd_, nullptr, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE |
+                         SWP_FRAMECHANGED);
     }
 }
 
@@ -792,10 +819,10 @@ void CandidateWindow::ShowClipboard(const std::vector<CandidateItem>& items,
         Paint();
     } else {
         user_dragged_ = false;
+        clipboard_opened_tick_ = GetTickCount64();
         ShowAt(caret);
         if (standalone_focus_) {
-            SetForegroundWindow(hwnd_);
-            SetFocus(hwnd_);
+            ForcePopupForeground(hwnd_);
         }
     }
 }
@@ -2589,7 +2616,8 @@ LRESULT CandidateWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wparam,
             return standalone_focus_ ? MA_ACTIVATE : MA_NOACTIVATE;
         case WM_ACTIVATE:
             if (standalone_focus_ && visible_ && clipboard_ &&
-                LOWORD(wparam) == WA_INACTIVE && !suppress_deactivate_close_) {
+                LOWORD(wparam) == WA_INACTIVE && !suppress_deactivate_close_ &&
+                GetTickCount64() - clipboard_opened_tick_ >= 250) {
                 if (delegate_) delegate_->OnClipboardClose();
                 return 0;
             }

@@ -258,19 +258,28 @@ bool DecodeImage(const std::vector<uint8_t>& bytes, IWICImagingFactory* wic,
     if (FAILED(frame->GetSize(&w, &h)) || !w || !h) return false;
     WICPixelFormatGUID format = {};
     if (FAILED(frame->GetPixelFormat(&format))) return false;
-    if (IsEqualGUID(format, GUID_WICPixelFormat32bppPBGRA)) {
-        if (FAILED(frame.As(source))) return false;
+    ComPtr<IWICBitmapSource> converted;
+    if (IsEqualGUID(format, GUID_WICPixelFormat32bppBGRA)) {
+        if (FAILED(frame.As(&converted))) return false;
     } else {
         ComPtr<IWICFormatConverter> converter;
         if (FAILED(wic->CreateFormatConverter(&converter))) return false;
         if (FAILED(converter->Initialize(frame.Get(),
-                                         GUID_WICPixelFormat32bppPBGRA,
+                                         GUID_WICPixelFormat32bppBGRA,
                                          WICBitmapDitherTypeNone, nullptr, 0.0,
                                          WICBitmapPaletteTypeCustom))) {
             return false;
         }
-        if (FAILED(converter.As(source))) return false;
+        if (FAILED(converter.As(&converted))) return false;
     }
+    // Materialize into an owning in-memory bitmap before mutable_bytes and
+    // stream go out of scope; WIC frame decoders read lazily from the stream.
+    ComPtr<IWICBitmap> cached;
+    if (FAILED(wic->CreateBitmapFromSource(
+            converted.Get(), WICBitmapCacheOnLoad, &cached))) {
+        return false;
+    }
+    if (FAILED(cached.As(source))) return false;
     if (width) *width = w;
     if (height) *height = h;
     return true;
@@ -300,24 +309,41 @@ bool ReadPngDimensionsOnDisk(const std::wstring& path, uint32_t* width,
 
 bool SavePng(IWICImagingFactory* wic, IWICBitmapSource* source,
              const std::wstring& path) {
-    ComPtr<IWICStream> stream;
-    if (FAILED(wic->CreateStream(&stream))) return false;
-    if (FAILED(stream->InitializeFromFilename(path.c_str(), GENERIC_WRITE))) {
+    if (!wic || !source || path.empty()) return false;
+    UINT w = 0, h = 0;
+    if (FAILED(source->GetSize(&w, &h)) || !w || !h) return false;
+    const std::wstring tmp_path = path + L".tmp";
+    bool ok = false;
+    {
+        ComPtr<IWICStream> stream;
+        ComPtr<IWICBitmapEncoder> encoder;
+        ComPtr<IWICBitmapFrameEncode> frame;
+        ComPtr<IPropertyBag2> properties;
+        WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppBGRA;
+        if (SUCCEEDED(wic->CreateStream(&stream)) &&
+            SUCCEEDED(
+                stream->InitializeFromFilename(tmp_path.c_str(), GENERIC_WRITE)) &&
+            SUCCEEDED(
+                wic->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder)) &&
+            SUCCEEDED(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache)) &&
+            SUCCEEDED(encoder->CreateNewFrame(&frame, &properties)) &&
+            SUCCEEDED(frame->Initialize(properties.Get())) &&
+            SUCCEEDED(frame->SetSize(w, h)) &&
+            SUCCEEDED(frame->SetPixelFormat(&fmt)) &&
+            SUCCEEDED(frame->WriteSource(source, nullptr)) &&
+            SUCCEEDED(frame->Commit()) && SUCCEEDED(encoder->Commit())) {
+            ok = true;
+        }
+    }
+    if (!ok || FileSizeOnDisk(tmp_path) == 0) {
+        DeleteFileW(tmp_path.c_str());
         return false;
     }
-    ComPtr<IWICBitmapEncoder> encoder;
-    if (FAILED(wic->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder))) {
+    if (!MoveFileExW(tmp_path.c_str(), path.c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(tmp_path.c_str());
         return false;
     }
-    if (FAILED(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache))) {
-        return false;
-    }
-    ComPtr<IWICBitmapFrameEncode> frame;
-    ComPtr<IPropertyBag2> properties;
-    if (FAILED(encoder->CreateNewFrame(&frame, &properties))) return false;
-    if (FAILED(frame->Initialize(properties.Get()))) return false;
-    if (FAILED(frame->WriteSource(source, nullptr))) return false;
-    if (FAILED(frame->Commit()) || FAILED(encoder->Commit())) return false;
     return true;
 }
 
@@ -355,7 +381,8 @@ std::vector<uint8_t> DibToBmp(const std::vector<uint8_t>& dib) {
         palette = 12;
     }
     const size_t offset = 14 + header.biSize + palette;
-    std::vector<uint8_t> bmp(offset + (dib.size() - header.biSize), 0);
+    if (header.biSize + palette > dib.size()) return {};
+    std::vector<uint8_t> bmp(14 + dib.size(), 0);
     BITMAPFILEHEADER file_header{};
     file_header.bfType = 0x4D42;
     file_header.bfSize = static_cast<DWORD>(bmp.size());
@@ -899,14 +926,16 @@ std::wstring ClipboardAssetPath(const std::wstring& relative) {
 }
 
 bool ClipboardAssetExists(const std::wstring& relative) {
-    return !relative.empty() && FileExists(ClipboardAssetPath(relative));
+    if (relative.empty()) return false;
+    const std::wstring path = ClipboardAssetPath(relative);
+    return FileExists(path) && FileSizeOnDisk(path) > 0;
 }
 
 bool ResolveClipAsset(const std::wstring& relative, std::wstring* absolute) {
     if (relative.empty()) return false;
     if (relative.find(L"..") != std::wstring::npos) return false;
     const std::wstring path = ClipboardAssetPath(relative);
-    if (!FileExists(path)) return false;
+    if (!FileExists(path) || FileSizeOnDisk(path) == 0) return false;
     if (absolute) *absolute = path;
     return true;
 }
@@ -1178,6 +1207,12 @@ bool SnapshotClipboard(const CaptureOptions& options, ClipboardSnapshot* out,
     if (out->kind.empty() && options.capture_images) {
         if (g_format_png && IsClipboardFormatAvailable(g_format_png)) {
             ReadGlobalBytes(GetClipboardData(g_format_png), &out->image_bytes);
+        }
+        if (out->image_bytes.empty() && IsClipboardFormatAvailable(CF_DIBV5)) {
+            std::vector<uint8_t> dib;
+            if (ReadGlobalBytes(GetClipboardData(CF_DIBV5), &dib)) {
+                out->image_bytes = DibToBmp(dib);
+            }
         }
         if (out->image_bytes.empty() && IsClipboardFormatAvailable(CF_DIB)) {
             std::vector<uint8_t> dib;
@@ -1708,9 +1743,9 @@ bool SetClipboardDropFiles(const std::vector<std::wstring>& files) {
 bool WriteClipboardPlainText(const std::wstring& text) {
     EnsureClipboardFormats();
     bool opened = false;
-    for (int attempt = 0; attempt < 4 && !opened; ++attempt) {
+    for (int attempt = 0; attempt < 15 && !opened; ++attempt) {
         opened = OpenClipboard(nullptr) != FALSE;
-        if (!opened) Sleep(6);
+        if (!opened) Sleep(10);
     }
     if (!opened) return false;
     EmptyClipboard();
@@ -1736,11 +1771,14 @@ bool WriteClipboardEntry(const ClipMeta& meta, bool plain_text) {
     std::vector<std::wstring> files;
     if (meta.kind == L"files") ReadClipFilePaths(meta, &files);
     std::vector<uint8_t> png = PngFileBytes(meta);
+    if (meta.kind == L"image" && !plain_text && png.empty() && text.empty()) {
+        return false;
+    }
 
     bool opened = false;
-    for (int attempt = 0; attempt < 4 && !opened; ++attempt) {
+    for (int attempt = 0; attempt < 15 && !opened; ++attempt) {
         opened = OpenClipboard(nullptr) != FALSE;
-        if (!opened) Sleep(6);
+        if (!opened) Sleep(10);
     }
     if (!opened) return false;
     EmptyClipboard();
@@ -1749,43 +1787,52 @@ bool WriteClipboardEntry(const ClipMeta& meta, bool plain_text) {
                       std::vector<uint8_t>(reinterpret_cast<uint8_t*>(&marker),
                                            reinterpret_cast<uint8_t*>(&marker) +
                                                sizeof(marker)));
+    bool wrote = false;
     if (meta.kind == L"image") {
         if (plain_text && !meta.ocr.empty()) {
-            SetClipboardText(meta.ocr);
+            wrote = SetClipboardText(meta.ocr);
         } else {
-            SetClipboardBytes(g_format_png, png);
-            const std::vector<uint8_t> dib = PngToDib(png);
-            if (!dib.empty()) SetClipboardBytes(CF_DIB, dib);
-            if (!text.empty()) SetClipboardText(text);
+            if (!png.empty()) {
+                wrote = SetClipboardBytes(g_format_png, png) || wrote;
+                const std::vector<uint8_t> dib = PngToDib(png);
+                if (!dib.empty()) {
+                    wrote = SetClipboardBytes(CF_DIB, dib) || wrote;
+                }
+            }
+            if (!text.empty()) wrote = SetClipboardText(text) || wrote;
         }
     } else if (meta.kind == L"files") {
-        if (!plain_text) SetClipboardDropFiles(files);
-        if (!text.empty()) SetClipboardText(text);
+        if (!plain_text && !files.empty()) {
+            wrote = SetClipboardDropFiles(files) || wrote;
+        }
+        if (!text.empty()) wrote = SetClipboardText(text) || wrote;
     } else {
-        SetClipboardText(text);
+        wrote = SetClipboardText(text);
         if (!html.empty()) SetClipboardBytes(g_format_html, html);
         if (!rtf.empty()) SetClipboardBytes(g_format_rtf, rtf);
     }
     CloseClipboard();
-    return true;
+    return wrote;
 }
 
 bool SendPasteKey() {
     std::vector<INPUT> inputs;
-    inputs.reserve(12);
+    inputs.reserve(16);
     auto push_key = [&](WORD vk, DWORD flags) {
         INPUT in{};
         in.type = INPUT_KEYBOARD;
         in.ki.wVk = vk;
+        in.ki.wScan = static_cast<WORD>(MapVirtualKeyW(vk, MAPVK_VK_TO_VSC));
         in.ki.dwFlags = flags;
         inputs.push_back(in);
     };
 
-    // Release any held Shift / Alt / Win modifiers so Shift+Paste or hotkey
-    // invocation never synthesizes Ctrl+Shift+V or re-triggers Ctrl+Alt+V.
-    const WORD release_vks[] = {VK_LSHIFT, VK_RSHIFT, VK_SHIFT,
-                                VK_LMENU,  VK_RMENU,  VK_MENU,
-                                VK_LWIN,   VK_RWIN};
+    // Release any held modifiers so Shift+Paste, Ctrl+Click, or hotkey
+    // invocation never synthesizes a wrong chord or gets stuck.
+    const WORD release_vks[] = {VK_LSHIFT,   VK_RSHIFT,   VK_SHIFT,
+                                VK_LMENU,    VK_RMENU,    VK_MENU,
+                                VK_LWIN,     VK_RWIN,     VK_LCONTROL,
+                                VK_RCONTROL, VK_CONTROL};
     for (WORD vk : release_vks) {
         if ((GetAsyncKeyState(vk) & 0x8000) != 0) {
             push_key(vk, KEYEVENTF_KEYUP);

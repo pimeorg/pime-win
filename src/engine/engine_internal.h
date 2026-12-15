@@ -28,7 +28,7 @@ constexpr UINT kClipboardCaptureTimer = 0x5045;
 constexpr UINT kDeferredPasteTimer = 0x5046;
 constexpr UINT kPasteQueueStepMs = 320;
 constexpr UINT kClipboardDebounceMs = 28;
-constexpr UINT kDeferredPasteDelayMs = 16;
+constexpr UINT kDeferredPasteDelayMs = 30;
 constexpr DWORD kDropEffectCopy = 1;
 constexpr DWORD kDropEffectMove = 2;
 constexpr char kClipboardAlias[] = "pime-clipboard";
@@ -74,7 +74,7 @@ struct ClipboardPolicy {
     bool fetch_url_titles = false;
     bool tabs[6] = {true, true, true, true, true, true};
     std::string secret_mode = "mask";
-    std::string click_behavior = "copy_single_paste_double";
+    std::string click_behavior = "paste_single";
     std::string double_copy = "none";
     std::string hotkey = "ctrl_alt_v";
     std::string excluded_apps;
