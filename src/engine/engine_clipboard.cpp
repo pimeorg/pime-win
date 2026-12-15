@@ -116,6 +116,7 @@ LRESULT CALLBACK ClipboardMouseHookProc(int code, WPARAM wparam,
 }
 
 int g_deferred_paste_attempts = 0;
+bool g_deferred_paste_need_settle = false;
 
 void ForceTargetForeground(HWND target) {
     if (!target || !IsWindow(target)) return;
@@ -135,10 +136,12 @@ void ForceTargetForeground(HWND target) {
     if (att_fg) AttachThreadInput(cur_tid, fg_tid, FALSE);
 }
 
-void ScheduleDeferredPaste() {
+void ScheduleDeferredPaste(bool need_settle = false) {
     g_deferred_paste_attempts = 0;
+    g_deferred_paste_need_settle = need_settle;
     if (g_wake) {
-        SetTimer(g_wake, kDeferredPasteTimer, kDeferredPasteDelayMs, nullptr);
+        SetTimer(g_wake, kDeferredPasteTimer,
+                 need_settle ? 60 : kDeferredPasteDelayMs, nullptr);
     }
 }
 
@@ -772,20 +775,32 @@ void OnClipboardCaptureTick() {
 
 void OnDeferredPasteTick() {
     if (g_wake) KillTimer(g_wake, kDeferredPasteTimer);
+    bool fg_match = true;
     if (g_paste_target_hwnd && IsWindow(g_paste_target_hwnd)) {
         const HWND cur_fg = GetForegroundWindow();
         if (cur_fg != g_paste_target_hwnd) {
             ForceTargetForeground(g_paste_target_hwnd);
+            g_deferred_paste_need_settle = true;
             if (GetForegroundWindow() != g_paste_target_hwnd &&
                 ++g_deferred_paste_attempts < 10 && g_wake) {
                 SetTimer(g_wake, kDeferredPasteTimer, 25, nullptr);
                 return;
             }
         }
+        // After restoring focus from standalone popup, give multi-process
+        // hosts (Chrome/Electron) a short settle window to re-focus their
+        // inner input control before synthesizing Ctrl+V.
+        if (g_deferred_paste_need_settle && g_wake) {
+            g_deferred_paste_need_settle = false;
+            SetTimer(g_wake, kDeferredPasteTimer, 70, nullptr);
+            return;
+        }
+        fg_match = (GetForegroundWindow() == g_paste_target_hwnd);
     }
-    if (!SendPasteKey()) {
-        WriteLog(LogLevel::Warn, "clipboard", "SendPasteKey failed");
-    }
+    const bool sent = SendPasteKey();
+    WriteLog(sent ? LogLevel::Info : LogLevel::Warn, "clipboard",
+             "send_paste ok=" + std::to_string(sent ? 1 : 0) +
+                 " fg_match=" + std::to_string(fg_match ? 1 : 0));
 }
 
 // ---- summon / dismiss ------------------------------------------------------
@@ -812,19 +827,18 @@ void OpenClipboardList() {
     std::wstring fg_app_w;
     ForegroundApp(&fg_app_w, nullptr);
     const std::string fg_app = ToUtf8(fg_app_w);
-    auto iequals_ascii = [](const std::string& a, const std::string& b) {
-        if (a.size() != b.size()) return false;
-        for (size_t i = 0; i < a.size(); ++i) {
-            const char ca = (a[i] >= 'A' && a[i] <= 'Z')
-                                ? static_cast<char>(a[i] + 32)
-                                : a[i];
-            const char cb = (b[i] >= 'A' && b[i] <= 'Z')
-                                ? static_cast<char>(b[i] + 32)
-                                : b[i];
-            if (ca != cb) return false;
+    auto norm_app = [](std::string s) {
+        const size_t slash = s.find_last_of("\\/");
+        if (slash != std::string::npos) s.erase(0, slash + 1);
+        for (char& c : s) {
+            if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32);
         }
-        return true;
+        if (s.size() > 4 && s.compare(s.size() - 4, 4, ".exe") == 0) {
+            s.resize(s.size() - 4);
+        }
+        return s;
     };
+    const std::string fg_norm = norm_app(fg_app);
 
     SessionId session = 0;
     bool standalone = false;
@@ -836,8 +850,8 @@ void OpenClipboardList() {
         // window like Terminal/Explorer without firing OnBlur): if the active
         // session's app does not match the current foreground process, fall
         // back to standalone focusable mode so keyboard input works.
-        if (it != g_ui.end() && !fg_app.empty() && !it->second.app.empty() &&
-            !iequals_ascii(fg_app, it->second.app)) {
+        if (it != g_ui.end() && !fg_norm.empty() && !it->second.app.empty() &&
+            fg_norm != norm_app(it->second.app)) {
             WriteLog(LogLevel::Info, "clipboard",
                      "stale active session=" + std::to_string(session) +
                          " app=[" + it->second.app + "] fg=[" + fg_app +
@@ -1061,12 +1075,22 @@ void PasteClipboardEntry(SessionId session, const ClipMeta& meta, bool plain) {
         PostUi([] { g_window.ShowClipboardToast(L"写入剪贴板失败，请重试"); });
         return;
     }
+    bool was_standalone = false;
+    {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        const auto it = g_ui.find(session);
+        if (it != g_ui.end()) was_standalone = it->second.clipboard_standalone;
+    }
+    WriteLog(LogLevel::Info, "clipboard",
+             "paste kind=[" + ToUtf8(meta.kind) + "] plain=" +
+                 std::to_string(plain ? 1 : 0) +
+                 " standalone=" + std::to_string(was_standalone ? 1 : 0));
     ClipFields used;
     used["op"] = "used";
     used["id"] = ClipEscape(meta.id);
     SendClipboardCommand(session, used);
     CloseClipboardList(session);
-    PostUi([] { ScheduleDeferredPaste(); });
+    PostUi([was_standalone] { ScheduleDeferredPaste(was_standalone); });
 }
 
 void ExtractAndCopyImageOcr(SessionId session, const ClipMeta& meta) {
