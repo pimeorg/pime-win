@@ -13,6 +13,10 @@ struct Settings {
     uint32_t candidate_vertical = 0;
     // Candidate text size in DIP (12..24).
     uint32_t candidate_font = 15;
+    // 0 = candidate-first (horizontal: Left/Right select, Up/Down page;
+    //     vertical: Up/Down select, Left/Right page; Ctrl+Left/Right move caret),
+    // 1 = edit-first (Up/Down select, Left/Right move pinyin caret).
+    uint32_t arrow_mode = 0;
 };
 
 Settings LoadSettings();

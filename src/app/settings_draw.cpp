@@ -567,7 +567,8 @@ int ChainIndex(const AppState& s) {
 bool SameSettings(const Settings& a, const Settings& b) {
     return a.chain == b.chain && a.theme == b.theme &&
            a.candidate_vertical == b.candidate_vertical &&
-           a.candidate_font == b.candidate_font;
+           a.candidate_font == b.candidate_font &&
+           a.arrow_mode == b.arrow_mode;
 }
 
 bool Dirty(const AppState& s) {
@@ -769,15 +770,17 @@ void BuildLayout(AppState& s) {
         const float gap = 12.f;
         const float tile_w = (right - left - gap * 2.f) / 3.f;
         for (int i = 0; i < 3; ++i) {
-            l.theme[i] = Box{left + i * (tile_w + gap), card_top + 42.f,
+            l.theme[i] = Box{left + i * (tile_w + gap), card_top + 38.f,
                              left + i * (tile_w + gap) + tile_w,
-                             card_top + 144.f};
+                             card_top + 128.f};
         }
-        const float card2_top = 264.f;
-        l.orient = Box{right - 220.f, card2_top + 188.f, right,
-                       card2_top + 222.f};
-        l.size = Box{right - 220.f, card2_top + 244.f, right,
-                     card2_top + 278.f};
+        const float card2_top = 242.f;
+        l.orient = Box{right - 220.f, card2_top + 164.f, right,
+                       card2_top + 198.f};
+        l.size = Box{right - 220.f, card2_top + 218.f, right,
+                     card2_top + 252.f};
+        l.arrow_mode = Box{right - 220.f, card2_top + 272.f, right,
+                           card2_top + 306.f};
     } else if (s.page == Page::Plugins) {
         const float left = x0;
         const float right = x1;
@@ -999,6 +1002,11 @@ int HitTest(const AppState& s, float x, float y) {
         if (s.layout.size.Contains(x, y)) {
             const float seg = (x - s.layout.size.l) / (s.layout.size.W() / 3.f);
             return kSizeSmall + std::clamp(static_cast<int>(seg), 0, 2);
+        }
+        if (s.layout.arrow_mode.Contains(x, y)) {
+            const float seg =
+                (x - s.layout.arrow_mode.l) / (s.layout.arrow_mode.W() / 2.f);
+            return kArrowCand + (seg >= 1.f ? 1 : 0);
         }
     } else if (s.page == Page::Plugins) {
         for (int i = 0; i < s.layout.preset_count; ++i) {
@@ -1448,7 +1456,7 @@ void DrawThemeTile(AppState& s, int index, const wchar_t* label, int id) {
     StrokeBox(s, b, 10.f, selected ? p.accent : (hot ? p.secondary : p.border),
               selected ? 1.6f : 1.f);
 
-    const Box preview{b.l + 12.f, b.t + 12.f, b.r - 12.f, b.t + 60.f};
+    const Box preview{b.l + 12.f, b.t + 10.f, b.r - 12.f, b.t + 56.f};
     if (index == 0) {
         // Split light / dark preview for "Follow System".
         const float mid = (preview.l + preview.r) * 0.5f;
@@ -1491,7 +1499,7 @@ void DrawThemeTile(AppState& s, int index, const wchar_t* label, int id) {
     }
 
     DrawText(s, selected ? s.f_button.Get() : s.f_value.Get(), label,
-             Box{b.l + 8.f, b.t + 66.f, b.r - 8.f, b.t + 92.f},
+             Box{b.l + 8.f, b.t + 62.f, b.r - 8.f, b.t + 86.f},
              selected ? p.accent : p.text, DWRITE_TEXT_ALIGNMENT_CENTER);
     if (selected) {
         FillEllipse(s, b.r - 16.f, b.t + 16.f, 7.5f, p.accent);
@@ -1515,7 +1523,7 @@ void DrawCandidatePreview(AppState& s, const Box& card) {
     D2D1_COLOR_F sel_fill = accent;
     sel_fill.a = dark ? 0.22f : 0.12f;
 
-    const Box stage{card.l + 20.f, card.t + 40.f, card.r - 20.f, card.t + 170.f};
+    const Box stage{card.l + 20.f, card.t + 36.f, card.r - 20.f, card.t + 150.f};
     FillBox(s, stage, 10.f, stage_bg);
     StrokeBox(s, stage, 10.f, p.border, 1.f);
 
@@ -1600,38 +1608,47 @@ void DrawAppearancePage(AppState& s) {
     const float x0 = kSidebar + kMargin;
     const float x1 = s.width - kMargin;
 
-    const Box card1{x0, 92.f, x1, 252.f};
+    const Box card1{x0, 92.f, x1, 232.f};
     DrawCard(s, card1);
     DrawText(s, s.f_section.Get(), L"主题",
-             Box{card1.l + 20.f, card1.t + 12.f, card1.r - 20.f,
-                 card1.t + 32.f},
+             Box{card1.l + 20.f, card1.t + 10.f, card1.r - 20.f,
+                 card1.t + 30.f},
              p.text);
     DrawThemeTile(s, 0, L"跟随系统", kThemeSystem);
     DrawThemeTile(s, 1, L"浅色", kThemeLight);
     DrawThemeTile(s, 2, L"深色", kThemeDark);
 
-    const Box card2{x0, 264.f, x1, 560.f};
+    const Box card2{x0, 242.f, x1, 566.f};
     DrawCard(s, card2);
     DrawText(s, s.f_section.Get(), L"候选窗口",
-             Box{card2.l + 20.f, card2.t + 12.f, card2.r - 20.f,
-                 card2.t + 32.f},
+             Box{card2.l + 20.f, card2.t + 10.f, card2.r - 20.f,
+                 card2.t + 30.f},
              p.text);
     DrawCandidatePreview(s, card2);
 
     static const wchar_t* const kOrientLabels[] = {L"横排", L"竖排"};
     static const wchar_t* const kSizeLabels[] = {L"小", L"中", L"大"};
-    DrawRowLabel(s, card2, card2.t + 182.f, L"排列方式",
+    static const wchar_t* const kArrowLabels[] = {L"候选优先", L"编辑优先"};
+    DrawRowLabel(s, card2, card2.t + 158.f, L"排列方式",
                  L"单行横排，或多行竖排");
     DrawSegmented(s, s.layout.orient, kOrientLabels, 2,
                   s.settings.candidate_vertical ? 1 : 0, kOrientH);
-    DrawLine(s, card2.l + 20.f, card2.t + 234.f, card2.r - 20.f,
-             card2.t + 234.f, Mix(p.border, p.card, 0.45f), 1.f);
-    DrawRowLabel(s, card2, card2.t + 238.f, L"候选字号",
+    DrawLine(s, card2.l + 20.f, card2.t + 208.f, card2.r - 20.f,
+             card2.t + 208.f, Mix(p.border, p.card, 0.45f), 1.f);
+    DrawRowLabel(s, card2, card2.t + 212.f, L"候选字号",
                  L"候选文字的显示大小");
     const int size_index = s.settings.candidate_font <= 14
                                ? 0
                                : (s.settings.candidate_font <= 17 ? 1 : 2);
     DrawSegmented(s, s.layout.size, kSizeLabels, 3, size_index, kSizeSmall);
+    DrawLine(s, card2.l + 20.f, card2.t + 262.f, card2.r - 20.f,
+             card2.t + 262.f, Mix(p.border, p.card, 0.45f), 1.f);
+    DrawRowLabel(s, card2, card2.t + 266.f, L"方向键模式",
+                 s.settings.arrow_mode == 0
+                     ? L"横排左右选词·上下翻页，Ctrl+左右移光标"
+                     : L"上下选词，左右直接移动拼音编辑光标");
+    DrawSegmented(s, s.layout.arrow_mode, kArrowLabels, 2,
+                  s.settings.arrow_mode ? 1 : 0, kArrowCand);
 }
 
 void DrawClipboardPage(AppState& s) {

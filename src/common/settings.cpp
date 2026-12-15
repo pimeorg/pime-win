@@ -21,6 +21,8 @@ Settings LoadSettings() {
         RegistryGetDword(HKEY_CURRENT_USER, kRoot, L"CandidateVertical", 0);
     settings.candidate_font =
         RegistryGetDword(HKEY_CURRENT_USER, kRoot, L"CandidateFont", 15);
+    settings.arrow_mode =
+        RegistryGetDword(HKEY_CURRENT_USER, kRoot, L"ArrowMode", 0);
 
     // Migrate the pre-scheme layout: the pinyin chain used to be default.cbor,
     // and an edited chain lived in chains/custom.cbor. The latter becomes the
@@ -47,6 +49,7 @@ Settings LoadSettings() {
     settings.candidate_vertical = settings.candidate_vertical ? 1 : 0;
     if (settings.candidate_font < 12) settings.candidate_font = 12;
     if (settings.candidate_font > 24) settings.candidate_font = 24;
+    settings.arrow_mode = settings.arrow_mode ? 1 : 0;
     return settings;
 }
 
@@ -57,6 +60,8 @@ void SaveSettings(const Settings& settings) {
                      settings.candidate_vertical);
     RegistrySetDword(HKEY_CURRENT_USER, kRoot, L"CandidateFont",
                      settings.candidate_font);
+    RegistrySetDword(HKEY_CURRENT_USER, kRoot, L"ArrowMode",
+                     settings.arrow_mode);
 }
 
 bool LoadAppMode(const std::wstring& app, bool fallback) {

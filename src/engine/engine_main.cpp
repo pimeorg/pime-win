@@ -285,6 +285,10 @@ InputState CurrentInputState(const SessionUi& ui) {
                       kKeyClassEnter | kKeyClassEscape | kKeyClassBackspace |
                       kKeyClassDelete | kKeyClassArrow | kKeyClassPaging |
                       kKeyClassHomeEnd | kKeyClassPrintable;
+        // Ctrl+Left/Right always move the pinyin caret inside preedit, even
+        // when plain arrows are bound to candidate selection/paging.
+        state.claim_keys.push_back(InputClaimKey{VK_LEFT, 2});
+        state.claim_keys.push_back(InputClaimKey{VK_RIGHT, 2});
     } else {
         // Idle Chinese: start a preedit or convert a mark. Space, digits and
         // Enter would only be handed back unchanged, so they stay with the app.
@@ -1282,12 +1286,30 @@ void HandleMessage(Client* client, const Message& request) {
                     }
 
                     if (!handled_locally) {
-                        // Up/Down move candidate highlight in both horizontal
-                        // and vertical layouts; Left/Right/Home/End edit the
-                        // pinyin caret inside the parse plugin.
-                        if (list_up && (event.keycode == VK_UP ||
-                                        event.keycode == VK_DOWN)) {
-                            const bool forward = event.keycode == VK_DOWN;
+                        const bool ctrl = (event.modifiers & 2) != 0;
+                        const bool candidate_priority =
+                            g_settings.arrow_mode == 0;
+                        const uint32_t step_prev =
+                            (candidate_priority && !ui.vertical) ? VK_LEFT
+                                                                 : VK_UP;
+                        const uint32_t step_next =
+                            (candidate_priority && !ui.vertical) ? VK_RIGHT
+                                                                 : VK_DOWN;
+                        const uint32_t page_prev =
+                            ui.vertical ? VK_LEFT : VK_UP;
+                        const uint32_t page_next =
+                            ui.vertical ? VK_RIGHT : VK_DOWN;
+
+                        if (composing && ctrl &&
+                            (event.keycode == VK_LEFT ||
+                             event.keycode == VK_RIGHT)) {
+                            // Ctrl+Left/Right edit the pinyin caret inside the
+                            // parse plugin in both arrow modes.
+                            event.modifiers &= ~2u;
+                        } else if (list_up && !ctrl &&
+                                   (event.keycode == step_prev ||
+                                    event.keycode == step_next)) {
+                            const bool forward = event.keycode == step_next;
                             if (forward && ui.selected + 1 < ui.items.size()) {
                                 ++ui.selected;
                                 handled_locally = true;
@@ -1302,6 +1324,17 @@ void HandleMessage(Client* client, const Message& request) {
                                 roll_edge = forward;
                             } else {
                                 handled_locally = true;  // first slot, first page
+                            }
+                        } else if (list_up && !ctrl && candidate_priority &&
+                                   (event.keycode == page_prev ||
+                                    event.keycode == page_next)) {
+                            const bool forward = event.keycode == page_next;
+                            if (!forward && ui.page == 0) {
+                                handled_locally = true;  // already on first page
+                            } else {
+                                page_step = forward ? 1 : -1;
+                                ui.page = static_cast<uint32_t>(
+                                    static_cast<int>(ui.page) + page_step);
                             }
                         } else if (event.keycode == VK_RETURN && list_up &&
                                    enter_action == 1) {

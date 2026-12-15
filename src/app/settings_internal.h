@@ -52,6 +52,8 @@ enum : int {
     kSizeSmall = 35,
     kSizeMid = 36,
     kSizeLarge = 37,
+    kArrowCand = 38,
+    kArrowEdit = 39,
     kApply = 50,
     kClose = 51,
     kInstall = 52,
@@ -127,6 +129,7 @@ struct Layout {
     Box theme[3];
     Box orient;
     Box size;
+    Box arrow_mode;
     Box apply;
     Box close;
     Box install;

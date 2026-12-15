@@ -298,6 +298,7 @@ inline void EncodeSettings(ByteWriter& w, const Settings& s) {
     w.U32(s.theme);
     w.U32(s.candidate_vertical);
     w.U32(s.candidate_font);
+    w.U32(s.arrow_mode);
 }
 
 inline bool DecodeSettings(ByteReader& r, Settings* s) {
@@ -306,6 +307,7 @@ inline bool DecodeSettings(ByteReader& r, Settings* s) {
         !r.U32(&s->candidate_vertical) || !r.U32(&s->candidate_font)) {
         return false;
     }
+    if (!r.U32(&s->arrow_mode)) s->arrow_mode = 0;
     s->chain = ToWide(chain);
     return true;
 }

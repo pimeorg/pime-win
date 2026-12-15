@@ -115,6 +115,11 @@ void ActivateById(AppState& s, HWND window, int id) {
                 id == kSizeSmall ? 13 : (id == kSizeMid ? 16 : 19);
             Invalidate(s, window);
             return;
+        case kArrowCand:
+        case kArrowEdit:
+            s.settings.arrow_mode = id == kArrowEdit ? 1 : 0;
+            Invalidate(s, window);
+            return;
         case kApply:
             ApplySettings(s, window);
             return;
@@ -322,6 +327,8 @@ std::vector<int> FocusOrder(const AppState& s) {
         order.push_back(kSizeSmall);
         order.push_back(kSizeMid);
         order.push_back(kSizeLarge);
+        order.push_back(kArrowCand);
+        order.push_back(kArrowEdit);
     } else if (s.page == Page::Clipboard) {
         for (const GeneralRow& row : s.layout.general_rows) {
             order.push_back(row.id);
