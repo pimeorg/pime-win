@@ -462,8 +462,19 @@ public:
     // the preedit is not in the document yet and the commit path reports the
     // final text itself.
     void OnSurroundingTick() {
-        if (!thread_focused_ || !session_ || !context_ || !chinese_ ||
-            composition_) {
+        if (!thread_focused_ || !session_ || !context_ || !chinese_) {
+            return;
+        }
+        if (composition_) {
+            RECT caret{};
+            bool have_caret = false;
+            if (SUCCEEDED(RequestEdit(
+                    [&](TfEditCookie ec) { have_caret = CaretRect(ec, &caret); },
+                    true)) &&
+                have_caret && !EqualRect(&caret, &last_caret_)) {
+                last_caret_ = caret;
+                IpcClient::Instance().SendCaret(session_, caret);
+            }
             return;
         }
         std::wstring before;
@@ -478,6 +489,10 @@ public:
                 true))) {
             return;
         }
+        if (have_caret && !EqualRect(&caret, &last_caret_)) {
+            last_caret_ = caret;
+            IpcClient::Instance().SendCaret(session_, caret);
+        }
         // The same read keeps smart punctuation current when the caret moved
         // or the app typed on its own without going through the IME.
         context_before_ = before;
@@ -491,9 +506,6 @@ public:
         if (before == reported_before_) return;
         reported_before_ = before;
         if (baseline) return;
-        // The strip the engine may show is placed at the last caret it heard
-        // about; a click can have moved it since.
-        if (have_caret) IpcClient::Instance().SendCaret(session_, caret);
         IpcClient::Instance().Surrounding(session_, ToUtf8(before),
                                           ToUtf8(after));
     }
@@ -1040,6 +1052,7 @@ private:
                          ToUtf8(app_));
             reported_before_.clear();
             reported_valid_ = false;
+            last_caret_ = RECT{};
             if (notify_hwnd_) {
                 SetTimer(notify_hwnd_, kSurroundingTimer, kSurroundingPollMs,
                          nullptr);
@@ -1066,6 +1079,7 @@ private:
         context_after_.clear();
         reported_before_.clear();
         reported_valid_ = false;
+        last_caret_ = RECT{};
         context_.Reset();
         document_.Reset();
     }
@@ -1299,6 +1313,10 @@ private:
         if (FAILED(view->GetTextExt(ec, range.Get(), &rect, &clipped))) {
             return false;
         }
+        if (rect.left == 0 && rect.top == 0 && rect.right == 0 &&
+            rect.bottom == 0) {
+            return false;
+        }
         if (rect.bottom <= rect.top) rect.bottom = rect.top + 24;
         *out = rect;
         return true;
@@ -1379,7 +1397,10 @@ private:
             if (commit || update_composition) applied = SUCCEEDED(edit);
         }
         // The strip lives in the engine; tell it where the text is now.
-        if (have_caret && session_) IpcClient::Instance().SendCaret(session_, caret);
+        if (have_caret && session_) {
+            last_caret_ = caret;
+            IpcClient::Instance().SendCaret(session_, caret);
+        }
 
         if (commit) {
             // The engine reset the chain's buffer when it decided the commit.
@@ -1533,6 +1554,7 @@ private:
     // the first read after a session starts: that read is only the baseline.
     std::wstring reported_before_;
     bool reported_valid_ = false;
+    RECT last_caret_{};
     bool thread_focused_ = false;
     TfGuidAtom attr_atom_ = 0;
     std::wstring composition_text_;

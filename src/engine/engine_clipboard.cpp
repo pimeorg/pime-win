@@ -29,6 +29,7 @@ uint64_t g_last_ctrl_c_tick = 0;
 UINT g_hotkey_mods = MOD_WIN;
 UINT g_hotkey_vk = 'V';
 bool g_hotkey_off = false;
+DWORD g_hotkey_last_err = 0;
 }  // namespace
 
 ClipboardPolicy CurrentPolicy() {
@@ -196,17 +197,22 @@ bool RegisterClipboardHotkey() {
     if (g_hotkey_off) return true;
     if (RegisterHotKey(g_wake, kClipboardHotkeyId, g_hotkey_mods, g_hotkey_vk)) {
         g_clipboard_hotkey = true;
+        g_hotkey_last_err = 0;
         WriteLog(LogLevel::Info, "engine",
                  "clipboard hotkey registered mods=" +
                      std::to_string(g_hotkey_mods) +
                      " vk=" + std::to_string(g_hotkey_vk));
         return true;
     }
-    WriteLog(LogLevel::Warn, "engine",
-             "clipboard hotkey unavailable mods=" +
-                 std::to_string(g_hotkey_mods) +
-                 " vk=" + std::to_string(g_hotkey_vk) +
-                 " err=" + std::to_string(GetLastError()));
+    const DWORD err = GetLastError();
+    if (err != g_hotkey_last_err) {
+        g_hotkey_last_err = err;
+        WriteLog(LogLevel::Warn, "engine",
+                 "clipboard hotkey unavailable mods=" +
+                     std::to_string(g_hotkey_mods) +
+                     " vk=" + std::to_string(g_hotkey_vk) +
+                     " err=" + std::to_string(err));
+    }
     return false;
 }
 
@@ -238,6 +244,7 @@ void ApplyClipboardHotkey() {
     g_hotkey_mods = mods;
     g_hotkey_vk = vk;
     g_hotkey_off = off;
+    g_hotkey_last_err = 0;
     if (!off) RegisterClipboardHotkey();
 }
 

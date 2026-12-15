@@ -1866,6 +1866,45 @@ DWORD WINAPI ServeThread(void*) {
     }
 }
 
+bool AttachInteractiveDesktop() {
+    auto object_name = [](HANDLE obj) -> std::wstring {
+        if (!obj) return {};
+        wchar_t buf[128] = {};
+        DWORD needed = 0;
+        if (!GetUserObjectInformationW(obj, UOI_NAME, buf, sizeof(buf),
+                                       &needed)) {
+            return {};
+        }
+        return buf;
+    };
+
+    HWINSTA station = GetProcessWindowStation();
+    if (_wcsicmp(object_name(station).c_str(), L"WinSta0") != 0) {
+        HWINSTA winsta0 =
+            OpenWindowStationW(L"WinSta0", FALSE, WINSTA_ALL_ACCESS);
+        if (!winsta0 || !SetProcessWindowStation(winsta0)) {
+            if (winsta0) CloseWindowStation(winsta0);
+            return false;
+        }
+        station = winsta0;
+    }
+
+    HDESK current = GetThreadDesktop(GetCurrentThreadId());
+    if (_wcsicmp(object_name(current).c_str(), L"Default") != 0) {
+        constexpr ACCESS_MASK kDesktopAccess =
+            DESKTOP_CREATEWINDOW | DESKTOP_CREATEMENU | DESKTOP_HOOKCONTROL |
+            DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS | DESKTOP_ENUMERATE |
+            DESKTOP_SWITCHDESKTOP;
+        HDESK def = OpenDesktopW(L"Default", 0, FALSE, kDesktopAccess);
+        if (!def) return false;
+        if (!SetThreadDesktop(def)) {
+            CloseDesktop(def);
+            return false;
+        }
+    }
+    return true;
+}
+
 bool AlreadyRunning() {
     std::wstring name = EnginePipeName();
     const size_t slash = name.rfind(L'\\');
@@ -1880,6 +1919,12 @@ bool AlreadyRunning() {
 void RunServer() {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     InitLog(DataDirectory());
+
+    if (!AttachInteractiveDesktop()) {
+        WriteLog(LogLevel::Error, "engine",
+                 "refusing to start outside interactive WinSta0\\Default");
+        ExitProcess(1);
+    }
 
     if (AlreadyRunning()) {
         WriteLog(LogLevel::Info, "engine", "already running");

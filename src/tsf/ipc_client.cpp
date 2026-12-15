@@ -19,6 +19,7 @@ bool SpawnEngine(const std::wstring& exe) {
     std::wstring cmd = QuoteArg(exe) + L" --serve";
     STARTUPINFOW si{};
     si.cb = sizeof(si);
+    si.lpDesktop = const_cast<LPWSTR>(L"winsta0\\default");
     PROCESS_INFORMATION pi{};
 
     if (!IsElevated()) {
@@ -105,14 +106,14 @@ void IpcClient::Supervise() {
             // have exited or been replaced, but a tight poll must not fork a
             // process per attempt. Extra hosts racing here lose the singleton
             // mutex and exit immediately.
-            if (failures == 0 || failures % 40 == 0) {
+            if (failures == 0 || failures == 20 || failures >= 40) {
                 if (!SpawnEngine(engine_exe_)) {
                     WriteLog(LogLevel::Error, "ipc",
                              "spawn failed: " + ToUtf8(engine_exe_));
                 }
             }
             ++failures;
-            if (failures > 40) delay = std::min<DWORD>(delay * 2, 30000);
+            if (failures > 40) delay = std::min<DWORD>(delay * 2, 2000);
             for (DWORD slept = 0; slept < delay && !stopping_; slept += 50) Sleep(50);
             continue;
         }
@@ -287,6 +288,10 @@ bool IpcClient::ReopenSessions() {
     std::vector<std::pair<SessionId, Tracked>> snapshot;
     {
         std::lock_guard<std::mutex> lock(sessions_mutex_);
+        remote_to_local_.clear();
+        for (auto& entry : sessions_) {
+            entry.second.remote = 0;
+        }
         for (const auto& entry : sessions_) snapshot.emplace_back(entry.first, entry.second);
     }
     for (const auto& entry : snapshot) {
@@ -298,12 +303,41 @@ bool IpcClient::ReopenSessions() {
         Message reply;
         if (!Request(MsgKind::OpenSession, 0, 0, writer.data(), &reply)) continue;
         if (!reply.session) continue;
-        std::lock_guard<std::mutex> lock(sessions_mutex_);
-        Tracked& tracked = sessions_[entry.first];
-        tracked.remote = reply.session;
-        ByteReader reader(reply.payload.data(), reply.payload.size());
-        DecodeInputState(reader, &tracked.state);
-        remote_to_local_[reply.session] = entry.first;
+        bool restore_focus = false;
+        bool restore_caret = false;
+        RECT caret{};
+        bool closed_concurrently = false;
+        {
+            std::lock_guard<std::mutex> lock(sessions_mutex_);
+            const auto it = sessions_.find(entry.first);
+            if (it == sessions_.end()) {
+                closed_concurrently = true;
+            } else {
+                Tracked& tracked = it->second;
+                tracked.remote = reply.session;
+                ByteReader reader(reply.payload.data(), reply.payload.size());
+                DecodeInputState(reader, &tracked.state);
+                remote_to_local_[reply.session] = entry.first;
+                restore_focus = tracked.focused;
+                restore_caret = tracked.has_caret;
+                caret = tracked.caret;
+            }
+        }
+        if (closed_concurrently) {
+            Message close;
+            close.kind = MsgKind::CloseSession;
+            close.session = reply.session;
+            std::lock_guard<std::mutex> lock(write_mutex_);
+            WriteMessage(pipe_, close);
+            continue;
+        }
+        if (restore_caret) SendCaret(entry.first, caret);
+        if (restore_focus) {
+            Focus(entry.first, true);
+            if (entry.second.notify) {
+                PostMessageW(entry.second.notify, kEngineWakeMessage, 0, 0);
+            }
+        }
     }
     return true;
 }
@@ -343,8 +377,8 @@ SessionId IpcClient::OpenSession(HWND notify, const std::wstring& app,
 }
 
 void IpcClient::CloseSession(SessionId session) {
-    if (!ready_ || !session) return;
-    Send(MsgKind::CloseSession, session, 0, std::string());
+    if (!session) return;
+    if (ready_) Send(MsgKind::CloseSession, session, 0, std::string());
     std::lock_guard<std::mutex> lock(sessions_mutex_);
     const auto it = sessions_.find(session);
     if (it == sessions_.end()) return;
@@ -407,6 +441,11 @@ KeyResult IpcClient::Select(SessionId session, uint32_t index) {
 
 void IpcClient::Focus(SessionId session, bool focused,
                       std::vector<UiCommand>* commands) {
+    {
+        std::lock_guard<std::mutex> lock(sessions_mutex_);
+        const auto it = sessions_.find(session);
+        if (it != sessions_.end()) it->second.focused = focused;
+    }
     Message reply;
     if (!Request(MsgKind::Focus, session, focused ? 1 : 0, std::string(),
                  &reply)) {
@@ -446,6 +485,14 @@ void IpcClient::SetMode(SessionId session, const RECT& caret, bool chinese,
 }
 
 void IpcClient::SendCaret(SessionId session, const RECT& caret) {
+    {
+        std::lock_guard<std::mutex> lock(sessions_mutex_);
+        const auto it = sessions_.find(session);
+        if (it != sessions_.end()) {
+            it->second.caret = caret;
+            it->second.has_caret = true;
+        }
+    }
     ByteWriter writer;
     WriteCaret(writer, caret);
     Send(MsgKind::CaretRect, session, 0, writer.data());

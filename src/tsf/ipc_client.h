@@ -109,6 +109,9 @@ private:
         uint32_t field_type = 0;
         uint32_t host_caps = 0;
         uint32_t page_size = 0;
+        bool focused = false;
+        bool has_caret = false;
+        RECT caret{};
         InputState state;
     };
 
