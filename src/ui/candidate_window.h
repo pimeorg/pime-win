@@ -154,6 +154,14 @@ private:
         D2D1_RECT_F rect{};
         CandidateItem item;
         int index = 0;  // absolute index in the clipboard panel
+        float label_width = 0.0f;
+        float text_width = 0.0f;
+        float bold_text_width = 0.0f;
+        float comment_width = 0.0f;
+        Microsoft::WRL::ComPtr<IDWriteTextLayout> label_layout;
+        Microsoft::WRL::ComPtr<IDWriteTextLayout> text_layout;
+        Microsoft::WRL::ComPtr<IDWriteTextLayout> bold_text_layout;
+        Microsoft::WRL::ComPtr<IDWriteTextLayout> comment_layout;
     };
     struct HitBox {
         D2D1_RECT_F rect{};
@@ -243,8 +251,10 @@ private:
     std::deque<std::wstring> wic_lru_;
     std::map<std::wstring, Microsoft::WRL::ComPtr<ID2D1Bitmap>> thumbnails_;
 
-    Microsoft::WRL::ComPtr<IWICBitmap> bitmap_;
-    Microsoft::WRL::ComPtr<ID2D1RenderTarget> target_;
+    Microsoft::WRL::ComPtr<ID2D1DCRenderTarget> target_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> hi_brush_;
+    Microsoft::WRL::ComPtr<ID2D1StrokeStyle> round_stroke_;
     HDC memory_dc_ = nullptr;
     HBITMAP dib_ = nullptr;
     HGDIOBJ old_bitmap_ = nullptr;

@@ -346,18 +346,19 @@ bool ParseTextDict(const std::vector<uint8_t>& bytes,
             continue;
         }
 
-        std::vector<std::string_view> fields;
+        std::string_view fields[8];
+        size_t field_count = 0;
         size_t start = 0;
-        for (;;) {
+        while (field_count < 8) {
             const size_t tab = line.find('\t', start);
             if (tab == std::string_view::npos) {
-                fields.push_back(line.substr(start));
+                fields[field_count++] = line.substr(start);
                 break;
             }
-            fields.push_back(line.substr(start, tab - start));
+            fields[field_count++] = line.substr(start, tab - start);
             start = tab + 1;
         }
-        if (fields.size() < 2) {
+        if (field_count < 2) {
             if (skipped) ++(*skipped);
             continue;
         }
@@ -372,7 +373,7 @@ bool ParseTextDict(const std::vector<uint8_t>& bytes,
             ci = 0;
             ti = 1;
         }
-        if (static_cast<size_t>(std::max(ti, ci)) >= fields.size()) {
+        if (static_cast<size_t>(std::max(ti, ci)) >= field_count) {
             if (skipped) ++(*skipped);
             continue;
         }
@@ -387,7 +388,7 @@ bool ParseTextDict(const std::vector<uint8_t>& bytes,
             continue;
         }
         int32_t freq = 500;
-        if (wi >= 0 && static_cast<size_t>(wi) < fields.size()) {
+        if (wi >= 0 && static_cast<size_t>(wi) < field_count) {
             const std::string_view ws = TrimSv(fields[wi]);
             if (!ws.empty()) {
                 bool neg = false;
@@ -449,9 +450,10 @@ PdictCompileResult WritePdictFile(const std::vector<PdictEntry>& entries,
     PdictCompileResult res;
     res.output_path = out_path;
 
-    // Deduplicate (key, text) keeping max freq (or negative suppression if delta).
+    // Deduplicate (key, text) via flat sort instead of a 50k+ node std::map.
     const bool allow_neg = (opts.flags & 1u) != 0;
-    std::map<std::pair<std::string, std::string>, int32_t> merged;
+    std::vector<PdictEntry> prim;
+    prim.reserve(entries.size());
     for (const auto& e : entries) {
         if (e.key.empty() || e.key.size() > 63 || e.text.empty() ||
             e.text.size() > 95) {
@@ -462,47 +464,73 @@ PdictCompileResult WritePdictFile(const std::vector<PdictEntry>& entries,
             ++res.skipped;
             continue;
         }
-        auto slot = std::make_pair(e.key, e.text);
-        auto it = merged.find(slot);
-        if (it == merged.end() || e.freq > it->second ||
-            (allow_neg && e.freq < 0)) {
-            merged[slot] = e.freq;
-        }
+        prim.push_back(e);
     }
 
-    std::vector<PdictEntry> prim;
-    prim.reserve(merged.size());
-    for (const auto& kv : merged) {
-        prim.push_back(PdictEntry{kv.first.first, kv.first.second, kv.second});
-    }
-    std::sort(prim.begin(), prim.end(), [](const PdictEntry& a, const PdictEntry& b) {
+    // Sort by (key, text) with winning weight first: negative suppression wins
+    // when allow_neg, otherwise highest freq wins.
+    std::sort(prim.begin(), prim.end(), [allow_neg](const PdictEntry& a, const PdictEntry& b) {
         if (a.key != b.key) return a.key < b.key;
-        if (a.freq != b.freq) return a.freq > b.freq;
-        return a.text < b.text;
+        if (a.text != b.text) return a.text < b.text;
+        if (allow_neg) {
+            const bool an = a.freq < 0;
+            const bool bn = b.freq < 0;
+            if (an != bn) return an;
+        }
+        return a.freq > b.freq;
     });
+    size_t write_idx = 0;
+    for (size_t i = 0; i < prim.size(); ++i) {
+        if (write_idx > 0 && prim[i].key == prim[write_idx - 1].key &&
+            prim[i].text == prim[write_idx - 1].text) {
+            continue;
+        }
+        if (write_idx != i) prim[write_idx] = std::move(prim[i]);
+        ++write_idx;
+    }
+    prim.resize(write_idx);
+
+    // Re-order within each equal-key group by (freq desc, text asc).
+    size_t grp_start = 0;
+    while (grp_start < prim.size()) {
+        size_t grp_end = grp_start + 1;
+        while (grp_end < prim.size() && prim[grp_end].key == prim[grp_start].key)
+            ++grp_end;
+        if (grp_end - grp_start > 1) {
+            std::sort(prim.begin() + static_cast<ptrdiff_t>(grp_start),
+                      prim.begin() + static_cast<ptrdiff_t>(grp_end),
+                      [](const PdictEntry& a, const PdictEntry& b) {
+                          if (a.freq != b.freq) return a.freq > b.freq;
+                          return a.text < b.text;
+                      });
+        }
+        grp_start = grp_end;
+    }
 
     // Pack primary 4 KB blocks + 64-byte sparse index.
     std::vector<uint8_t> prim_idx;
     std::vector<uint8_t> prim_data;
+    prim_idx.reserve((prim.size() / 120 + 2) * 64);
+    prim_data.reserve((prim.size() / 120 + 2) * kBlockSize);
     uint32_t prim_blocks = 0;
     {
         std::vector<uint8_t> cur;
+        cur.reserve(kBlockSize);
         uint16_t cur_count = 0;
         std::string first_key;
         auto flush = [&]() {
             if (cur_count == 0) return;
             const uint8_t fk_len = static_cast<uint8_t>(std::min<size_t>(first_key.size(), 63));
-            prim_idx.push_back(fk_len);
-            prim_idx.insert(prim_idx.end(), first_key.begin(), first_key.begin() + fk_len);
-            prim_idx.insert(prim_idx.end(), 63 - fk_len, 0);
+            const size_t idx_off = prim_idx.size();
+            prim_idx.resize(idx_off + 64, 0);
+            prim_idx[idx_off] = fk_len;
+            std::memcpy(prim_idx.data() + idx_off + 1, first_key.data(), fk_len);
 
-            std::vector<uint8_t> blk;
-            blk.reserve(kBlockSize);
-            WrU16(blk, cur_count);
-            WrU16(blk, 0);
-            blk.insert(blk.end(), cur.begin(), cur.end());
-            blk.resize(kBlockSize, 0);
-            prim_data.insert(prim_data.end(), blk.begin(), blk.end());
+            const size_t blk_off = prim_data.size();
+            prim_data.resize(blk_off + kBlockSize, 0);
+            prim_data[blk_off] = static_cast<uint8_t>(cur_count & 0xffu);
+            prim_data[blk_off + 1] = static_cast<uint8_t>((cur_count >> 8) & 0xffu);
+            std::memcpy(prim_data.data() + blk_off + 4, cur.data(), cur.size());
             ++prim_blocks;
             cur.clear();
             cur_count = 0;
@@ -515,11 +543,14 @@ PdictCompileResult WritePdictFile(const std::vector<PdictEntry>& entries,
                 flush();
             }
             if (cur_count == 0) first_key = e.key;
-            cur.push_back(static_cast<uint8_t>(e.key.size()));
-            cur.push_back(static_cast<uint8_t>(e.text.size()));
-            WrI32(cur, e.freq);
-            cur.insert(cur.end(), e.key.begin(), e.key.end());
-            cur.insert(cur.end(), e.text.begin(), e.text.end());
+            const size_t off = cur.size();
+            cur.resize(off + rec_len);
+            uint8_t* dst = cur.data() + off;
+            dst[0] = static_cast<uint8_t>(e.key.size());
+            dst[1] = static_cast<uint8_t>(e.text.size());
+            std::memcpy(dst + 2, &e.freq, 4);
+            std::memcpy(dst + 6, e.key.data(), e.key.size());
+            std::memcpy(dst + 6 + e.key.size(), e.text.data(), e.text.size());
             ++cur_count;
         }
         flush();
@@ -531,62 +562,98 @@ PdictCompileResult WritePdictFile(const std::vector<PdictEntry>& entries,
     uint32_t init_blocks = 0;
     uint32_t init_count = 0;
     if (opts.build_initials) {
-        std::map<std::string, std::vector<const PdictEntry*>> buckets;
+        struct InitRef {
+            char ini[12];
+            uint8_t ini_len;
+            const PdictEntry* entry;
+        };
+        std::vector<InitRef> refs;
+        refs.reserve(prim.size());
         for (const auto& e : prim) {
             if (e.freq <= 0) continue;
-            std::string ini = InitialsOf(e.key);
-            if (!ini.empty()) buckets[std::move(ini)].push_back(&e);
+            InitRef r{};
+            bool at_start = true;
+            uint8_t syls = 0;
+            for (char c : e.key) {
+                if (c == ' ') {
+                    at_start = true;
+                } else if (at_start) {
+                    if (syls < 9) r.ini[syls] = c;
+                    ++syls;
+                    at_start = false;
+                }
+            }
+            if (syls >= 2 && syls <= 8) {
+                r.ini_len = syls;
+                r.entry = &e;
+                refs.push_back(r);
+            }
         }
+        std::sort(refs.begin(), refs.end(), [](const InitRef& a, const InitRef& b) {
+            const std::string_view sa(a.ini, a.ini_len);
+            const std::string_view sb(b.ini, b.ini_len);
+            if (sa != sb) return sa < sb;
+            if (a.entry->freq != b.entry->freq) return a.entry->freq > b.entry->freq;
+            if (a.entry->key != b.entry->key) return a.entry->key < b.entry->key;
+            return a.entry->text < b.entry->text;
+        });
+
+        init_idx.reserve((refs.size() / 120 + 2) * 16);
+        init_data.reserve((refs.size() / 120 + 2) * kBlockSize);
         std::vector<uint8_t> cur;
+        cur.reserve(kBlockSize);
         uint16_t cur_count = 0;
-        std::string first_init;
+        std::string_view first_init;
         auto flush = [&]() {
             if (cur_count == 0) return;
             const uint8_t fi_len = static_cast<uint8_t>(std::min<size_t>(first_init.size(), 15));
-            init_idx.push_back(fi_len);
-            init_idx.insert(init_idx.end(), first_init.begin(), first_init.begin() + fi_len);
-            init_idx.insert(init_idx.end(), 15 - fi_len, 0);
+            const size_t idx_off = init_idx.size();
+            init_idx.resize(idx_off + 16, 0);
+            init_idx[idx_off] = fi_len;
+            std::memcpy(init_idx.data() + idx_off + 1, first_init.data(), fi_len);
 
-            std::vector<uint8_t> blk;
-            blk.reserve(kBlockSize);
-            WrU16(blk, cur_count);
-            WrU16(blk, 0);
-            blk.insert(blk.end(), cur.begin(), cur.end());
-            blk.resize(kBlockSize, 0);
-            init_data.insert(init_data.end(), blk.begin(), blk.end());
+            const size_t blk_off = init_data.size();
+            init_data.resize(blk_off + kBlockSize, 0);
+            init_data[blk_off] = static_cast<uint8_t>(cur_count & 0xffu);
+            init_data[blk_off + 1] = static_cast<uint8_t>((cur_count >> 8) & 0xffu);
+            std::memcpy(init_data.data() + blk_off + 4, cur.data(), cur.size());
             ++init_blocks;
             cur.clear();
             cur_count = 0;
-            first_init.clear();
+            first_init = {};
         };
 
-        for (auto& kv : buckets) {
-            auto& vec = kv.second;
-            std::sort(vec.begin(), vec.end(),
-                      [](const PdictEntry* a, const PdictEntry* b) {
-                          if (a->freq != b->freq) return a->freq > b->freq;
-                          if (a->key != b->key) return a->key < b->key;
-                          return a->text < b->text;
-                      });
-            const size_t limit = std::min<size_t>(vec.size(), opts.init_topk);
-            for (size_t i = 0; i < limit; ++i) {
-                const PdictEntry& e = *vec[i];
-                const size_t rec_len = 8 + kv.first.size() + e.key.size() + e.text.size();
+        size_t i = 0;
+        while (i < refs.size()) {
+            const std::string_view key_sv(refs[i].ini, refs[i].ini_len);
+            size_t j = i + 1;
+            while (j < refs.size() &&
+                   std::string_view(refs[j].ini, refs[j].ini_len) == key_sv) {
+                ++j;
+            }
+            const size_t limit = std::min<size_t>(j - i, opts.init_topk);
+            for (size_t k = 0; k < limit; ++k) {
+                const PdictEntry& e = *refs[i + k].entry;
+                const size_t rec_len = 8 + key_sv.size() + e.key.size() + e.text.size();
                 if (4 + cur.size() + rec_len > kBlockSize || cur_count == 65535) {
                     flush();
                 }
-                if (cur_count == 0) first_init = kv.first;
-                cur.push_back(static_cast<uint8_t>(kv.first.size()));
-                cur.push_back(static_cast<uint8_t>(e.key.size()));
-                cur.push_back(static_cast<uint8_t>(e.text.size()));
-                cur.push_back(0);
-                WrI32(cur, e.freq);
-                cur.insert(cur.end(), kv.first.begin(), kv.first.end());
-                cur.insert(cur.end(), e.key.begin(), e.key.end());
-                cur.insert(cur.end(), e.text.begin(), e.text.end());
+                if (cur_count == 0) first_init = key_sv;
+                const size_t off = cur.size();
+                cur.resize(off + rec_len);
+                uint8_t* dst = cur.data() + off;
+                dst[0] = static_cast<uint8_t>(key_sv.size());
+                dst[1] = static_cast<uint8_t>(e.key.size());
+                dst[2] = static_cast<uint8_t>(e.text.size());
+                dst[3] = 0;
+                std::memcpy(dst + 4, &e.freq, 4);
+                std::memcpy(dst + 8, key_sv.data(), key_sv.size());
+                std::memcpy(dst + 8 + key_sv.size(), e.key.data(), e.key.size());
+                std::memcpy(dst + 8 + key_sv.size() + e.key.size(), e.text.data(), e.text.size());
                 ++cur_count;
                 ++init_count;
             }
+            i = j;
         }
         flush();
     }

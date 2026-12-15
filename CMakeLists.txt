@@ -74,7 +74,26 @@ add_library(pime_lua STATIC
 target_include_directories(pime_lua PUBLIC "${PIME_LUA_DIR}")
 target_compile_definitions(pime_lua PRIVATE _CRT_SECURE_NO_WARNINGS)
 set_target_properties(pime_lua PROPERTIES C_STANDARD 99)
+find_program(PIME_CLANG_CL NAMES clang-cl
+    PATHS
+        "$ENV{ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/windows-x86_64/bin"
+        "E:/andiod/andriod-sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/windows-x86_64/bin"
+        "$ENV{LLVMInstallDir}/bin"
+        "$ENV{ProgramFiles}/LLVM/bin"
+)
+if(PIME_CLANG_CL)
+    set_target_properties(pime_lua PROPERTIES
+        C_COMPILER_LAUNCHER
+        "${CMAKE_COMMAND};-DCLANG_CL=${PIME_CLANG_CL};-DEXTRA_DEFS=-DLUA_USE_JUMPTABLE=1;-P;${CMAKE_CURRENT_SOURCE_DIR}/cmake/ClangClLauncher.cmake;--"
+    )
+endif()
 
+add_compile_options(
+    "$<$<AND:$<CONFIG:Release>,$<OR:$<COMPILE_LANGUAGE:C>,$<COMPILE_LANGUAGE:CXX>>>:/Oi;/Ot;/Gy;/Gw;/arch:AVX2>"
+)
+add_link_options(
+    "$<$<CONFIG:Release>:/OPT:REF;/OPT:ICF>"
+)
 # The kernel is linked statically: an in-proc TSF DLL is loaded into arbitrary
 # applications, and DLL search order would not find pime_core.dll next to it.
 set(PIME_BUILD_SHARED OFF CACHE BOOL "" FORCE)
@@ -272,4 +291,17 @@ if(PIME_WIN_BUILD_TESTS)
     add_dependencies(pime_win_tests pime_dist)
     add_test(NAME pime_win_tests
         COMMAND pime_win_tests --res "${PIME_DIST_DIR}")
+
+    add_executable(pime_win_bench
+        tests/bench_main.cpp
+        src/engine/clipboard_io.cpp
+        src/ui/candidate_window.cpp
+    )
+    target_compile_definitions(pime_win_bench PRIVATE
+        UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_include_directories(pime_win_bench PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_compile_options(pime_win_bench PRIVATE /utf-8 /W4 /permissive-)
+    target_link_libraries(pime_win_bench PRIVATE
+        pime_host advapi32 shell32 ole32 user32 gdi32 imm32 shcore d2d1 dwrite
+        dwmapi windowscodecs comdlg32 winhttp crypt32 runtimeobject)
 endif()

@@ -553,6 +553,14 @@ void CandidateWindow::Destroy() {
         DestroyWindow(hwnd_);
         hwnd_ = nullptr;
     }
+    items_.clear();
+    thumbnails_.clear();
+    wic_cache_.clear();
+    wic_lru_.clear();
+    brush_.Reset();
+    hi_brush_.Reset();
+    round_stroke_.Reset();
+    target_.Reset();
     if (old_bitmap_ && memory_dc_) SelectObject(memory_dc_, old_bitmap_);
     old_bitmap_ = nullptr;
     if (dib_) {
@@ -564,13 +572,11 @@ void CandidateWindow::Destroy() {
         memory_dc_ = nullptr;
     }
     dib_bits_ = nullptr;
-    thumbnails_.clear();
-    wic_cache_.clear();
-    wic_lru_.clear();
-    target_.Reset();
+    cap_width_ = cap_height_ = 0;
     text_format_.Reset();
     text_bold_format_.Reset();
     label_format_.Reset();
+    comment_format_.Reset();
     center_small_format_.Reset();
     chip_format_.Reset();
     clip_format_.Reset();
@@ -644,9 +650,10 @@ void CandidateWindow::SetDark(bool dark) {
 void CandidateWindow::SetStyle(bool vertical, uint32_t font_dip) {
     font_dip = std::clamp(font_dip, 12u, 24u);
     if (vertical == vertical_ && font_dip == font_dip_) return;
+    const bool font_changed = (font_dip != font_dip_);
     vertical_ = vertical;
     font_dip_ = font_dip;
-    CreateFormats();
+    if (font_changed) CreateFormats();
     if (!visible_) return;
     if (badge_) {
         ShowModeBadge(chinese_, caret_);
@@ -663,6 +670,15 @@ void CandidateWindow::SetStyle(bool vertical, uint32_t font_dip) {
 
 void CandidateWindow::CreateFormats() {
     if (!dwrite_) return;
+    auto attach_ellipsis = [&](IDWriteTextFormat* fmt) {
+        if (!fmt) return;
+        DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+        ComPtr<IDWriteInlineObject> ellipsis;
+        if (SUCCEEDED(dwrite_->CreateEllipsisTrimmingSign(
+                fmt, ellipsis.GetAddressOf()))) {
+            fmt->SetTrimming(&trimming, ellipsis.Get());
+        }
+    };
     const float size = static_cast<float>(font_dip_);
     text_format_ = MakeFormat(dwrite_.Get(), L"Microsoft YaHei UI", size,
                               DWRITE_TEXT_ALIGNMENT_LEADING);
@@ -693,6 +709,7 @@ void CandidateWindow::CreateFormats() {
     }
     clip_search_format_ = MakeFormat(dwrite_.Get(), L"Microsoft YaHei UI",
                                      11.5f, DWRITE_TEXT_ALIGNMENT_LEADING);
+    attach_ellipsis(clip_search_format_.Get());
     clip_tab_format_ = MakeFormat(dwrite_.Get(), L"Microsoft YaHei UI", 11.0f,
                                   DWRITE_TEXT_ALIGNMENT_CENTER,
                                   DWRITE_FONT_WEIGHT_MEDIUM);
@@ -706,6 +723,7 @@ void CandidateWindow::CreateFormats() {
     }
     meta_format_ = MakeFormat(dwrite_.Get(), L"Microsoft YaHei UI", 10.5f,
                               DWRITE_TEXT_ALIGNMENT_LEADING);
+    attach_ellipsis(meta_format_.Get());
     row_height_ = std::max(34.0f, std::ceil(size * 1.9f));
 }
 
@@ -779,6 +797,12 @@ void CandidateWindow::ShowUrl(const std::wstring& text, const RECT& caret) {
 }
 
 void CandidateWindow::SetClipboardStyle(const ClipboardStyle& style) {
+    if (style_.density == style.density &&
+        style_.show_source == style.show_source &&
+        style_.paused == style.paused &&
+        std::memcmp(style_.tabs, style.tabs, sizeof(style_.tabs)) == 0) {
+        return;
+    }
     style_ = style;
     if (visible_ && clipboard_) {
         LayoutClipboard();
@@ -1074,44 +1098,86 @@ void CandidateWindow::LayoutClipboard() {
 void CandidateWindow::LayoutCandidates() {
     items_.clear();
     hits_.clear();
+    items_.reserve(raw_items_.size());
     const float top = kShadowMargin;
     const float row = row_height_;
-    auto item_width = [&](const CandidateItem& item) {
-        const float label_width =
-            item.label.empty()
-                ? 0.0f
-                : (url_ ? (MeasureText(dwrite_.Get(), label_format_.Get(),
-                                       item.label) +
-                           14.0f)
-                        : std::max(10.0f, MeasureText(dwrite_.Get(),
-                                                      label_format_.Get(),
-                                                      item.label)));
-        const float text_width =
-            MeasureText(dwrite_.Get(), text_format_.Get(), item.text);
-        const float comment_width =
-            MeasureText(dwrite_.Get(), comment_format_.Get(), item.comment);
-        float width = 8.0f + label_width +
+    const float box_h = vertical_ && !url_ ? (row - 2.0f) : (row - 4.0f);
+
+    auto make_box = [&](const CandidateItem& item) -> std::pair<ItemBox, float> {
+        ItemBox box;
+        box.item = item;
+        if (!item.label.empty() && label_format_) {
+            if (SUCCEEDED(dwrite_->CreateTextLayout(
+                    item.label.c_str(), static_cast<UINT32>(item.label.size()),
+                    label_format_.Get(), 512.0f, box_h, &box.label_layout))) {
+                DWRITE_TEXT_METRICS m{};
+                if (SUCCEEDED(box.label_layout->GetMetrics(&m))) {
+                    box.label_width =
+                        url_ ? m.widthIncludingTrailingWhitespace
+                             : std::max(10.0f, m.widthIncludingTrailingWhitespace);
+                    box.label_layout->SetMaxWidth(box.label_width);
+                }
+            }
+        }
+        if (!item.text.empty() && text_format_) {
+            if (SUCCEEDED(dwrite_->CreateTextLayout(
+                    item.text.c_str(), static_cast<UINT32>(item.text.size()),
+                    text_format_.Get(), 2048.0f, box_h, &box.text_layout))) {
+                DWRITE_TEXT_METRICS m{};
+                if (SUCCEEDED(box.text_layout->GetMetrics(&m))) {
+                    box.text_width = m.widthIncludingTrailingWhitespace;
+                }
+            }
+            if (text_bold_format_ &&
+                SUCCEEDED(dwrite_->CreateTextLayout(
+                    item.text.c_str(), static_cast<UINT32>(item.text.size()),
+                    text_bold_format_.Get(), 2048.0f, box_h,
+                    &box.bold_text_layout))) {
+                DWRITE_TEXT_METRICS m{};
+                if (SUCCEEDED(box.bold_text_layout->GetMetrics(&m))) {
+                    box.bold_text_width = m.widthIncludingTrailingWhitespace;
+                }
+            }
+        }
+        if (!item.comment.empty() && comment_format_) {
+            if (SUCCEEDED(dwrite_->CreateTextLayout(
+                    item.comment.c_str(),
+                    static_cast<UINT32>(item.comment.size()),
+                    comment_format_.Get(), 1024.0f, box_h,
+                    &box.comment_layout))) {
+                DWRITE_TEXT_METRICS m{};
+                if (SUCCEEDED(box.comment_layout->GetMetrics(&m))) {
+                    box.comment_width = m.widthIncludingTrailingWhitespace;
+                }
+            }
+        }
+        const float lw =
+            item.label.empty() ? 0.0f : (url_ ? (box.label_width + 14.0f) : box.label_width);
+        const float tw = std::max(box.text_width, box.bold_text_width);
+        float width = 8.0f + lw +
                       (item.label.empty() ? 0.0f : (url_ ? 8.0f : 5.0f)) +
-                      text_width + 8.0f;
-        if (!item.comment.empty()) width += 6.0f + comment_width;
-        return width;
+                      tw + 8.0f;
+        if (!item.comment.empty()) width += 6.0f + box.comment_width;
+        return {std::move(box), width};
     };
 
     if (vertical_ && !url_) {
         float widest = kMinVerticalWidth;
+        std::vector<float> widths;
+        widths.reserve(raw_items_.size());
         for (const auto& item : raw_items_) {
-            widest = std::max(widest, item_width(item));
+            auto [box, w] = make_box(item);
+            widest = std::max(widest, w);
+            box.index = static_cast<int>(items_.size());
+            items_.push_back(std::move(box));
+            widths.push_back(w);
         }
         const bool footer = has_prev_ || has_next_;
         const float footer_height = footer ? std::max(26.0f, row * 0.72f) : 0.0f;
         float y = top + 6.0f;
-        for (const auto& item : raw_items_) {
-            ItemBox box;
+        for (auto& box : items_) {
             box.rect = D2D1::RectF(kShadowMargin + 6.0f, y + 1.0f,
                                    kShadowMargin + 6.0f + widest, y + row - 1.0f);
-            box.item = item;
-            box.index = static_cast<int>(items_.size());
-            items_.push_back(std::move(box));
             y += row;
         }
         card_width_ = widest + 12.0f;
@@ -1140,10 +1206,8 @@ void CandidateWindow::LayoutCandidates() {
         const float bottom = top + row + 4.0f;
         float x = kShadowMargin + 8.0f;
         for (const auto& item : raw_items_) {
-            const float width = item_width(item);
-            ItemBox box;
+            auto [box, width] = make_box(item);
             box.rect = D2D1::RectF(x, top + 4.0f, x + width, bottom - 4.0f);
-            box.item = item;
             box.index = static_cast<int>(items_.size());
             items_.push_back(std::move(box));
             x += width + kItemGap;
@@ -1266,66 +1330,62 @@ bool CandidateWindow::EnsureTargets(float width_dip, float height_dip) {
     active_width_ = req_w;
     active_height_ = req_h;
 
-    if (target_ && req_w <= cap_width_ && req_h <= cap_height_) {
+    if (!target_) {
+        D2D1_RENDER_TARGET_PROPERTIES properties = D2D1::RenderTargetProperties(
+            D2D1_RENDER_TARGET_TYPE_DEFAULT,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
+                              D2D1_ALPHA_MODE_PREMULTIPLIED),
+            static_cast<float>(dpi_), static_cast<float>(dpi_),
+            D2D1_RENDER_TARGET_USAGE_NONE, D2D1_FEATURE_LEVEL_DEFAULT);
+        if (FAILED(d2d_->CreateDCRenderTarget(&properties,
+                                              target_.GetAddressOf()))) {
+            return false;
+        }
+        target_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        target_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        brush_.Reset();
+        hi_brush_.Reset();
+        thumbnails_.clear();
+    } else {
         target_->SetDpi(static_cast<float>(dpi_), static_cast<float>(dpi_));
-        return true;
     }
 
-    const UINT alloc_w = std::max(cap_width_, (req_w + 63u) & ~63u);
-    const UINT alloc_h = std::max(cap_height_, (req_h + 63u) & ~63u);
+    if (!memory_dc_ || !dib_ || req_w > cap_width_ || req_h > cap_height_) {
+        const UINT alloc_w = std::max(cap_width_, (req_w + 63u) & ~63u);
+        const UINT alloc_h = std::max(cap_height_, (req_h + 63u) & ~63u);
+        if (memory_dc_) {
+            if (old_bitmap_) SelectObject(memory_dc_, old_bitmap_);
+            old_bitmap_ = nullptr;
+        } else {
+            HDC screen = GetDC(nullptr);
+            memory_dc_ = CreateCompatibleDC(screen);
+            ReleaseDC(nullptr, screen);
+            if (!memory_dc_) return false;
+        }
+        if (dib_) {
+            DeleteObject(dib_);
+            dib_ = nullptr;
+        }
+        dib_bits_ = nullptr;
+        cap_width_ = cap_height_ = 0;
 
-    // Crucial: ID2D1Bitmaps are bound to their creating ID2D1RenderTarget.
-    // Always drop device-bound thumbnails when recreating `target_`.
-    thumbnails_.clear();
-    target_.Reset();
-    bitmap_.Reset();
-    if (memory_dc_) {
-        if (old_bitmap_) SelectObject(memory_dc_, old_bitmap_);
-        old_bitmap_ = nullptr;
-        DeleteDC(memory_dc_);
-        memory_dc_ = nullptr;
+        BITMAPINFO info{};
+        info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        info.bmiHeader.biWidth = static_cast<LONG>(alloc_w);
+        info.bmiHeader.biHeight = -static_cast<LONG>(alloc_h);  // top-down
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB;
+        dib_ = CreateDIBSection(memory_dc_, &info, DIB_RGB_COLORS, &dib_bits_,
+                                nullptr, 0);
+        if (!dib_ || !dib_bits_) return false;
+        old_bitmap_ = SelectObject(memory_dc_, dib_);
+        cap_width_ = alloc_w;
+        cap_height_ = alloc_h;
     }
-    if (dib_) {
-        DeleteObject(dib_);
-        dib_ = nullptr;
-    }
-    dib_bits_ = nullptr;
-    cap_width_ = cap_height_ = 0;
 
-    if (FAILED(wic_->CreateBitmap(alloc_w, alloc_h, GUID_WICPixelFormat32bppPBGRA,
-                                  WICBitmapCacheOnLoad,
-                                  bitmap_.GetAddressOf()))) {
-        return false;
-    }
-    D2D1_RENDER_TARGET_PROPERTIES properties = D2D1::RenderTargetProperties(
-        D2D1_RENDER_TARGET_TYPE_DEFAULT,
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
-                          D2D1_ALPHA_MODE_PREMULTIPLIED),
-        static_cast<float>(dpi_), static_cast<float>(dpi_));
-    if (FAILED(d2d_->CreateWicBitmapRenderTarget(bitmap_.Get(), properties,
-                                                 target_.GetAddressOf()))) {
-        return false;
-    }
-    target_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-    target_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-
-    BITMAPINFO info{};
-    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    info.bmiHeader.biWidth = static_cast<LONG>(alloc_w);
-    info.bmiHeader.biHeight = -static_cast<LONG>(alloc_h);  // top-down
-    info.bmiHeader.biPlanes = 1;
-    info.bmiHeader.biBitCount = 32;
-    info.bmiHeader.biCompression = BI_RGB;
-    HDC screen = GetDC(nullptr);
-    memory_dc_ = CreateCompatibleDC(screen);
-    ReleaseDC(nullptr, screen);
-    dib_ = CreateDIBSection(memory_dc_, &info, DIB_RGB_COLORS, &dib_bits_,
-                            nullptr, 0);
-    if (!dib_ || !dib_bits_) return false;
-    old_bitmap_ = SelectObject(memory_dc_, dib_);
-    cap_width_ = alloc_w;
-    cap_height_ = alloc_h;
-    return true;
+    RECT sub_rect{0, 0, static_cast<LONG>(req_w), static_cast<LONG>(req_h)};
+    return SUCCEEDED(target_->BindDC(memory_dc_, &sub_rect));
 }
 
 ID2D1Bitmap* CandidateWindow::Thumbnail(const std::wstring& relative,
@@ -1400,7 +1460,8 @@ ID2D1Bitmap* CandidateWindow::Thumbnail(const std::wstring& relative,
 
 void CandidateWindow::PaintClipboardPreview(ID2D1SolidColorBrush* brush) {
     const Palette palette = PaletteFor(dark_);
-    const ComPtr<ID2D1StrokeStyle> round_stroke = MakeRoundStroke(d2d_.Get());
+    if (!round_stroke_) round_stroke_ = MakeRoundStroke(d2d_.Get());
+    const ComPtr<ID2D1StrokeStyle>& round_stroke = round_stroke_;
     const float top = kShadowMargin;
     const float left = kShadowMargin + 8.0f;
     const float right = kShadowMargin + kClipboardWidth - 8.0f;
@@ -1408,35 +1469,17 @@ void CandidateWindow::PaintClipboardPreview(ID2D1SolidColorBrush* brush) {
     auto draw = [&](const std::wstring& text, IDWriteTextFormat* format,
                     D2D1_RECT_F box, const D2D1_COLOR_F& color) {
         if (text.empty() || !format || box.right <= box.left) return;
-        ComPtr<IDWriteTextLayout> layout;
-        if (FAILED(dwrite_->CreateTextLayout(
-                text.c_str(), static_cast<UINT32>(text.size()), format,
-                box.right - box.left, box.bottom - box.top, &layout))) {
-            return;
-        }
         brush->SetColor(color);
-        target_->DrawTextLayout(D2D1::Point2F(box.left, box.top), layout.Get(),
-                                brush);
+        target_->DrawText(text.c_str(), static_cast<UINT32>(text.size()),
+                          format, box, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
     };
     auto draw_ellipsis = [&](const std::wstring& text, IDWriteTextFormat* format,
                              D2D1_RECT_F box, const D2D1_COLOR_F& color) {
         if (text.empty() || !format || box.right <= box.left) return;
-        ComPtr<IDWriteTextLayout> layout;
-        if (FAILED(dwrite_->CreateTextLayout(
-                text.c_str(), static_cast<UINT32>(text.size()), format,
-                box.right - box.left, box.bottom - box.top, &layout))) {
-            return;
-        }
-        DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
-        ComPtr<IDWriteInlineObject> ellipsis;
-        dwrite_->CreateEllipsisTrimmingSign(layout.Get(),
-                                            ellipsis.GetAddressOf());
-        layout->SetTrimming(&trimming, ellipsis.Get());
         brush->SetColor(color);
-        target_->DrawTextLayout(D2D1::Point2F(box.left, box.top), layout.Get(),
-                                brush);
+        target_->DrawText(text.c_str(), static_cast<UINT32>(text.size()),
+                          format, box, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
     };
-
     // Header: Back pill + metadata + Close cross.
     const D2D1_RECT_F back_rect =
         D2D1::RectF(left, top + 7.0f, left + 58.0f, top + kClipboardHeader - 7.0f);
@@ -1700,9 +1743,14 @@ void CandidateWindow::PaintClipboard(ID2D1SolidColorBrush* brush) {
     }
 
     const Palette palette = PaletteFor(dark_);
-    const ComPtr<ID2D1StrokeStyle> round_stroke = MakeRoundStroke(d2d_.Get());
-    ComPtr<ID2D1SolidColorBrush> hi_brush;
-    target_->CreateSolidColorBrush(palette.accent, &hi_brush);
+    if (!round_stroke_) round_stroke_ = MakeRoundStroke(d2d_.Get());
+    const ComPtr<ID2D1StrokeStyle>& round_stroke = round_stroke_;
+    if (!hi_brush_) {
+        target_->CreateSolidColorBrush(palette.accent, &hi_brush_);
+    } else {
+        hi_brush_->SetColor(palette.accent);
+    }
+    const ComPtr<ID2D1SolidColorBrush>& hi_brush = hi_brush_;
 
     const float top = kShadowMargin;
     const float left = kShadowMargin + 8.0f;
@@ -1713,35 +1761,17 @@ void CandidateWindow::PaintClipboard(ID2D1SolidColorBrush* brush) {
     auto draw = [&](const std::wstring& text, IDWriteTextFormat* format,
                     D2D1_RECT_F box, const D2D1_COLOR_F& color) {
         if (text.empty() || !format || box.right <= box.left) return;
-        ComPtr<IDWriteTextLayout> layout;
-        if (FAILED(dwrite_->CreateTextLayout(
-                text.c_str(), static_cast<UINT32>(text.size()), format,
-                box.right - box.left, box.bottom - box.top, &layout))) {
-            return;
-        }
         brush->SetColor(color);
-        target_->DrawTextLayout(D2D1::Point2F(box.left, box.top), layout.Get(),
-                                brush);
+        target_->DrawText(text.c_str(), static_cast<UINT32>(text.size()),
+                          format, box, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
     };
     auto draw_ellipsis = [&](const std::wstring& text, IDWriteTextFormat* format,
                              D2D1_RECT_F box, const D2D1_COLOR_F& color) {
         if (text.empty() || !format || box.right <= box.left) return;
-        ComPtr<IDWriteTextLayout> layout;
-        if (FAILED(dwrite_->CreateTextLayout(
-                text.c_str(), static_cast<UINT32>(text.size()), format,
-                box.right - box.left, box.bottom - box.top, &layout))) {
-            return;
-        }
-        DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
-        ComPtr<IDWriteInlineObject> ellipsis;
-        dwrite_->CreateEllipsisTrimmingSign(layout.Get(),
-                                            ellipsis.GetAddressOf());
-        layout->SetTrimming(&trimming, ellipsis.Get());
         brush->SetColor(color);
-        target_->DrawTextLayout(D2D1::Point2F(box.left, box.top), layout.Get(),
-                                brush);
+        target_->DrawText(text.c_str(), static_cast<UINT32>(text.size()),
+                          format, box, brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
     };
-
     // 1. Search header + quick toolbar buttons.
     {
         const float btn_sz = 22.0f;
@@ -2367,8 +2397,15 @@ void CandidateWindow::Paint() {
     target_->SetTransform(D2D1::Matrix3x2F::Identity());
     target_->Clear(D2D1::ColorF(0, 0.0f));
 
-    ComPtr<ID2D1SolidColorBrush> brush;
-    target_->CreateSolidColorBrush(D2D1::ColorF(0x000000), &brush);
+    if (!brush_) {
+        target_->CreateSolidColorBrush(D2D1::ColorF(0x000000), &brush_);
+    }
+    ID2D1SolidColorBrush* brush = brush_.Get();
+    if (!brush) {
+        target_->EndDraw();
+        return;
+    }
+    if (!round_stroke_) round_stroke_ = MakeRoundStroke(d2d_.Get());
 
     // Two-part directional elevation shadow: soft ambient halo + downward drop.
     for (int i = 6; i >= 1; --i) {
@@ -2382,47 +2419,32 @@ void CandidateWindow::Paint() {
         shadow.rect.bottom += spread * 0.85f + dy;
         shadow.radiusX += spread * 0.45f;
         shadow.radiusY += spread * 0.45f;
-        target_->FillRoundedRectangle(shadow, brush.Get());
+        target_->FillRoundedRectangle(shadow, brush);
     }
 
     brush->SetColor(palette.card);
-    target_->FillRoundedRectangle(card, brush.Get());
+    target_->FillRoundedRectangle(card, brush);
     D2D1_ROUNDED_RECT card_border = card;
     card_border.rect.left += 0.5f;
     card_border.rect.top += 0.5f;
     card_border.rect.right -= 0.5f;
     card_border.rect.bottom -= 0.5f;
     brush->SetColor(palette.border);
-    target_->DrawRoundedRectangle(card_border, brush.Get(), 1.0f);
+    target_->DrawRoundedRectangle(card_border, brush, 1.0f);
 
     if (clipboard_) {
-        PaintClipboard(brush.Get());
+        PaintClipboard(brush);
     } else {
-        const ComPtr<ID2D1StrokeStyle> round_stroke = MakeRoundStroke(d2d_.Get());
         if (badge_) {
             D2D1_ROUNDED_RECT chip = D2D1::RoundedRect(chip_rect_, 7.0f, 7.0f);
             brush->SetColor(palette.accent);
-            target_->FillRoundedRectangle(chip, brush.Get());
-        }
-
-        auto draw_text = [&](const std::wstring& text,
-                             IDWriteTextFormat* format, D2D1_RECT_F box,
-                             const D2D1_COLOR_F& color) {
-            if (text.empty() || !format || box.right <= box.left) return;
-            ComPtr<IDWriteTextLayout> layout;
-            if (FAILED(dwrite_->CreateTextLayout(
-                    text.c_str(), static_cast<UINT32>(text.size()), format,
-                    box.right - box.left, box.bottom - box.top, &layout))) {
-                return;
+            target_->FillRoundedRectangle(chip, brush);
+            const wchar_t* badge_str = chinese_ ? L"中" : L"英";
+            if (chip_format_) {
+                brush->SetColor(palette.accent_text);
+                target_->DrawText(badge_str, 1, chip_format_.Get(), chip_rect_,
+                                  brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
             }
-            brush->SetColor(color);
-            target_->DrawTextLayout(D2D1::Point2F(box.left, box.top),
-                                    layout.Get(), brush.Get());
-        };
-
-        if (badge_) {
-            draw_text(chinese_ ? L"中" : L"英", chip_format_.Get(), chip_rect_,
-                      palette.accent_text);
         }
 
         for (size_t i = 0; i < items_.size(); ++i) {
@@ -2434,33 +2456,26 @@ void CandidateWindow::Paint() {
                 fill.a = dark_ ? 0.24f : 0.13f;
                 brush->SetColor(fill);
                 target_->FillRoundedRectangle(
-                    D2D1::RoundedRect(box.rect, 6.5f, 6.5f), brush.Get());
+                    D2D1::RoundedRect(box.rect, 6.5f, 6.5f), brush);
                 if (vertical_) {
                     brush->SetColor(palette.accent);
                     const D2D1_RECT_F bar = D2D1::RectF(
                         box.rect.left + 2.0f, box.rect.top + 5.5f,
                         box.rect.left + 5.0f, box.rect.bottom - 5.5f);
                     target_->FillRoundedRectangle(
-                        D2D1::RoundedRect(bar, 1.5f, 1.5f), brush.Get());
+                        D2D1::RoundedRect(bar, 1.5f, 1.5f), brush);
                 }
             } else if (is_hot) {
                 brush->SetColor(palette.hover);
                 target_->FillRoundedRectangle(
-                    D2D1::RoundedRect(box.rect, 6.5f, 6.5f), brush.Get());
+                    D2D1::RoundedRect(box.rect, 6.5f, 6.5f), brush);
             }
 
             float x = box.rect.left + (vertical_ ? 10.0f : 7.0f);
-            IDWriteTextFormat* body_fmt =
-                (is_selected && text_bold_format_) ? text_bold_format_.Get()
-                                                   : text_format_.Get();
             const float text_width =
-                MeasureText(dwrite_.Get(), body_fmt, box.item.text);
-            const float label_width =
-                box.item.label.empty()
-                    ? 0.0f
-                    : std::max(8.0f,
-                               MeasureText(dwrite_.Get(), label_format_.Get(),
-                                           box.item.label));
+                (is_selected && box.bold_text_layout) ? box.bold_text_width
+                                                      : box.text_width;
+            const float label_width = box.label_width;
             if (!box.item.label.empty()) {
                 if (url_) {
                     const float pill_w = label_width + 12.0f;
@@ -2471,35 +2486,48 @@ void CandidateWindow::Paint() {
                     pf.a = dark_ ? 0.22f : 0.13f;
                     brush->SetColor(pf);
                     target_->FillRoundedRectangle(
-                        D2D1::RoundedRect(pill, 5.0f, 5.0f), brush.Get());
-                    draw_text(box.item.label, label_format_.Get(), pill,
-                              palette.accent);
+                        D2D1::RoundedRect(pill, 5.0f, 5.0f), brush);
+                    if (label_format_) {
+                        brush->SetColor(palette.accent);
+                        target_->DrawText(
+                            box.item.label.c_str(),
+                            static_cast<UINT32>(box.item.label.size()),
+                            label_format_.Get(), pill, brush,
+                            D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    }
                     x += pill_w + 7.0f;
                 } else {
-                    draw_text(box.item.label, label_format_.Get(),
-                              D2D1::RectF(x, box.rect.top, x + label_width,
-                                          box.rect.bottom),
-                              is_selected ? palette.accent : palette.secondary);
+                    brush->SetColor(is_selected ? palette.accent
+                                                : palette.secondary);
+                    if (box.label_layout) {
+                        target_->DrawTextLayout(D2D1::Point2F(x, box.rect.top),
+                                                box.label_layout.Get(), brush);
+                    } else if (label_format_) {
+                        target_->DrawText(
+                            box.item.label.c_str(),
+                            static_cast<UINT32>(box.item.label.size()),
+                            label_format_.Get(),
+                            D2D1::RectF(x, box.rect.top, x + label_width,
+                                        box.rect.bottom),
+                            brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                    }
                     x += label_width + 4.0f;
                 }
             }
-            ComPtr<IDWriteTextLayout> text_layout;
-            const float avail_w =
-                std::max(12.0f, std::min(text_width + 4.0f,
-                                         box.rect.right - x - 4.0f));
-            if (SUCCEEDED(dwrite_->CreateTextLayout(
-                    box.item.text.c_str(),
-                    static_cast<UINT32>(box.item.text.size()), body_fmt,
-                    avail_w, box.rect.bottom - box.rect.top, &text_layout))) {
+            IDWriteTextLayout* body_layout =
+                (is_selected && box.bold_text_layout)
+                    ? box.bold_text_layout.Get()
+                    : box.text_layout.Get();
+            if (body_layout) {
                 brush->SetColor(palette.text);
                 target_->DrawTextLayout(D2D1::Point2F(x, box.rect.top),
-                                        text_layout.Get(), brush.Get());
+                                        body_layout, brush);
             }
-            if (!box.item.comment.empty()) {
-                draw_text(box.item.comment, comment_format_.Get(),
-                          D2D1::RectF(x + text_width + 6.0f, box.rect.top,
-                                      box.rect.right - 4.0f, box.rect.bottom),
-                          palette.secondary);
+            if (!box.item.comment.empty() && box.comment_layout) {
+                brush->SetColor(palette.secondary);
+                target_->DrawTextLayout(
+                    D2D1::Point2F(x + text_width + 6.0f, box.rect.top),
+                    box.comment_layout.Get(), brush);
             }
         }
 
@@ -2512,13 +2540,13 @@ void CandidateWindow::Paint() {
                     D2D1::Point2F(kShadowMargin + 10.0f, divider_y),
                     D2D1::Point2F(kShadowMargin + card_width_ - 10.0f,
                                   divider_y),
-                    brush.Get(), 1.0f);
+                    brush, 1.0f);
             } else {
                 const float divider_x =
                     std::floor(hits_.front().rect.left - 4.0f) + 0.5f;
                 target_->DrawLine(D2D1::Point2F(divider_x, top + 8.0f),
                                   D2D1::Point2F(divider_x, bottom - 8.0f),
-                                  brush.Get(), 1.0f);
+                                  brush, 1.0f);
             }
             for (const HitBox& hit : hits_) {
                 const bool hot = hot_ == hit.kind;
@@ -2528,7 +2556,7 @@ void CandidateWindow::Paint() {
                         hit.rect.right - 1.0f, hit.rect.bottom - 2.0f);
                     brush->SetColor(palette.hover);
                     target_->FillRoundedRectangle(
-                        D2D1::RoundedRect(pill, 5.0f, 5.0f), brush.Get());
+                        D2D1::RoundedRect(pill, 5.0f, 5.0f), brush);
                 }
                 brush->SetColor(hot ? palette.accent : palette.secondary);
                 const float cx = (hit.rect.left + hit.rect.right) / 2.0f;
@@ -2536,11 +2564,11 @@ void CandidateWindow::Paint() {
                 const float sign = hit.kind == -2 ? -1.0f : 1.0f;
                 const float w = 3.0f;
                 target_->DrawLine(D2D1::Point2F(cx - w * sign, cy - 4.2f),
-                                  D2D1::Point2F(cx + w * sign, cy), brush.Get(),
-                                  1.65f, round_stroke.Get());
+                                  D2D1::Point2F(cx + w * sign, cy), brush,
+                                  1.65f, round_stroke_.Get());
                 target_->DrawLine(D2D1::Point2F(cx + w * sign, cy),
                                   D2D1::Point2F(cx - w * sign, cy + 4.2f),
-                                  brush.Get(), 1.65f, round_stroke.Get());
+                                  brush, 1.65f, round_stroke_.Get());
             }
         }
     }
@@ -2548,32 +2576,10 @@ void CandidateWindow::Paint() {
     const HRESULT hr = target_->EndDraw();
     if (FAILED(hr)) {
         thumbnails_.clear();
+        brush_.Reset();
+        hi_brush_.Reset();
         target_.Reset();
         return;
-    }
-
-    // Copy only the active sub-rectangle out of the capacity-pooled WIC bitmap.
-    WICRect lock_rect{0, 0, static_cast<INT>(active_width_),
-                      static_cast<INT>(active_height_)};
-    ComPtr<IWICBitmapLock> lock;
-    if (FAILED(bitmap_->Lock(&lock_rect, WICBitmapLockRead,
-                             lock.GetAddressOf()))) {
-        return;
-    }
-    UINT wic_stride = 0;
-    UINT size = 0;
-    BYTE* data = nullptr;
-    if (FAILED(lock->GetStride(&wic_stride)) ||
-        FAILED(lock->GetDataPointer(&size, &data))) {
-        return;
-    }
-    const size_t copy_bytes = static_cast<size_t>(active_width_) * 4;
-    const size_t dib_stride = static_cast<size_t>(cap_width_) * 4;
-    auto* dst = static_cast<uint8_t*>(dib_bits_);
-    for (UINT y = 0; y < active_height_; ++y) {
-        std::memcpy(dst + static_cast<size_t>(y) * dib_stride,
-                    data + static_cast<size_t>(y) * wic_stride,
-                    std::min<size_t>(copy_bytes, wic_stride));
     }
 
     POINT destination{origin_x_, origin_y_};

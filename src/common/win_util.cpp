@@ -5,7 +5,7 @@
 #include <shlwapi.h>
 
 #include <algorithm>
-
+#include <atomic>
 namespace pimewin {
 namespace {
 
@@ -205,10 +205,20 @@ uint32_t ReadThemePreference() {
 }
 
 bool SystemUsesLightTheme() {
-    return RegistryGetDword(
-               HKEY_CURRENT_USER,
-               L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
-               L"AppsUseLightTheme", 1) != 0;
+    static std::atomic<uint64_t> s_last_tick{0};
+    static std::atomic<int> s_cached{-1};
+    const uint64_t now = GetTickCount64();
+    const int cached = s_cached.load(std::memory_order_relaxed);
+    if (cached >= 0 && now - s_last_tick.load(std::memory_order_relaxed) < 2000)
+        return cached != 0;
+    const bool light =
+        RegistryGetDword(
+            HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+            L"AppsUseLightTheme", 1) != 0;
+    s_cached.store(light ? 1 : 0, std::memory_order_relaxed);
+    s_last_tick.store(now, std::memory_order_relaxed);
+    return light;
 }
 
 std::wstring RegistryGetString(HKEY root, const std::wstring& path,

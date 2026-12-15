@@ -313,21 +313,23 @@ inline bool DecodeSettings(ByteReader& r, Settings* s) {
 }
 
 inline std::string EncodeMessage(const Message& m) {
+    const uint32_t payload_len = static_cast<uint32_t>(m.payload.size());
+    const uint32_t total = static_cast<uint32_t>(kIpcHeaderSize + payload_len);
     std::string out;
-    uint32_t total = static_cast<uint32_t>(kIpcHeaderSize + m.payload.size());
-    out.append(reinterpret_cast<const char*>(&total), 4);
-    uint32_t magic = kIpcMagic;
-    uint32_t version = kIpcVersion;
-    uint32_t kind = static_cast<uint32_t>(m.kind);
-    uint32_t payload_len = static_cast<uint32_t>(m.payload.size());
-    out.append(reinterpret_cast<const char*>(&magic), 4);
-    out.append(reinterpret_cast<const char*>(&version), 4);
-    out.append(reinterpret_cast<const char*>(&kind), 4);
-    out.append(reinterpret_cast<const char*>(&m.seq), 4);
-    out.append(reinterpret_cast<const char*>(&m.session), 8);
-    out.append(reinterpret_cast<const char*>(&m.flags), 4);
-    out.append(reinterpret_cast<const char*>(&payload_len), 4);
-    out.append(m.payload);
+    out.resize(4 + total);
+    char* p = out.data();
+    const uint32_t magic = kIpcMagic;
+    const uint32_t version = kIpcVersion;
+    const uint32_t kind = static_cast<uint32_t>(m.kind);
+    std::memcpy(p, &total, 4);
+    std::memcpy(p + 4, &magic, 4);
+    std::memcpy(p + 8, &version, 4);
+    std::memcpy(p + 12, &kind, 4);
+    std::memcpy(p + 16, &m.seq, 4);
+    std::memcpy(p + 20, &m.session, 8);
+    std::memcpy(p + 28, &m.flags, 4);
+    std::memcpy(p + 32, &payload_len, 4);
+    if (payload_len > 0) std::memcpy(p + 36, m.payload.data(), payload_len);
     return out;
 }
 
@@ -343,7 +345,9 @@ inline bool DecodeMessage(const std::string& frame, Message* out) {
         !r.U64(&out->session) || !r.U32(&out->flags) || !r.U32(&payload_len)) {
         return false;
     }
-    if (magic != kIpcMagic || version != kIpcVersion) return false;
+    if (magic != kIpcMagic || version != kIpcVersion ||
+        payload_len != total - kIpcHeaderSize)
+        return false;
     out->kind = static_cast<MsgKind>(kind);
     out->payload.assign(p + 4 + kIpcHeaderSize, payload_len);
     return true;
@@ -351,21 +355,35 @@ inline bool DecodeMessage(const std::string& frame, Message* out) {
 
 // Both ends open the pipe with FILE_FLAG_OVERLAPPED: a reader thread blocks in
 // ReadFile while other threads write, and a synchronous handle does not let
-// those two overlap reliably.
+// those two overlap reliably. Reuse one manual-reset event per thread so hot
+// keystroke IPC never pays CreateEventW/CloseHandle kernel transitions.
+inline HANDLE ThreadPipeEvent() {
+    struct CachedEvent {
+        HANDLE handle = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        ~CachedEvent() {
+            if (handle) CloseHandle(handle);
+        }
+    };
+    thread_local CachedEvent cached;
+    if (cached.handle) ResetEvent(cached.handle);
+    return cached.handle;
+}
+
 inline bool PipeIO(HANDLE pipe, void* buffer, DWORD size, bool write, DWORD* done) {
     OVERLAPPED overlapped{};
-    overlapped.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    overlapped.hEvent = ThreadPipeEvent();
     if (!overlapped.hEvent) return false;
-    const BOOL started = write
-                             ? WriteFile(pipe, buffer, size, nullptr, &overlapped)
-                             : ReadFile(pipe, buffer, size, nullptr, &overlapped);
-    bool ok = started != FALSE;
-    if (!ok && GetLastError() == ERROR_IO_PENDING) {
-        ok = WaitForSingleObject(overlapped.hEvent, INFINITE) == WAIT_OBJECT_0;
-    }
     DWORD transferred = 0;
-    if (ok) ok = GetOverlappedResult(pipe, &overlapped, &transferred, FALSE) != FALSE;
-    CloseHandle(overlapped.hEvent);
+    const BOOL started = write
+                             ? WriteFile(pipe, buffer, size, &transferred, &overlapped)
+                             : ReadFile(pipe, buffer, size, &transferred, &overlapped);
+    bool ok = started != FALSE;
+    if (!ok) {
+        if (GetLastError() != ERROR_IO_PENDING) return false;
+        if (WaitForSingleObject(overlapped.hEvent, INFINITE) != WAIT_OBJECT_0)
+            return false;
+        ok = GetOverlappedResult(pipe, &overlapped, &transferred, FALSE) != FALSE;
+    }
     if (done) *done = transferred;
     return ok;
 }
@@ -378,23 +396,46 @@ inline bool WriteMessage(HANDLE pipe, const Message& m) {
            written == frame.size();
 }
 
-// Blocking read of one whole frame. Returns false on EOF or a malformed frame.
+// Blocking read of one whole frame. Every valid frame begins with 36 fixed
+// bytes ([u32 total >= 32][32B Header]), so reading all 36 bytes up front
+// receives empty-payload frames in 1 syscall and payload frames in 2 syscalls
+// with zero intermediate frame string allocation.
 inline bool ReadMessage(HANDLE pipe, Message* out) {
-    uint32_t total = 0;
-    DWORD got = 0;
-    if (!PipeIO(pipe, &total, 4, false, &got) || got != 4) return false;
-    if (total < kIpcHeaderSize || total > (1u << 24)) return false;
-    std::string frame(4 + total, '\0');
-    std::memcpy(frame.data(), &total, 4);
+    constexpr DWORD kFixedBytes = static_cast<DWORD>(4 + kIpcHeaderSize);
+    uint8_t fixed[kFixedBytes];
     DWORD off = 0;
-    while (off < total) {
+    while (off < kFixedBytes) {
+        DWORD got = 0;
+        if (!PipeIO(pipe, fixed + off, kFixedBytes - off, false, &got) || got == 0)
+            return false;
+        off += got;
+    }
+    uint32_t total = 0, magic = 0, version = 0, kind = 0, payload_len = 0;
+    std::memcpy(&total, fixed, 4);
+    if (total < kIpcHeaderSize || total > (1u << 24)) return false;
+    std::memcpy(&magic, fixed + 4, 4);
+    std::memcpy(&version, fixed + 8, 4);
+    std::memcpy(&kind, fixed + 12, 4);
+    std::memcpy(&out->seq, fixed + 16, 4);
+    std::memcpy(&out->session, fixed + 20, 8);
+    std::memcpy(&out->flags, fixed + 28, 4);
+    std::memcpy(&payload_len, fixed + 32, 4);
+    if (magic != kIpcMagic || version != kIpcVersion ||
+        payload_len != total - kIpcHeaderSize) {
+        return false;
+    }
+    out->kind = static_cast<MsgKind>(kind);
+    out->payload.resize(payload_len);
+    DWORD poff = 0;
+    while (poff < payload_len) {
         DWORD n = 0;
-        if (!PipeIO(pipe, frame.data() + 4 + off, total - off, false, &n) || n == 0) {
+        if (!PipeIO(pipe, out->payload.data() + poff, payload_len - poff, false, &n) ||
+            n == 0) {
             return false;
         }
-        off += n;
+        poff += n;
     }
-    return DecodeMessage(frame, out);
+    return true;
 }
 
 // \\.\pipe\pime-{SID}-engine. The SID keeps users (and sessions) apart without

@@ -45,3 +45,21 @@ target_include_directories(vmlib PUBLIC
 target_compile_definitions(vmlib INTERFACE COMPILING_WASM_RUNTIME_API=1)
 target_link_libraries(vmlib PRIVATE ntdll)
 set_target_properties(vmlib PROPERTIES OUTPUT_NAME "pime_wamr")
+
+# Compile WAMR's C interpreter with clang-cl when available so direct-threaded
+# computed-goto dispatch (WASM_ENABLE_LABELS_AS_VALUES=1) and LLVM -O3 are used
+# while producing native MSVC-compatible COFF object files.
+find_program(PIME_CLANG_CL NAMES clang-cl
+    PATHS
+        "$ENV{ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/windows-x86_64/bin"
+        "E:/andiod/andriod-sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/windows-x86_64/bin"
+        "$ENV{LLVMInstallDir}/bin"
+        "$ENV{ProgramFiles}/LLVM/bin"
+)
+if(PIME_CLANG_CL)
+    message(STATUS "WAMR fast interpreter using clang-cl computed-goto: ${PIME_CLANG_CL}")
+    set_target_properties(vmlib PROPERTIES
+        C_COMPILER_LAUNCHER
+        "${CMAKE_COMMAND};-DCLANG_CL=${PIME_CLANG_CL};-DEXTRA_DEFS=-DWASM_ENABLE_LABELS_AS_VALUES=1;-P;${CMAKE_CURRENT_SOURCE_DIR}/../ClangClLauncher.cmake;--"
+    )
+endif()
