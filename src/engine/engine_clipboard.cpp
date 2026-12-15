@@ -152,11 +152,18 @@ bool IsTargetHigherIntegrity(HWND target) {
     if (!self_rid) return false;
     HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!proc) {
-        // Access denied opening target process token usually means higher IL.
+        // Access denied opening target process usually means higher IL.
         return GetLastError() == ERROR_ACCESS_DENIED;
     }
+    SetLastError(0);
     const DWORD target_rid = ProcessIntegrityRid(proc);
+    const DWORD token_err = GetLastError();
     CloseHandle(proc);
+    if (target_rid == 0) {
+        // Medium-IL caller can OpenProcess(QUERY_LIMITED) on a High-IL process
+        // but OpenProcessToken(TOKEN_QUERY) fails with ERROR_ACCESS_DENIED.
+        return token_err == ERROR_ACCESS_DENIED;
+    }
     return target_rid > self_rid;
 }
 
@@ -283,9 +290,9 @@ void RefreshClipboardPolicy() {
 
 int ClipboardRows() {
     const uint32_t density = CurrentPolicy().density;
-    if (density == 0) return 10;
-    if (density == 2) return 6;
-    return 8;
+    if (density == 0) return 8;
+    if (density == 2) return 5;
+    return 6;
 }
 
 ClipboardStyle PanelStyle() {
@@ -894,14 +901,29 @@ void OpenClipboardList() {
         // Guard against stale TSF sessions (e.g. app switched to a non-TSF
         // window like Terminal/Explorer without firing OnBlur): if the active
         // session's app does not match the current foreground process, fall
-        // back to standalone focusable mode so keyboard input works.
+        // back to matching an open session for fg_norm, or standalone mode.
         if (it != g_ui.end() && !fg_norm.empty() && !it->second.app.empty() &&
             fg_norm != norm_app(it->second.app)) {
             WriteLog(LogLevel::Info, "clipboard",
                      "stale active session=" + std::to_string(session) +
-                         " app=[" + it->second.app + "] fg=[" + fg_app +
-                         "], using standalone");
+                         " app=[" + it->second.app + "] fg=[" + fg_app + "]");
             it = g_ui.end();
+        }
+        if (it == g_ui.end() && !fg_norm.empty()) {
+            SessionId best = 0;
+            for (const auto& entry : g_ui) {
+                if (entry.first == g_clipboard_session) continue;
+                if (!entry.second.app.empty() &&
+                    norm_app(entry.second.app) == fg_norm &&
+                    entry.first > best) {
+                    best = entry.first;
+                }
+            }
+            if (best) {
+                session = best;
+                g_active_session = best;
+                it = g_ui.find(best);
+            }
         }
         if (it != g_ui.end()) {
             // Never clobber an active pinyin composition or URL strip.

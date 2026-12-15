@@ -13,8 +13,11 @@ std::wstring QuoteArg(const std::wstring& path) {
     return L"\"" + path + L"\"";
 }
 
-// Elevated hosts must not hand their token to the engine: a medium-integrity
-// engine keeps plugins, chains and the settings file at the user's level.
+// Elevated hosts on a standard UAC desktop must not hand their token to the
+// engine: downgrading to medium keeps the engine at the desktop's level.
+// When the desktop shell itself runs at High IL (e.g. built-in Administrator
+// or UAC disabled), keep the engine at the shell's level so SendInput (Ctrl+V
+// clipboard paste) is not silently dropped by UIPI.
 bool SpawnEngine(const std::wstring& exe) {
     std::wstring cmd = QuoteArg(exe) + L" --serve";
     STARTUPINFOW si{};
@@ -22,7 +25,37 @@ bool SpawnEngine(const std::wstring& exe) {
     si.lpDesktop = const_cast<LPWSTR>(L"winsta0\\default");
     PROCESS_INFORMATION pi{};
 
-    if (!IsElevated()) {
+    bool downgrade_to_medium = IsElevated();
+    if (downgrade_to_medium) {
+        if (const HWND shell_hwnd = GetShellWindow()) {
+            DWORD shell_pid = 0;
+            GetWindowThreadProcessId(shell_hwnd, &shell_pid);
+            if (shell_pid != 0) {
+                if (HANDLE sp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, shell_pid)) {
+                    HANDLE st = nullptr;
+                    if (OpenProcessToken(sp, TOKEN_QUERY, &st)) {
+                        BYTE buf[sizeof(TOKEN_MANDATORY_LABEL) + SECURITY_MAX_SID_SIZE]{};
+                        DWORD len = 0;
+                        if (GetTokenInformation(st, TokenIntegrityLevel, buf, sizeof(buf), &len)) {
+                            const auto* tml = reinterpret_cast<const TOKEN_MANDATORY_LABEL*>(buf);
+                            if (tml->Label.Sid) {
+                                const UCHAR count = *GetSidSubAuthorityCount(tml->Label.Sid);
+                                if (count > 0 &&
+                                    *GetSidSubAuthority(tml->Label.Sid, count - 1) >=
+                                        SECURITY_MANDATORY_HIGH_RID) {
+                                    downgrade_to_medium = false;
+                                }
+                            }
+                        }
+                        CloseHandle(st);
+                    }
+                    CloseHandle(sp);
+                }
+            }
+        }
+    }
+
+    if (!downgrade_to_medium) {
         const BOOL ok = CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, FALSE,
                                        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
         if (ok) {

@@ -32,13 +32,13 @@ constexpr float kMinVerticalWidth = 172.0f;
 constexpr float kMaxUrlWidth = 560.0f;
 
 // Clipboard panel geometry (DIPs).
-constexpr float kClipboardWidth = 472.0f;
-constexpr float kClipboardHeader = 48.0f;
-constexpr float kClipboardTabs = 36.0f;
-constexpr float kClipboardFooter = 32.0f;
-constexpr float kClipboardPauseBanner = 26.0f;
-constexpr float kPreviewBodyHeight = 304.0f;
-constexpr float kPreviewActionsHeight = 44.0f;
+constexpr float kClipboardWidth = 368.0f;
+constexpr float kClipboardHeader = 38.0f;
+constexpr float kClipboardTabs = 28.0f;
+constexpr float kClipboardFooter = 24.0f;
+constexpr float kClipboardPauseBanner = 22.0f;
+constexpr float kPreviewBodyHeight = 248.0f;
+constexpr float kPreviewActionsHeight = 36.0f;
 constexpr int kClipboardWheelRows = 3;
 constexpr size_t kMaxCachedThumbnails = 64;
 
@@ -67,20 +67,20 @@ constexpr int kClipboardTabsCount = 6;
 constexpr float kPi = 3.1415926535f;
 
 float ClipboardRowHeight(uint32_t density) {
-    if (density == 0) return 48.0f;
-    if (density == 2) return 96.0f;
-    return 66.0f;
+    if (density == 0) return 34.0f;
+    if (density == 2) return 72.0f;
+    return 54.0f;
 }
 
 int ClipboardMaxRows(uint32_t density) {
-    if (density == 0) return 10;
-    if (density == 2) return 6;
-    return 8;
+    if (density == 0) return 8;
+    if (density == 2) return 5;
+    return 6;
 }
 
 uint32_t ClipboardPreviewLines(uint32_t density) {
     if (density == 0) return 1;
-    if (density == 2) return 4;
+    if (density == 2) return 3;
     return 2;
 }
 
@@ -289,18 +289,18 @@ void DrawIconTrash(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* brush,
                    ID2D1StrokeStyle* stroke, float cx, float cy,
                    const D2D1_COLOR_F& color) {
     brush->SetColor(color);
-    rt->DrawLine(D2D1::Point2F(cx - 5.2f, cy - 3.6f),
-                 D2D1::Point2F(cx + 5.2f, cy - 3.6f), brush, 1.3f, stroke);
-    rt->DrawLine(D2D1::Point2F(cx - 2.0f, cy - 5.2f),
-                 D2D1::Point2F(cx + 2.0f, cy - 5.2f), brush, 1.3f, stroke);
+    rt->DrawLine(D2D1::Point2F(cx - 4.4f, cy - 3.0f),
+                 D2D1::Point2F(cx + 4.4f, cy - 3.0f), brush, 1.2f, stroke);
+    rt->DrawLine(D2D1::Point2F(cx - 1.7f, cy - 4.4f),
+                 D2D1::Point2F(cx + 1.7f, cy - 4.4f), brush, 1.2f, stroke);
     rt->DrawRoundedRectangle(
         D2D1::RoundedRect(
-            D2D1::RectF(cx - 4.0f, cy - 3.2f, cx + 4.0f, cy + 5.2f), 1.4f, 1.4f),
-        brush, 1.3f, stroke);
-    rt->DrawLine(D2D1::Point2F(cx - 1.4f, cy - 0.8f),
-                 D2D1::Point2F(cx - 1.4f, cy + 2.8f), brush, 1.15f, stroke);
-    rt->DrawLine(D2D1::Point2F(cx + 1.4f, cy - 0.8f),
-                 D2D1::Point2F(cx + 1.4f, cy + 2.8f), brush, 1.15f, stroke);
+            D2D1::RectF(cx - 3.4f, cy - 2.6f, cx + 3.4f, cy + 4.4f), 1.2f, 1.2f),
+        brush, 1.2f, stroke);
+    rt->DrawLine(D2D1::Point2F(cx - 1.2f, cy - 0.6f),
+                 D2D1::Point2F(cx - 1.2f, cy + 2.4f), brush, 1.1f, stroke);
+    rt->DrawLine(D2D1::Point2F(cx + 1.2f, cy - 0.6f),
+                 D2D1::Point2F(cx + 1.2f, cy + 2.4f), brush, 1.1f, stroke);
 }
 
 void DrawIconPausePlay(ID2D1Factory* d2d, ID2D1RenderTarget* rt,
@@ -310,23 +310,23 @@ void DrawIconPausePlay(ID2D1Factory* d2d, ID2D1RenderTarget* rt,
     if (!paused) {
         rt->FillRoundedRectangle(
             D2D1::RoundedRect(
-                D2D1::RectF(cx - 4.0f, cy - 4.8f, cx - 1.4f, cy + 4.8f), 1.0f,
-                1.0f),
+                D2D1::RectF(cx - 3.4f, cy - 4.0f, cx - 1.2f, cy + 4.0f), 0.9f,
+                0.9f),
             brush);
         rt->FillRoundedRectangle(
             D2D1::RoundedRect(
-                D2D1::RectF(cx + 1.4f, cy - 4.8f, cx + 4.0f, cy + 4.8f), 1.0f,
-                1.0f),
+                D2D1::RectF(cx + 1.2f, cy - 4.0f, cx + 3.4f, cy + 4.0f), 0.9f,
+                0.9f),
             brush);
     } else {
         ComPtr<ID2D1PathGeometry> tri;
         if (FAILED(d2d->CreatePathGeometry(&tri))) return;
         ComPtr<ID2D1GeometrySink> sink;
         if (FAILED(tri->Open(&sink))) return;
-        sink->BeginFigure(D2D1::Point2F(cx - 3.2f, cy - 5.0f),
+        sink->BeginFigure(D2D1::Point2F(cx - 2.8f, cy - 4.2f),
                           D2D1_FIGURE_BEGIN_FILLED);
-        sink->AddLine(D2D1::Point2F(cx + 4.8f, cy));
-        sink->AddLine(D2D1::Point2F(cx - 3.2f, cy + 5.0f));
+        sink->AddLine(D2D1::Point2F(cx + 4.0f, cy));
+        sink->AddLine(D2D1::Point2F(cx - 2.8f, cy + 4.2f));
         sink->EndFigure(D2D1_FIGURE_END_CLOSED);
         sink->Close();
         rt->FillGeometry(tri.Get(), brush);
@@ -337,14 +337,14 @@ void DrawIconGear(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* brush,
                   ID2D1StrokeStyle* stroke, float cx, float cy,
                   const D2D1_COLOR_F& color) {
     brush->SetColor(color);
-    rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 3.4f, 3.4f), brush,
-                    1.35f);
+    rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 2.9f, 2.9f), brush,
+                    1.25f);
     for (int i = 0; i < 6; ++i) {
         const float a = i * (kPi / 3.0f);
         rt->DrawLine(
-            D2D1::Point2F(cx + std::cos(a) * 3.8f, cy + std::sin(a) * 3.8f),
-            D2D1::Point2F(cx + std::cos(a) * 5.6f, cy + std::sin(a) * 5.6f),
-            brush, 1.4f, stroke);
+            D2D1::Point2F(cx + std::cos(a) * 3.3f, cy + std::sin(a) * 3.3f),
+            D2D1::Point2F(cx + std::cos(a) * 4.8f, cy + std::sin(a) * 4.8f),
+            brush, 1.3f, stroke);
     }
 }
 
@@ -353,11 +353,11 @@ void DrawIconFolder(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* brush,
     brush->SetColor(color);
     rt->DrawRoundedRectangle(
         D2D1::RoundedRect(
-            D2D1::RectF(cx - 7.5f, cy - 4.0f, cx + 7.5f, cy + 5.8f), 2.0f, 2.0f),
-        brush, 1.4f);
+            D2D1::RectF(cx - 6.0f, cy - 3.2f, cx + 6.0f, cy + 4.6f), 1.6f, 1.6f),
+        brush, 1.25f);
     rt->FillRoundedRectangle(
         D2D1::RoundedRect(
-            D2D1::RectF(cx - 7.5f, cy - 6.2f, cx - 1.0f, cy - 3.2f), 1.4f, 1.4f),
+            D2D1::RectF(cx - 6.0f, cy - 5.0f, cx - 0.8f, cy - 2.5f), 1.2f, 1.2f),
         brush);
 }
 
@@ -569,6 +569,8 @@ void CandidateWindow::Destroy() {
     center_small_format_.Reset();
     chip_format_.Reset();
     clip_format_.Reset();
+    clip_search_format_.Reset();
+    clip_tab_format_.Reset();
     preview_body_format_.Reset();
     meta_format_.Reset();
     wic_.Reset();
@@ -677,23 +679,27 @@ void CandidateWindow::CreateFormats() {
                               std::max(11.0f, size * 0.87f),
                               DWRITE_TEXT_ALIGNMENT_CENTER,
                               DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    clip_font_dip_ = std::clamp(size * 0.80f, 11.5f, 13.0f);
     clip_format_ = MakeFormat(dwrite_.Get(), L"Microsoft YaHei UI",
-                              std::max(12.0f, size * 0.88f),
-                              DWRITE_TEXT_ALIGNMENT_LEADING);
+                              clip_font_dip_, DWRITE_TEXT_ALIGNMENT_LEADING);
     if (clip_format_) {
         clip_format_->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
         clip_format_->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
     }
+    clip_search_format_ = MakeFormat(dwrite_.Get(), L"Microsoft YaHei UI",
+                                     11.5f, DWRITE_TEXT_ALIGNMENT_LEADING);
+    clip_tab_format_ = MakeFormat(dwrite_.Get(), L"Microsoft YaHei UI", 11.0f,
+                                  DWRITE_TEXT_ALIGNMENT_CENTER,
+                                  DWRITE_FONT_WEIGHT_MEDIUM);
     preview_body_format_ = MakeFormat(dwrite_.Get(), L"Microsoft YaHei UI",
-                                      std::max(12.5f, size * 0.90f),
+                                      std::clamp(size * 0.84f, 12.0f, 13.5f),
                                       DWRITE_TEXT_ALIGNMENT_LEADING);
     if (preview_body_format_) {
         preview_body_format_->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
         preview_body_format_->SetParagraphAlignment(
             DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
     }
-    meta_format_ = MakeFormat(dwrite_.Get(), L"Microsoft YaHei UI",
-                              std::max(10.5f, size * 0.73f),
+    meta_format_ = MakeFormat(dwrite_.Get(), L"Microsoft YaHei UI", 10.5f,
                               DWRITE_TEXT_ALIGNMENT_LEADING);
     row_height_ = std::max(34.0f, std::ceil(size * 1.9f));
 }
@@ -771,6 +777,7 @@ void CandidateWindow::SetClipboardStyle(const ClipboardStyle& style) {
     style_ = style;
     if (visible_ && clipboard_) {
         LayoutClipboard();
+        ClampOriginToMonitor();
         Paint();
     }
 }
@@ -816,6 +823,7 @@ void CandidateWindow::ShowClipboard(const std::vector<CandidateItem>& items,
     }
     LayoutClipboard();
     if (anchored) {
+        ClampOriginToMonitor();
         Paint();
     } else {
         user_dragged_ = false;
@@ -838,6 +846,7 @@ void CandidateWindow::OpenClipboardPreview(int index, const ClipMeta& meta,
     preview_max_scroll_ = 0.0f;
     hot_ = kHitNone;
     LayoutClipboard();
+    ClampOriginToMonitor();
     Paint();
 }
 
@@ -847,6 +856,7 @@ void CandidateWindow::CloseClipboardPreview() {
     preview_scroll_ = 0.0f;
     hot_ = kHitNone;
     LayoutClipboard();
+    ClampOriginToMonitor();
     Paint();
 }
 
@@ -874,25 +884,25 @@ void CandidateWindow::LayoutClipboard() {
     scrollbar_track_ = {};
     scrollbar_thumb_ = {};
     const float top = kShadowMargin;
-    const float left = kShadowMargin + 10.0f;
-    const float right = kShadowMargin + kClipboardWidth - 10.0f;
+    const float left = kShadowMargin + 8.0f;
+    const float right = kShadowMargin + kClipboardWidth - 8.0f;
 
     if (preview_open_) {
         HitBox back;
         back.kind = kHitPreviewBack;
-        back.rect = D2D1::RectF(left, top + 9.0f, left + 74.0f,
-                                top + kClipboardHeader - 9.0f);
+        back.rect = D2D1::RectF(left, top + 7.0f, left + 58.0f,
+                                top + kClipboardHeader - 7.0f);
         hits_.push_back(back);
 
         HitBox close;
         close.kind = kHitClose;
-        close.rect = D2D1::RectF(right - 26.0f, top + 10.0f, right,
+        close.rect = D2D1::RectF(right - 22.0f, top + 8.0f, right,
                                  top + kClipboardHeader - 8.0f);
         hits_.push_back(close);
 
-        const float act_top = top + kClipboardHeader + kPreviewBodyHeight + 6.0f;
-        const float act_bottom = act_top + 32.0f;
-        const float gap = 8.0f;
+        const float act_top = top + kClipboardHeader + kPreviewBodyHeight + 4.0f;
+        const float act_bottom = act_top + 28.0f;
+        const float gap = 6.0f;
         const float btn_w = ((right - left) - gap * 3.0f) / 4.0f;
         const int act_ids[4] = {kHitPreviewAct0, kHitPreviewAct1,
                                 kHitPreviewAct2, kHitPreviewAct3};
@@ -923,7 +933,7 @@ void CandidateWindow::LayoutClipboard() {
 
     const float banner = style_.paused ? kClipboardPauseBanner : 0.0f;
     const float list_top = top + kClipboardHeader + banner + kClipboardTabs + 2.0f;
-    const float row_right = total > rows ? right - 10.0f : right;
+    const float row_right = total > rows ? right - 8.0f : right;
 
     for (int i = 0; i < rows && clipboard_first_ + i < total; ++i) {
         const int index = clipboard_first_ + i;
@@ -936,33 +946,33 @@ void CandidateWindow::LayoutClipboard() {
             const float cy = (box.rect.top + box.rect.bottom) / 2.0f;
             HitBox pin;
             pin.kind = kHitPinBase + index;
-            pin.rect = D2D1::RectF(box.rect.right - 28.0f, cy - 13.0f,
-                                   box.rect.right - 4.0f, cy + 13.0f);
+            pin.rect = D2D1::RectF(box.rect.right - 22.0f, cy - 10.0f,
+                                   box.rect.right - 2.0f, cy + 10.0f);
             hits_.push_back(pin);
 
             HitBox del;
             del.kind = kHitDeleteBase + index;
-            del.rect = D2D1::RectF(box.rect.right - 54.0f, cy - 13.0f,
-                                   box.rect.right - 30.0f, cy + 13.0f);
+            del.rect = D2D1::RectF(box.rect.right - 44.0f, cy - 10.0f,
+                                   box.rect.right - 24.0f, cy + 10.0f);
             hits_.push_back(del);
 
             HitBox prev;
             prev.kind = kHitPreviewBase + index;
-            prev.rect = D2D1::RectF(box.rect.right - 80.0f, cy - 13.0f,
-                                    box.rect.right - 56.0f, cy + 13.0f);
+            prev.rect = D2D1::RectF(box.rect.right - 66.0f, cy - 10.0f,
+                                    box.rect.right - 46.0f, cy + 10.0f);
             hits_.push_back(prev);
         }
         items_.push_back(std::move(box));
     }
 
     if (total > rows && !items_.empty()) {
-        const float track_top = list_top + 4.0f;
+        const float track_top = list_top + 3.0f;
         const float track_bottom =
-            list_top + static_cast<float>(items_.size()) * row - 4.0f;
+            list_top + static_cast<float>(items_.size()) * row - 3.0f;
         const float track_h = std::max(20.0f, track_bottom - track_top);
         const float total_f = static_cast<float>(total);
         const float vis_f = static_cast<float>(rows);
-        const float thumb_h = std::max(26.0f, track_h * (vis_f / total_f));
+        const float thumb_h = std::max(22.0f, track_h * (vis_f / total_f));
         const float ratio =
             max_first > 0
                 ? std::clamp(static_cast<float>(clipboard_first_) /
@@ -970,11 +980,11 @@ void CandidateWindow::LayoutClipboard() {
                              0.0f, 1.0f)
                 : 0.0f;
         const float thumb_top = track_top + (track_h - thumb_h) * ratio;
-        const float bar_x = kShadowMargin + kClipboardWidth - 11.0f;
+        const float bar_x = kShadowMargin + kClipboardWidth - 9.0f;
         scrollbar_track_ =
-            D2D1::RectF(bar_x - 3.0f, track_top, bar_x + 7.0f, track_bottom);
+            D2D1::RectF(bar_x - 3.0f, track_top, bar_x + 6.0f, track_bottom);
         scrollbar_thumb_ =
-            D2D1::RectF(bar_x, thumb_top, bar_x + 4.5f, thumb_top + thumb_h);
+            D2D1::RectF(bar_x, thumb_top, bar_x + 3.5f, thumb_top + thumb_h);
         HitBox sb;
         sb.kind = kHitScrollbar;
         sb.rect = scrollbar_track_;
@@ -996,35 +1006,35 @@ void CandidateWindow::LayoutClipboard() {
         if (!style_.tabs[f]) continue;
         HitBox tab;
         tab.kind = kHitTabBase + f;
-        tab.rect = D2D1::RectF(left + slot * tab_w, tab_y + 2.0f,
+        tab.rect = D2D1::RectF(left + slot * tab_w, tab_y + 1.0f,
                                left + (slot + 1) * tab_w,
-                               tab_y + kClipboardTabs - 2.0f);
+                               tab_y + kClipboardTabs - 1.0f);
         hits_.push_back(tab);
         ++slot;
     }
 
-    const float btn_sz = 26.0f;
-    const float btn_gap = 3.0f;
-    const float btn_top = top + (kClipboardHeader - btn_sz) * 0.5f + 1.0f;
+    const float btn_sz = 22.0f;
+    const float btn_gap = 2.0f;
+    const float btn_top = top + (kClipboardHeader - btn_sz) * 0.5f;
     const float btn_bottom = btn_top + btn_sz;
     const float close_l = right - btn_sz;
     const float settings_l = close_l - btn_gap - btn_sz;
     const float clear_l = settings_l - btn_gap - btn_sz;
     const float pause_l = clear_l - btn_gap - btn_sz;
-    const float search_right = pause_l - 7.0f;
+    const float search_right = pause_l - 6.0f;
 
     if (!query_.empty()) {
         HitBox clear;
         clear.kind = kHitClearQuery;
-        clear.rect = D2D1::RectF(search_right - 26.0f, top + 10.0f,
-                                 search_right - 4.0f,
+        clear.rect = D2D1::RectF(search_right - 22.0f, top + 8.0f,
+                                 search_right - 2.0f,
                                  top + kClipboardHeader - 8.0f);
         hits_.push_back(clear);
     }
     HitBox search_hit;
     search_hit.kind = kHitSearchBox;
     search_hit.rect = D2D1::RectF(
-        left, top + 8.0f, query_.empty() ? search_right : search_right - 28.0f,
+        left, top + 6.0f, query_.empty() ? search_right : search_right - 24.0f,
         top + kClipboardHeader - 6.0f);
     hits_.push_back(search_hit);
 
@@ -1050,7 +1060,7 @@ void CandidateWindow::LayoutClipboard() {
     hits_.push_back(close);
 
     card_width_ = kClipboardWidth;
-    card_height_ = kClipboardHeader + banner + kClipboardTabs + 4.0f +
+    card_height_ = kClipboardHeader + banner + kClipboardTabs + 2.0f +
                    rows * row + kClipboardFooter;
     window_width_ = card_width_ + kShadowMargin * 2.0f;
     window_height_ = card_height_ + kShadowMargin * 2.0f;
@@ -1221,6 +1231,27 @@ void CandidateWindow::ShowAt(const RECT& caret) {
     visible_ = true;
 }
 
+void CandidateWindow::ClampOriginToMonitor() {
+    const float scale = Scale();
+    const int width = static_cast<int>(std::ceil(window_width_ * scale));
+    const int height = static_cast<int>(std::ceil(window_height_ * scale));
+    POINT anchor{origin_x_ + width / 2, origin_y_ + height / 2};
+    MONITORINFO monitor{};
+    monitor.cbSize = sizeof(monitor);
+    if (!GetMonitorInfoW(MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST),
+                         &monitor)) {
+        return;
+    }
+    if (origin_x_ + width > monitor.rcWork.right) {
+        origin_x_ = monitor.rcWork.right - width;
+    }
+    if (origin_y_ + height > monitor.rcWork.bottom) {
+        origin_y_ = monitor.rcWork.bottom - height;
+    }
+    if (origin_x_ < monitor.rcWork.left) origin_x_ = monitor.rcWork.left;
+    if (origin_y_ < monitor.rcWork.top) origin_y_ = monitor.rcWork.top;
+}
+
 bool CandidateWindow::EnsureTargets(float width_dip, float height_dip) {
     const float scale = Scale();
     const UINT req_w =
@@ -1366,8 +1397,8 @@ void CandidateWindow::PaintClipboardPreview(ID2D1SolidColorBrush* brush) {
     const Palette palette = PaletteFor(dark_);
     const ComPtr<ID2D1StrokeStyle> round_stroke = MakeRoundStroke(d2d_.Get());
     const float top = kShadowMargin;
-    const float left = kShadowMargin + 10.0f;
-    const float right = kShadowMargin + kClipboardWidth - 10.0f;
+    const float left = kShadowMargin + 8.0f;
+    const float right = kShadowMargin + kClipboardWidth - 8.0f;
 
     auto draw = [&](const std::wstring& text, IDWriteTextFormat* format,
                     D2D1_RECT_F box, const D2D1_COLOR_F& color) {
@@ -1403,26 +1434,26 @@ void CandidateWindow::PaintClipboardPreview(ID2D1SolidColorBrush* brush) {
 
     // Header: Back pill + metadata + Close cross.
     const D2D1_RECT_F back_rect =
-        D2D1::RectF(left, top + 9.0f, left + 74.0f, top + kClipboardHeader - 9.0f);
+        D2D1::RectF(left, top + 7.0f, left + 58.0f, top + kClipboardHeader - 7.0f);
     brush->SetColor(hot_ == kHitPreviewBack ? palette.hover : palette.surface);
-    target_->FillRoundedRectangle(D2D1::RoundedRect(back_rect, 6.0f, 6.0f),
+    target_->FillRoundedRectangle(D2D1::RoundedRect(back_rect, 5.5f, 5.5f),
                                   brush);
     brush->SetColor(hot_ == kHitPreviewBack ? palette.accent : palette.border);
-    target_->DrawRoundedRectangle(D2D1::RoundedRect(back_rect, 6.0f, 6.0f),
+    target_->DrawRoundedRectangle(D2D1::RoundedRect(back_rect, 5.5f, 5.5f),
                                   brush, 1.0f);
     const D2D1_COLOR_F back_fg =
         hot_ == kHitPreviewBack ? palette.accent : palette.text;
     const float back_cy = (back_rect.top + back_rect.bottom) * 0.5f;
-    const float chev_x = back_rect.left + 16.0f;
+    const float chev_x = back_rect.left + 12.0f;
     brush->SetColor(back_fg);
-    target_->DrawLine(D2D1::Point2F(chev_x + 3.0f, back_cy - 3.8f),
-                      D2D1::Point2F(chev_x - 1.5f, back_cy), brush, 1.5f,
+    target_->DrawLine(D2D1::Point2F(chev_x + 2.5f, back_cy - 3.2f),
+                      D2D1::Point2F(chev_x - 1.2f, back_cy), brush, 1.4f,
                       round_stroke.Get());
-    target_->DrawLine(D2D1::Point2F(chev_x - 1.5f, back_cy),
-                      D2D1::Point2F(chev_x + 3.0f, back_cy + 3.8f), brush, 1.5f,
+    target_->DrawLine(D2D1::Point2F(chev_x - 1.2f, back_cy),
+                      D2D1::Point2F(chev_x + 2.5f, back_cy + 3.2f), brush, 1.4f,
                       round_stroke.Get());
-    draw(L"返回", center_small_format_.Get(),
-         D2D1::RectF(back_rect.left + 20.0f, back_rect.top, back_rect.right - 6.0f,
+    draw(L"返回", clip_tab_format_.Get(),
+         D2D1::RectF(back_rect.left + 16.0f, back_rect.top, back_rect.right - 4.0f,
                      back_rect.bottom),
          back_fg);
 
@@ -1453,22 +1484,22 @@ void CandidateWindow::PaintClipboardPreview(ID2D1SolidColorBrush* brush) {
     }
     draw_ellipsis(
         header_meta, meta_format_.Get(),
-        D2D1::RectF(left + 84.0f, top + 8.0f, right - 32.0f,
-                    top + kClipboardHeader - 8.0f),
+        D2D1::RectF(left + 66.0f, top + 6.0f, right - 26.0f,
+                    top + kClipboardHeader - 6.0f),
         palette.secondary);
 
     const D2D1_RECT_F close_rect =
-        D2D1::RectF(right - 26.0f, top + 10.0f, right,
+        D2D1::RectF(right - 22.0f, top + 8.0f, right,
                     top + kClipboardHeader - 8.0f);
     if (hot_ == kHitClose) {
         brush->SetColor(palette.hover);
-        target_->FillRoundedRectangle(D2D1::RoundedRect(close_rect, 6.0f, 6.0f),
+        target_->FillRoundedRectangle(D2D1::RoundedRect(close_rect, 5.0f, 5.0f),
                                       brush);
     }
     DrawIconCross(target_.Get(), brush, round_stroke.Get(),
                   (close_rect.left + close_rect.right) / 2.0f,
-                  (close_rect.top + close_rect.bottom) / 2.0f, 4.5f,
-                  hot_ == kHitClose ? palette.text : palette.secondary, 1.5f);
+                  (close_rect.top + close_rect.bottom) / 2.0f, 3.8f,
+                  hot_ == kHitClose ? palette.text : palette.secondary, 1.4f);
 
     // Body card.
     const D2D1_RECT_F body_rect =
@@ -1483,7 +1514,7 @@ void CandidateWindow::PaintClipboardPreview(ID2D1SolidColorBrush* brush) {
 
     if (preview_meta_.kind == L"image") {
         const bool has_ocr = !preview_meta_.ocr.empty();
-        const float img_h = has_ocr ? 196.0f : (kPreviewBodyHeight - 16.0f);
+        const float img_h = has_ocr ? 160.0f : (kPreviewBodyHeight - 14.0f);
         const D2D1_RECT_F img_area =
             D2D1::RectF(body_rect.left + 8.0f, body_rect.top + 8.0f,
                         body_rect.right - 8.0f, body_rect.top + 8.0f + img_h);
@@ -1606,8 +1637,8 @@ void CandidateWindow::PaintClipboardPreview(ID2D1SolidColorBrush* brush) {
 
     // Action buttons row.
     const wchar_t* act1 =
-        preview_meta_.kind == L"image" ? L"提取文字" : L"纯文本粘贴";
-    const wchar_t* act3 = L"编辑文本";
+        preview_meta_.kind == L"image" ? L"提取文字" : L"纯文本";
+    const wchar_t* act3 = L"编辑";
     if (preview_meta_.kind == L"image") act3 = L"另存为";
     else if (preview_meta_.kind == L"files") act3 = L"定位文件";
     else if (!preview_meta_.url.empty()) act3 = L"打开链接";
@@ -1615,13 +1646,13 @@ void CandidateWindow::PaintClipboardPreview(ID2D1SolidColorBrush* brush) {
     const wchar_t* labels[4] = {L"粘贴 ↵", act1, L"仅复制", act3};
     const int ids[4] = {kHitPreviewAct0, kHitPreviewAct1, kHitPreviewAct2,
                         kHitPreviewAct3};
-    const float act_top = top + kClipboardHeader + kPreviewBodyHeight + 6.0f;
-    const float gap = 8.0f;
+    const float act_top = top + kClipboardHeader + kPreviewBodyHeight + 4.0f;
+    const float gap = 6.0f;
     const float btn_w = ((right - left) - gap * 3.0f) / 4.0f;
     for (int i = 0; i < 4; ++i) {
         const D2D1_RECT_F b =
             D2D1::RectF(left + i * (btn_w + gap), act_top,
-                        left + i * (btn_w + gap) + btn_w, act_top + 32.0f);
+                        left + i * (btn_w + gap) + btn_w, act_top + 28.0f);
         const bool is_hot = hot_ == ids[i];
         if (i == 0) {
             D2D1_COLOR_F fill = palette.accent;
@@ -1631,17 +1662,17 @@ void CandidateWindow::PaintClipboardPreview(ID2D1SolidColorBrush* brush) {
                 fill.b = std::min(1.0f, fill.b + 0.08f);
             }
             brush->SetColor(fill);
-            target_->FillRoundedRectangle(D2D1::RoundedRect(b, 7.0f, 7.0f),
+            target_->FillRoundedRectangle(D2D1::RoundedRect(b, 6.0f, 6.0f),
                                           brush);
-            draw(labels[i], center_small_format_.Get(), b, palette.accent_text);
+            draw(labels[i], clip_tab_format_.Get(), b, palette.accent_text);
         } else {
             brush->SetColor(is_hot ? palette.hover : palette.surface);
-            target_->FillRoundedRectangle(D2D1::RoundedRect(b, 7.0f, 7.0f),
+            target_->FillRoundedRectangle(D2D1::RoundedRect(b, 6.0f, 6.0f),
                                           brush);
             brush->SetColor(is_hot ? palette.accent : palette.border);
-            target_->DrawRoundedRectangle(D2D1::RoundedRect(b, 7.0f, 7.0f),
+            target_->DrawRoundedRectangle(D2D1::RoundedRect(b, 6.0f, 6.0f),
                                           brush, 1.0f);
-            draw(labels[i], center_small_format_.Get(), b,
+            draw(labels[i], clip_tab_format_.Get(), b,
                  is_hot ? palette.accent : palette.text);
         }
     }
@@ -1650,9 +1681,10 @@ void CandidateWindow::PaintClipboardPreview(ID2D1SolidColorBrush* brush) {
     const std::wstring footer =
         !toast_text_.empty()
             ? toast_text_
-            : L"↑↓/滚轮 滚动详情 · Enter 粘贴 · Shift+Enter 纯文本 · Esc 返回列表";
+            : L"↑↓/滚轮 滚动 · Enter 粘贴 · Shift+↵ 纯文本 · Esc 返回";
     draw_ellipsis(footer, meta_format_.Get(),
-                  D2D1::RectF(left, footer_y + 4.0f, right, footer_y + 28.0f),
+                  D2D1::RectF(left, footer_y + 2.0f, right,
+                              footer_y + kClipboardFooter - 2.0f),
                   !toast_text_.empty() ? palette.accent : palette.secondary);
 }
 
@@ -1668,8 +1700,8 @@ void CandidateWindow::PaintClipboard(ID2D1SolidColorBrush* brush) {
     target_->CreateSolidColorBrush(palette.accent, &hi_brush);
 
     const float top = kShadowMargin;
-    const float left = kShadowMargin + 10.0f;
-    const float right = kShadowMargin + kClipboardWidth - 10.0f;
+    const float left = kShadowMargin + 8.0f;
+    const float right = kShadowMargin + kClipboardWidth - 8.0f;
     const float row_h = ClipboardRowHeight(style_.density);
     const uint32_t lines = ClipboardPreviewLines(style_.density);
 
@@ -1707,22 +1739,22 @@ void CandidateWindow::PaintClipboard(ID2D1SolidColorBrush* brush) {
 
     // 1. Search header + quick toolbar buttons.
     {
-        const float btn_sz = 26.0f;
-        const float btn_gap = 3.0f;
-        const float btn_top = top + (kClipboardHeader - btn_sz) * 0.5f + 1.0f;
+        const float btn_sz = 22.0f;
+        const float btn_gap = 2.0f;
+        const float btn_top = top + (kClipboardHeader - btn_sz) * 0.5f;
         const float btn_bottom = btn_top + btn_sz;
         const float close_l = right - btn_sz;
         const float settings_l = close_l - btn_gap - btn_sz;
         const float clear_l = settings_l - btn_gap - btn_sz;
         const float pause_l = clear_l - btn_gap - btn_sz;
-        const float search_right = pause_l - 7.0f;
+        const float search_right = pause_l - 6.0f;
 
-        const float cy = top + kClipboardHeader / 2.0f + 1.0f;
+        const float cy = top + kClipboardHeader * 0.5f;
         const bool empty = query_.empty();
         const D2D1_RECT_F search_box = D2D1::RectF(
-            left, top + 8.0f, search_right, top + kClipboardHeader - 6.0f);
+            left, top + 6.0f, search_right, top + kClipboardHeader - 6.0f);
         brush->SetColor(palette.surface);
-        target_->FillRoundedRectangle(D2D1::RoundedRect(search_box, 8.0f, 8.0f),
+        target_->FillRoundedRectangle(D2D1::RoundedRect(search_box, 6.5f, 6.5f),
                                       brush);
         D2D1_COLOR_F sb_border = palette.border;
         if (!empty || digit_search_mode_) {
@@ -1733,64 +1765,64 @@ void CandidateWindow::PaintClipboard(ID2D1SolidColorBrush* brush) {
             sb_border.a = 0.42f;
         }
         brush->SetColor(sb_border);
-        target_->DrawRoundedRectangle(D2D1::RoundedRect(search_box, 8.0f, 8.0f),
-                                      brush, 1.1f);
+        target_->DrawRoundedRectangle(D2D1::RoundedRect(search_box, 6.5f, 6.5f),
+                                      brush, 1.0f);
 
         // Vector magnifier.
         brush->SetColor((!empty || digit_search_mode_) ? palette.accent
                                                        : palette.secondary);
         target_->DrawEllipse(
-            D2D1::Ellipse(D2D1::Point2F(left + 13.5f, cy - 1.5f), 4.6f, 4.6f),
-            brush, 1.45f);
-        target_->DrawLine(D2D1::Point2F(left + 17.0f, cy + 2.0f),
-                          D2D1::Point2F(left + 20.8f, cy + 5.8f), brush, 1.45f,
+            D2D1::Ellipse(D2D1::Point2F(left + 11.5f, cy - 1.0f), 3.8f, 3.8f),
+            brush, 1.35f);
+        target_->DrawLine(D2D1::Point2F(left + 14.3f, cy + 1.8f),
+                          D2D1::Point2F(left + 17.4f, cy + 4.9f), brush, 1.35f,
                           round_stroke.Get());
 
-        const float query_left = left + 27.0f;
+        const float query_left = left + 23.0f;
         const float query_right =
-            search_right - (empty ? (digit_search_mode_ ? 40.0f : 8.0f) : 28.0f);
+            search_right - (empty ? (digit_search_mode_ ? 34.0f : 6.0f) : 23.0f);
         const wchar_t* placeholder =
-            digit_search_mode_ ? L"数字搜索模式（可输入 0-9）…"
-                               : L"搜索文本、拼音首字母、图片文字…";
-        draw_ellipsis(empty ? placeholder : query_, comment_format_.Get(),
-                      D2D1::RectF(query_left, top + 8.0f, query_right,
+            digit_search_mode_ ? L"数字搜索模式 (0-9)…"
+                               : L"搜索剪贴板 / 拼音首字母…";
+        draw_ellipsis(empty ? placeholder : query_, clip_search_format_.Get(),
+                      D2D1::RectF(query_left, top + 6.0f, query_right,
                                   top + kClipboardHeader - 6.0f),
                       empty ? palette.secondary : palette.text);
         if (digit_search_mode_ && empty) {
             const D2D1_RECT_F badge =
-                D2D1::RectF(search_right - 36.0f, top + 13.0f,
-                            search_right - 6.0f, top + kClipboardHeader - 11.0f);
+                D2D1::RectF(search_right - 30.0f, top + 10.0f,
+                            search_right - 4.0f, top + kClipboardHeader - 10.0f);
             D2D1_COLOR_F af = palette.accent;
             af.a = dark_ ? 0.24f : 0.14f;
             brush->SetColor(af);
-            target_->FillRoundedRectangle(D2D1::RoundedRect(badge, 4.0f, 4.0f),
+            target_->FillRoundedRectangle(D2D1::RoundedRect(badge, 3.5f, 3.5f),
                                           brush);
-            draw(L"0-9", label_format_.Get(), badge, palette.accent);
+            draw(L"0-9", clip_tab_format_.Get(), badge, palette.accent);
         }
         if (!empty) {
             const float qw =
-                MeasureText(dwrite_.Get(), comment_format_.Get(), query_);
+                MeasureText(dwrite_.Get(), clip_search_format_.Get(), query_);
             const float cx =
-                std::min(query_left + qw + 2.0f, query_right - 1.0f);
+                std::min(query_left + qw + 1.5f, query_right - 1.0f);
             brush->SetColor(palette.accent);
             target_->DrawLine(
-                D2D1::Point2F(cx, top + 14.0f),
-                D2D1::Point2F(cx, top + kClipboardHeader - 12.0f), brush, 1.5f);
+                D2D1::Point2F(cx, top + 11.0f),
+                D2D1::Point2F(cx, top + kClipboardHeader - 11.0f), brush, 1.35f);
 
             const D2D1_RECT_F clr_rect =
-                D2D1::RectF(search_right - 26.0f, top + 11.0f,
-                            search_right - 4.0f, top + kClipboardHeader - 9.0f);
+                D2D1::RectF(search_right - 22.0f, top + 8.0f,
+                            search_right - 2.0f, top + kClipboardHeader - 8.0f);
             if (hot_ == kHitClearQuery) {
                 brush->SetColor(palette.hover);
                 target_->FillRoundedRectangle(
-                    D2D1::RoundedRect(clr_rect, 5.0f, 5.0f), brush);
+                    D2D1::RoundedRect(clr_rect, 4.5f, 4.5f), brush);
             }
             DrawIconCross(target_.Get(), brush, round_stroke.Get(),
                           (clr_rect.left + clr_rect.right) / 2.0f,
-                          (clr_rect.top + clr_rect.bottom) / 2.0f, 3.6f,
+                          (clr_rect.top + clr_rect.bottom) / 2.0f, 3.1f,
                           hot_ == kHitClearQuery ? palette.text
                                                  : palette.secondary,
-                          1.4f);
+                          1.3f);
         }
 
         auto draw_tool_bg = [&](int hit_id, D2D1_RECT_F r, bool active_tint,
@@ -1799,11 +1831,11 @@ void CandidateWindow::PaintClipboard(ID2D1SolidColorBrush* brush) {
                 D2D1_COLOR_F f = tint;
                 f.a = dark_ ? 0.22f : 0.14f;
                 brush->SetColor(f);
-                target_->FillRoundedRectangle(D2D1::RoundedRect(r, 6.0f, 6.0f),
+                target_->FillRoundedRectangle(D2D1::RoundedRect(r, 5.0f, 5.0f),
                                               brush);
             } else if (hot_ == hit_id) {
                 brush->SetColor(palette.hover);
-                target_->FillRoundedRectangle(D2D1::RoundedRect(r, 6.0f, 6.0f),
+                target_->FillRoundedRectangle(D2D1::RoundedRect(r, 5.0f, 5.0f),
                                               brush);
             }
         };
@@ -1846,9 +1878,9 @@ void CandidateWindow::PaintClipboard(ID2D1SolidColorBrush* brush) {
         draw_tool_bg(kHitClose, close_r, false, palette.danger);
         DrawIconCross(target_.Get(), brush, round_stroke.Get(),
                       (close_r.left + close_r.right) / 2.0f,
-                      (close_r.top + close_r.bottom) / 2.0f, 4.4f,
+                      (close_r.top + close_r.bottom) / 2.0f, 3.8f,
                       hot_ == kHitClose ? palette.text : palette.secondary,
-                      1.5f);
+                      1.4f);
     }
 
     const float banner = style_.paused ? kClipboardPauseBanner : 0.0f;
@@ -1858,21 +1890,21 @@ void CandidateWindow::PaintClipboard(ID2D1SolidColorBrush* brush) {
         D2D1_COLOR_F fill = palette.gold;
         fill.a = dark_ ? 0.16f : 0.11f;
         brush->SetColor(fill);
-        target_->FillRoundedRectangle(D2D1::RoundedRect(box, 6.0f, 6.0f),
+        target_->FillRoundedRectangle(D2D1::RoundedRect(box, 5.0f, 5.0f),
                                       brush);
-        draw(L"记录已暂停 · 点击右上 ▶ 恢复记录，现有历史仍可粘贴",
+        draw(L"记录已暂停 · 点击右上 ▶ 恢复，现有历史仍可粘贴",
              meta_format_.Get(),
-             D2D1::RectF(left + 10.0f, box.top, right - 8.0f, box.bottom),
+             D2D1::RectF(left + 8.0f, box.top, right - 6.0f, box.bottom),
              palette.gold);
     }
 
-    // 2. Segmented Pill Tabs with live counts.
+    // 2. Segmented Pill Tabs with active count & empty-tab dimming.
     {
         const float tab_y = top + kClipboardHeader + banner;
         const D2D1_RECT_F strip_bg =
-            D2D1::RectF(left, tab_y + 2.0f, right, tab_y + kClipboardTabs - 3.0f);
+            D2D1::RectF(left, tab_y + 1.0f, right, tab_y + kClipboardTabs - 2.0f);
         brush->SetColor(palette.surface);
-        target_->FillRoundedRectangle(D2D1::RoundedRect(strip_bg, 8.0f, 8.0f),
+        target_->FillRoundedRectangle(D2D1::RoundedRect(strip_bg, 6.5f, 6.5f),
                                       brush);
 
         int enabled = 0;
@@ -1889,28 +1921,34 @@ void CandidateWindow::PaintClipboard(ID2D1SolidColorBrush* brush) {
             const float x0 = left + slot * tab_w;
             const float x1 = left + (slot + 1) * tab_w;
             const D2D1_RECT_F pill = D2D1::RectF(
-                x0 + 2.5f, tab_y + 4.5f, x1 - 2.5f, tab_y + kClipboardTabs - 5.5f);
+                x0 + 2.0f, tab_y + 3.0f, x1 - 2.0f, tab_y + kClipboardTabs - 4.0f);
             if (active) {
                 brush->SetColor(dark_ ? D2D1::ColorF(0xFFFFFF, 0.12f)
                                       : D2D1::ColorF(0xFFFFFF, 0.96f));
                 target_->FillRoundedRectangle(
-                    D2D1::RoundedRect(pill, 6.0f, 6.0f), brush);
+                    D2D1::RoundedRect(pill, 5.0f, 5.0f), brush);
                 brush->SetColor(palette.border);
                 target_->DrawRoundedRectangle(
-                    D2D1::RoundedRect(pill, 6.0f, 6.0f), brush, 1.0f);
+                    D2D1::RoundedRect(pill, 5.0f, 5.0f), brush, 0.9f);
             } else if (tab_hot) {
                 brush->SetColor(palette.hover);
                 target_->FillRoundedRectangle(
-                    D2D1::RoundedRect(pill, 6.0f, 6.0f), brush);
+                    D2D1::RoundedRect(pill, 5.0f, 5.0f), brush);
             }
 
             std::wstring label = kClipboardTabsText[f];
-            if (tab_counts_[f] > 0 || (active && tab_counts_[f] == 0)) {
-                label += L" " + std::to_wstring(tab_counts_[f]);
+            if (active && tab_counts_[f] >= 0) {
+                label += tab_counts_[f] > 99
+                             ? L" 99+"
+                             : (L" " + std::to_wstring(tab_counts_[f]));
             }
-            draw(label, label_format_.Get(), pill,
-                 active ? palette.accent
-                        : (tab_hot ? palette.text : palette.secondary));
+            D2D1_COLOR_F tab_color =
+                active ? palette.accent
+                       : (tab_hot ? palette.text : palette.secondary);
+            if (!active && !tab_hot && tab_counts_[f] == 0) {
+                tab_color.a *= 0.52f;
+            }
+            draw(label, clip_tab_format_.Get(), pill, tab_color);
             ++slot;
         }
     }
@@ -1949,49 +1987,49 @@ void CandidateWindow::PaintClipboard(ID2D1SolidColorBrush* brush) {
             brush->SetColor(palette.gold);
             target_->FillRoundedRectangle(
                 D2D1::RoundedRect(
-                    D2D1::RectF(card_r.left + 3.0f, card_r.top + 8.0f,
-                                card_r.left + 5.5f, card_r.bottom - 8.0f),
-                    1.25f, 1.25f),
+                    D2D1::RectF(card_r.left + 2.0f, card_r.top + 6.0f,
+                                card_r.left + 4.2f, card_r.bottom - 6.0f),
+                    1.1f, 1.1f),
                 brush);
         }
 
         const float row_top = box.rect.top;
         const float row_bottom = box.rect.bottom;
         const float row_cy = (row_top + row_bottom) / 2.0f;
-        float x = box.rect.left + 8.0f;
+        float x = box.rect.left + 7.0f;
 
         // Keycap slot badge 1-9 (or multi-select check dot).
         if (entry && multi) {
             brush->SetColor(palette.accent);
             target_->FillEllipse(
-                D2D1::Ellipse(D2D1::Point2F(x + 8.5f, row_cy), 8.0f, 8.0f),
+                D2D1::Ellipse(D2D1::Point2F(x + 7.5f, row_cy), 7.0f, 7.0f),
                 brush);
-            draw(L"✓", label_format_.Get(),
-                 D2D1::RectF(x, row_cy - 9.0f, x + 17.0f, row_cy + 9.0f),
+            draw(L"✓", clip_tab_format_.Get(),
+                 D2D1::RectF(x, row_cy - 8.0f, x + 15.0f, row_cy + 8.0f),
                  palette.accent_text);
-            x += 23.0f;
+            x += 20.0f;
         } else if (entry && i < 9) {
             const D2D1_RECT_F cap =
-                D2D1::RectF(x, row_cy - 9.0f, x + 18.0f, row_cy + 9.0f);
+                D2D1::RectF(x, row_cy - 8.0f, x + 16.0f, row_cy + 8.0f);
             if (selected) {
                 brush->SetColor(palette.accent);
-                target_->FillRoundedRectangle(D2D1::RoundedRect(cap, 4.5f, 4.5f),
+                target_->FillRoundedRectangle(D2D1::RoundedRect(cap, 4.0f, 4.0f),
                                               brush);
             } else {
                 brush->SetColor(palette.surface);
-                target_->FillRoundedRectangle(D2D1::RoundedRect(cap, 4.5f, 4.5f),
+                target_->FillRoundedRectangle(D2D1::RoundedRect(cap, 4.0f, 4.0f),
                                               brush);
             }
-            draw(std::to_wstring(i + 1), label_format_.Get(), cap,
+            draw(std::to_wstring(i + 1), clip_tab_format_.Get(), cap,
                  selected ? palette.accent_text : palette.secondary);
-            x += 24.0f;
+            x += 21.0f;
         } else if (entry) {
-            x += 6.0f;
+            x += 4.0f;
         }
 
         // Leading visual: thumbnail, color swatch over checkerboard, or folder tile.
         if (entry && box.item.clip.kind == L"image") {
-            const float visual = std::min(row_h - 12.0f, 56.0f);
+            const float visual = std::min(row_h - 8.0f, 40.0f);
             const D2D1_RECT_F area = D2D1::RectF(
                 x, row_top + (row_h - visual) / 2.0f, x + visual,
                 row_top + (row_h + visual) / 2.0f);
@@ -2015,24 +2053,24 @@ void CandidateWindow::PaintClipboard(ID2D1SolidColorBrush* brush) {
                                     D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
             }
             brush->SetColor(palette.border);
-            target_->DrawRoundedRectangle(D2D1::RoundedRect(area, 4.5f, 4.5f),
-                                          brush, 1.0f);
-            x += visual + 9.0f;
+            target_->DrawRoundedRectangle(D2D1::RoundedRect(area, 4.0f, 4.0f),
+                                          brush, 0.9f);
+            x += visual + 7.0f;
         } else if (entry && !box.item.clip.color.empty()) {
-            const float visual = std::min(row_h - 16.0f, 34.0f);
+            const float visual = std::min(row_h - 10.0f, 26.0f);
             const D2D1_RECT_F area = D2D1::RectF(
                 x, row_top + (row_h - visual) / 2.0f, x + visual,
                 row_top + (row_h + visual) / 2.0f);
             DrawCheckerboard(target_.Get(), brush, area, dark_);
             brush->SetColor(ParseHexColor(box.item.clip.color));
-            target_->FillRoundedRectangle(D2D1::RoundedRect(area, 6.0f, 6.0f),
+            target_->FillRoundedRectangle(D2D1::RoundedRect(area, 5.0f, 5.0f),
                                           brush);
             brush->SetColor(palette.border);
-            target_->DrawRoundedRectangle(D2D1::RoundedRect(area, 6.0f, 6.0f),
-                                          brush, 1.0f);
-            x += visual + 9.0f;
+            target_->DrawRoundedRectangle(D2D1::RoundedRect(area, 5.0f, 5.0f),
+                                          brush, 0.9f);
+            x += visual + 7.0f;
         } else if (entry && box.item.clip.kind == L"files") {
-            const float visual = std::min(row_h - 16.0f, 34.0f);
+            const float visual = std::min(row_h - 10.0f, 26.0f);
             const D2D1_RECT_F area = D2D1::RectF(
                 x, row_top + (row_h - visual) / 2.0f, x + visual,
                 row_top + (row_h + visual) / 2.0f);
@@ -2041,53 +2079,52 @@ void CandidateWindow::PaintClipboard(ID2D1SolidColorBrush* brush) {
             D2D1_COLOR_F fill = teal;
             fill.a = dark_ ? 0.18f : 0.11f;
             brush->SetColor(fill);
-            target_->FillRoundedRectangle(D2D1::RoundedRect(area, 6.0f, 6.0f),
+            target_->FillRoundedRectangle(D2D1::RoundedRect(area, 5.0f, 5.0f),
                                           brush);
             DrawIconFolder(target_.Get(), brush,
                            (area.left + area.right) / 2.0f,
                            (area.top + area.bottom) / 2.0f, teal);
-            x += visual + 9.0f;
+            x += visual + 7.0f;
         }
 
         const float actions_reserve =
-            !entry ? 10.0f
-                   : ((hovered || selected) ? 84.0f
-                                            : (box.item.clip.pinned ? 34.0f
-                                                                    : 12.0f));
+            !entry ? 8.0f
+                   : (hovered ? 68.0f
+                              : (box.item.clip.pinned ? 26.0f : 8.0f));
         const float text_right = box.rect.right - actions_reserve;
 
         // Semantic type pill + main text preview.
         float text_x = x;
         const bool compact = style_.density == 0;
-        const float single_line_h = font_dip_ * 1.34f;
+        const float single_line_h = clip_font_dip_ * 1.32f;
         if (!box.item.comment.empty()) {
             const D2D1_COLOR_F tag_c =
                 TagColorFor(box.item.comment, dark_, palette);
             const float tag_w = std::max(
-                32.0f, MeasureText(dwrite_.Get(), comment_format_.Get(),
+                26.0f, MeasureText(dwrite_.Get(), clip_tab_format_.Get(),
                                    box.item.comment) +
-                           12.0f);
-            const float pill_top = compact ? (row_cy - 9.5f) : (row_top + 6.5f);
+                           8.0f);
+            const float pill_top = compact ? (row_cy - 8.0f) : (row_top + 4.5f);
             const D2D1_RECT_F pill_r =
-                D2D1::RectF(x, pill_top, x + tag_w, pill_top + 19.0f);
+                D2D1::RectF(x, pill_top, x + tag_w, pill_top + 16.0f);
             D2D1_COLOR_F pfill = tag_c;
             pfill.a = dark_ ? 0.20f : 0.11f;
             brush->SetColor(pfill);
             target_->FillRoundedRectangle(
-                D2D1::RoundedRect(pill_r, 5.0f, 5.0f), brush);
-            draw(box.item.comment, center_small_format_.Get(), pill_r, tag_c);
-            text_x += tag_w + 7.0f;
+                D2D1::RoundedRect(pill_r, 4.0f, 4.0f), brush);
+            draw(box.item.comment, clip_tab_format_.Get(), pill_r, tag_c);
+            text_x += tag_w + 5.0f;
         }
 
-        const float meta_h = compact ? 0.0f : 16.0f;
+        const float meta_h = compact ? 0.0f : 13.5f;
         const float text_top =
             entry ? (compact ? (row_cy - single_line_h * 0.5f - 0.5f)
-                             : (row_top + 6.0f))
-                  : row_top + (row_h - 22.0f) / 2.0f;
+                             : (row_top + 4.0f))
+                  : row_top + (row_h - 18.0f) / 2.0f;
         const float text_max_h =
-            std::max(18.0f, row_h - (entry ? (meta_h + 10.0f) : 8.0f));
+            std::max(16.0f, row_h - (entry ? (meta_h + 6.5f) : 6.0f));
         const float text_h =
-            std::min(text_max_h, lines * single_line_h + 3.0f);
+            std::min(text_max_h, lines * single_line_h + 2.0f);
         ComPtr<IDWriteTextLayout> layout;
         const std::wstring shown_text =
             (entry && box.item.clip.kind == L"image" &&
@@ -2155,8 +2192,8 @@ void CandidateWindow::PaintClipboard(ID2D1SolidColorBrush* brush) {
             }
             if (!meta.empty()) {
                 draw_ellipsis(meta, meta_format_.Get(),
-                              D2D1::RectF(x, row_bottom - meta_h - 3.0f,
-                                          text_right, row_bottom - 2.0f),
+                              D2D1::RectF(x, row_bottom - meta_h - 2.0f,
+                                          text_right, row_bottom - 1.5f),
                               palette.secondary);
             }
         }
@@ -2164,25 +2201,25 @@ void CandidateWindow::PaintClipboard(ID2D1SolidColorBrush* brush) {
         // Trailing action icons: [Preview Eye] [Delete Trash] [Pin Star].
         if (entry) {
             const D2D1_RECT_F pin_r =
-                D2D1::RectF(box.rect.right - 28.0f, row_cy - 12.0f,
-                            box.rect.right - 4.0f, row_cy + 12.0f);
+                D2D1::RectF(box.rect.right - 22.0f, row_cy - 10.0f,
+                            box.rect.right - 2.0f, row_cy + 10.0f);
             const D2D1_RECT_F del_r =
-                D2D1::RectF(box.rect.right - 54.0f, row_cy - 12.0f,
-                            box.rect.right - 30.0f, row_cy + 12.0f);
+                D2D1::RectF(box.rect.right - 44.0f, row_cy - 10.0f,
+                            box.rect.right - 24.0f, row_cy + 10.0f);
             const D2D1_RECT_F prev_r =
-                D2D1::RectF(box.rect.right - 80.0f, row_cy - 12.0f,
-                            box.rect.right - 56.0f, row_cy + 12.0f);
+                D2D1::RectF(box.rect.right - 66.0f, row_cy - 10.0f,
+                            box.rect.right - 46.0f, row_cy + 10.0f);
 
-            if (hovered || selected) {
+            if (hovered) {
                 if (prev_hot) {
                     D2D1_COLOR_F pf = palette.accent;
                     pf.a = dark_ ? 0.22f : 0.12f;
                     brush->SetColor(pf);
                     target_->FillRoundedRectangle(
-                        D2D1::RoundedRect(prev_r, 5.5f, 5.5f), brush);
+                        D2D1::RoundedRect(prev_r, 4.5f, 4.5f), brush);
                 }
                 DrawIconEye(d2d_.Get(), target_.Get(), brush, round_stroke.Get(),
-                            (prev_r.left + prev_r.right) / 2.0f, row_cy, 6.2f,
+                            (prev_r.left + prev_r.right) / 2.0f, row_cy, 5.2f,
                             prev_hot ? palette.accent : palette.secondary);
 
                 if (del_hot) {
@@ -2190,25 +2227,25 @@ void CandidateWindow::PaintClipboard(ID2D1SolidColorBrush* brush) {
                     df.a = dark_ ? 0.24f : 0.14f;
                     brush->SetColor(df);
                     target_->FillRoundedRectangle(
-                        D2D1::RoundedRect(del_r, 5.5f, 5.5f), brush);
+                        D2D1::RoundedRect(del_r, 4.5f, 4.5f), brush);
                 }
                 DrawIconTrash(target_.Get(), brush, round_stroke.Get(),
                               (del_r.left + del_r.right) / 2.0f, row_cy,
                               del_hot ? palette.danger : palette.secondary);
             }
 
-            if (box.item.clip.pinned || hovered || selected) {
+            if (box.item.clip.pinned || hovered) {
                 if (pin_hot) {
                     D2D1_COLOR_F sf =
                         box.item.clip.pinned ? palette.gold : palette.accent;
                     sf.a = dark_ ? 0.22f : 0.12f;
                     brush->SetColor(sf);
                     target_->FillRoundedRectangle(
-                        D2D1::RoundedRect(pin_r, 5.5f, 5.5f), brush);
+                        D2D1::RoundedRect(pin_r, 4.5f, 4.5f), brush);
                 }
                 DrawIconStar(
                     d2d_.Get(), target_.Get(), brush, round_stroke.Get(),
-                    (pin_r.left + pin_r.right) / 2.0f, row_cy, 5.8f,
+                    (pin_r.left + pin_r.right) / 2.0f, row_cy, 4.8f,
                     box.item.clip.pinned,
                     box.item.clip.pinned
                         ? palette.gold
@@ -2271,6 +2308,9 @@ void CandidateWindow::PaintClipboard(ID2D1SolidColorBrush* brush) {
     if (!toast_text_.empty()) {
         footer_text = L"✓ " + toast_text_;
         footer_color = palette.accent;
+    } else if (hot_ == kHitSearchBox) {
+        footer_text = L"点击切换数字搜索 (Ctrl+F) · 直接打字即可过滤";
+        footer_color = palette.text;
     } else if (hot_ == kHitTogglePause) {
         footer_text = style_.paused ? L"恢复记录新复制的内容"
                                     : L"暂停记录剪贴板（复制密码前可临时开启）";
@@ -2281,22 +2321,29 @@ void CandidateWindow::PaintClipboard(ID2D1SolidColorBrush* brush) {
     } else if (hot_ == kHitOpenSettings) {
         footer_text = L"打开 PIME 剪贴板设置与备份管理";
         footer_color = palette.text;
+    } else if (hot_ >= kHitPinBase && hot_ < kHitDeleteBase) {
+        footer_text = L"固定 / 取消固定此条（Ctrl+P）";
+        footer_color = palette.text;
+    } else if (hot_ >= kHitDeleteBase && hot_ < kHitPreviewBase) {
+        footer_text = L"删除此条记录（Del）";
+        footer_color = palette.text;
     } else if (hot_ >= kHitPreviewBase && hot_ < kHitTabBase) {
-        footer_text = L"查看完整文本 / 高清大图与 OCR 文字（Alt+Enter）";
+        footer_text = L"查看完整文本 / 高清大图与 OCR（Alt+↵）";
         footer_color = palette.text;
     } else if (multi_count > 0) {
         footer_text = L"已选 " + std::to_wstring(multi_count) +
-                      L" 项 · Del 删除 · Ctrl+P 固定 · 右键批量粘贴 · Esc 取消";
+                      L" 项 · Del 删除 · Ctrl+P 固定 · 右键批量粘贴";
         footer_color = palette.accent;
     } else if (!query_.empty()) {
         footer_text = L"匹配 " + std::to_wstring(entry_count) +
-                      L" 条 · Space 多词搜索 · Enter 粘贴 · Shift+Enter 纯文本";
+                      L" 条 · Space 多词 · ↵ 粘贴 · Shift+↵ 纯文本";
     } else {
         footer_text = L"共 " + std::to_wstring(entry_count) +
-                      L" 条 · Enter 粘贴 · Shift+Enter 纯文本 · Alt+Enter 预览 · / 搜数字";
+                      L" 条 · 1-9/↵ 粘贴 · 中键/Shift 纯文本 · Alt+↵ 预览";
     }
     draw_ellipsis(footer_text, meta_format_.Get(),
-                  D2D1::RectF(left, footer_y + 4.0f, right, footer_y + 28.0f),
+                  D2D1::RectF(left, footer_y + 2.0f, right,
+                              footer_y + kClipboardFooter - 2.0f),
                   footer_color);
 }
 
@@ -2814,6 +2861,15 @@ LRESULT CandidateWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wparam,
                 ignore_next_lbutton_up_ = true;
                 delegate_->OnClipboardClicked(hit, (wparam & MK_CONTROL) != 0,
                                               (wparam & MK_SHIFT) != 0, true);
+            }
+            return 0;
+        }
+        case WM_MBUTTONUP: {
+            if (!clipboard_ || !delegate_ || preview_open_) return 0;
+            const int hit = HitTest(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam));
+            if (hit >= 0 && hit < kHitPinBase) {
+                // Middle-click pastes as plain text immediately.
+                delegate_->OnClipboardClicked(hit, false, true, false);
             }
             return 0;
         }

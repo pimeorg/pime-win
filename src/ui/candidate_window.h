@@ -148,6 +148,7 @@ private:
     int HitTest(int x, int y) const;
     void UpdateHover(int hit);
     void ShowAt(const RECT& caret);
+    void ClampOriginToMonitor();
 
     struct ItemBox {
         D2D1_RECT_F rect{};
@@ -193,6 +194,7 @@ private:
     bool chinese_ = true;
     bool vertical_ = false;
     uint32_t font_dip_ = 15;
+    float clip_font_dip_ = 12.0f;
     float row_height_ = 38.0f;
     int page_ = 0;
     int selected_ = -1;
@@ -230,6 +232,8 @@ private:
     Microsoft::WRL::ComPtr<IDWriteTextFormat> center_small_format_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> chip_format_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> clip_format_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> clip_search_format_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> clip_tab_format_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> preview_body_format_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> meta_format_;
 

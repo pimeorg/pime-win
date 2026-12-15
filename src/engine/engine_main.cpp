@@ -1154,6 +1154,7 @@ void HandleMessage(Client* client, const Message& request) {
                     page_size ? page_size : CoreEngine::Instance().page_size();
                 ui.vertical = g_settings.candidate_vertical != 0;
                 g_ui[id] = std::move(ui);
+                if (id && g_active_session == 0) g_active_session = id;
             }
             Message reply = Reply(MsgKind::OpenSessionReply, request);
             reply.session = id;
