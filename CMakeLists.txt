@@ -94,6 +94,7 @@ add_library(pime_host STATIC
     src/common/chain_file.cpp
     src/common/store_key.cpp
     src/common/user_dict_format.cpp
+    src/common/pdict_compiler.cpp
     src/engine/core_engine.cpp
     src/tsf/ipc_client.cpp
 )

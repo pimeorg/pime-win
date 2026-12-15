@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <filesystem>
 #include <string>
 #include <utility>
 #include <vector>
@@ -17,6 +18,7 @@
 
 #include "app/resource.h"
 #include "app/rime_dict.h"
+#include "common/pdict_compiler.h"
 #include "common/log.h"
 #include "common/win_util.h"
 
@@ -816,12 +818,42 @@ void ImportDict(AppState& s, HWND window) {
     dialog.lStructSize = sizeof(dialog);
     dialog.hwndOwner = window;
     dialog.lpstrFilter =
-        L"Rime 词库 (*.yaml;*.txt)\0*.yaml;*.txt\0所有文件 (*.*)\0*.*\0";
+        L"词库文件 (*.yaml;*.txt;*.scel;*.bdict;*.pdict)\0*.yaml;*.txt;*.scel;*.bdict;*.pdict\0所有文件 (*.*)\0*.*\0";
     dialog.lpstrFile = path;
     dialog.nMaxFile = 1024;
     dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
     dialog.lpstrTitle = L"导入词库";
     if (!GetOpenFileNameW(&dialog)) return;
+
+    std::wstring ext = std::filesystem::path(path).extension().wstring();
+    std::transform(ext.begin(), ext.end(), ext.begin(), ::towlower);
+    const bool force_pdict =
+        (ext == L".scel" || ext == L".bdict" || ext == L".pdict");
+
+    if (force_pdict) {
+        const std::wstring dicts_dir = DataDirectory() + L"\\dicts";
+        const PdictCompileResult compiled =
+            CompileExternalDictToDir(path, dicts_dir);
+        if (!compiled.ok) {
+            s.dict_status = L"编译外置词库失败：" + ToWide(compiled.error);
+            s.dict_status_ok = false;
+            Invalidate(s, window);
+            return;
+        }
+        ApplySettings(s, window);
+        std::wstring msg =
+            L"已编译外置词库 " +
+            std::filesystem::path(compiled.output_path).filename().wstring() +
+            L"（" + std::to_wstring(compiled.primary_count) + L" 条，简拼 " +
+            std::to_wstring(compiled.initials_count) + L" 条）";
+        if (compiled.skipped) {
+            msg += L"，跳过 " + std::to_wstring(compiled.skipped) + L" 条";
+        }
+        s.dict_status = msg;
+        s.dict_status_ok = true;
+        Invalidate(s, window);
+        return;
+    }
 
     const RimeDictReadResult read = ReadRimeDict(path);
     if (!read.ok) {
@@ -837,7 +869,30 @@ void ImportDict(AppState& s, HWND window) {
         return;
     }
 
-    constexpr size_t kBatch = 500;
+    // Large Rime/TSV dictionaries (> 500 entries) compile into a paged .pdict
+    // under %LOCALAPPDATA%\PIME\dicts\ instead of bloating the usr/ KV store.
+    if (read.words.size() > 500) {
+        const std::wstring dicts_dir = DataDirectory() + L"\\dicts";
+        const PdictCompileResult compiled =
+            CompileExternalDictToDir(path, dicts_dir);
+        if (!compiled.ok) {
+            s.dict_status = L"编译外置词库失败：" + ToWide(compiled.error);
+            s.dict_status_ok = false;
+            Invalidate(s, window);
+            return;
+        }
+        ApplySettings(s, window);
+        std::wstring msg =
+            L"已编译大词库 " +
+            std::filesystem::path(compiled.output_path).filename().wstring() +
+            L"（" + std::to_wstring(compiled.primary_count) + L" 条，简拼 " +
+            std::to_wstring(compiled.initials_count) + L" 条）";
+        s.dict_status = msg;
+        s.dict_status_ok = true;
+        Invalidate(s, window);
+        return;
+    }
+    constexpr size_t kBatch = 256;
     uint32_t imported = 0;
     int status = PIME_OK;
     for (size_t start = 0; start < read.words.size(); start += kBatch) {

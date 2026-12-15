@@ -14,8 +14,8 @@
 
 #include "app/rime_dict.h"
 #include "common/chain_file.h"
+#include "common/pdict_compiler.h"
 #include "common/store_key.h"
-#include "common/user_dict_format.h"
 #include "common/win_util.h"
 #include "engine/clipboard_io.h"
 #include "engine/core_engine.h"
@@ -235,6 +235,20 @@ void TestCoreEngineEndToEnd() {
     if (g_res_dir.empty()) return;
 
     TempDir data_dir(L"engine");
+
+    // Pre-compile an external Rime .dict.yaml into <data_dir>/dicts/ so
+    // pime-pinyin-translate@1.9.0 mounts it automatically via @dicts/.
+    {
+        const std::wstring src_yaml = PathJoin(data_dir.path, L"ext_test.dict.yaml");
+        const std::string yaml_body =
+            "---\nname: ext_test\nversion: \"1.0\"\n...\n"
+            "\xE6\x98\x9F\xE9\x99\x85\xE8\x81\x94\xE7\x9B\x9F\txing ji lian meng\t500000\n";
+        std::vector<uint8_t> bytes(yaml_body.begin(), yaml_body.end());
+        CHECK(WriteFileBytes(src_yaml, bytes));
+        const auto res = CompileExternalDictToDir(
+            src_yaml, PathJoin(data_dir.path, L"dicts"));
+        CHECK(res.ok && res.primary_count == 1);
+    }
     CoreEngine& engine = CoreEngine::Instance();
     EngineConfig cfg;
     cfg.resources_dir = g_res_dir;
@@ -628,6 +642,42 @@ void TestCoreEngineEndToEnd() {
     CHECK(!FindCommit(r).empty());
     CHECK(engine.SwitchChain("pinyin.cbor"));
 
+    // 8. Decoupled @dicts/*.pdict mount + 1.61M initials + external initials
+    {
+        // 8a. External .pdict full pinyin: xingjilianmeng -> 星际联盟
+        r = TypeAscii(engine, session, "xingjilianmeng");
+        CHECK(r.handled);
+        const auto ext_full = FindCandidates(r);
+        bool has_xjlm = false;
+        for (const auto& c : ext_full) {
+            if (c.text == "\xE6\x98\x9F\xE9\x99\x85\xE8\x81\x94\xE7\x9B\x9F") has_xjlm = true;
+        }
+        CHECK(has_xjlm);
+        r = PressVKey(engine, session, VK_ESCAPE);
+
+        // 8b. External .pdict initials (简拼): xjlm -> 星际联盟
+        r = TypeAscii(engine, session, "xjlm");
+        CHECK(r.handled);
+        const auto ext_init = FindCandidates(r);
+        bool has_xjlm_init = false;
+        for (const auto& c : ext_init) {
+            if (c.text == "\xE6\x98\x9F\xE9\x99\x85\xE8\x81\x94\xE7\x9B\x9F") has_xjlm_init = true;
+        }
+        CHECK(has_xjlm_init);
+        r = PressVKey(engine, session, VK_ESCAPE);
+
+        // 8c. Full 1.61M pinyin.pdict initials (简拼): cmwl -> 魑魅魍魉
+        r = TypeAscii(engine, session, "cmwl");
+        CHECK(r.handled);
+        const auto full_init = FindCandidates(r);
+        bool has_cmwl = false;
+        for (const auto& c : full_init) {
+            if (c.text == "\xE9\xAD\x91\xE9\xAD\x85\xE9\xAD\x8D\xE9\xAD\x89") has_cmwl = true;
+        }
+        CHECK(has_cmwl);
+        r = PressVKey(engine, session, VK_ESCAPE);
+    }
+
     engine.CloseSession(session);
     engine.FlushStore();
 }
@@ -790,6 +840,44 @@ void TestClipboardIoAndOcr() {
     if (SUCCEEDED(com)) CoUninitialize();
 }
 
+void TestPdictCompiler() {
+    TempDir dir(L"pdict");
+
+    // 1. Rime .dict.yaml -> .pdict
+    const std::wstring yaml_path = PathJoin(dir.path, L"sample.dict.yaml");
+    const std::string yaml_body =
+        "---\nname: sample\nversion: \"1.0\"\n...\n"
+        "\xE9\x87\x8F\xE5\xAD\x90\xE8\xAE\xA1\xE7\xAE\x97\tliang zi ji suan\t12000\n"
+        "\xE4\xBA\xBA\xE5\xB7\xA5\xE6\x99\xBA\xE8\x83\xBD\tren gong zhi neng\t85000\n";
+    std::vector<uint8_t> yaml_bytes(yaml_body.begin(), yaml_body.end());
+    CHECK(WriteFileBytes(yaml_path, yaml_bytes));
+
+    const std::wstring out_dir = PathJoin(dir.path, L"out");
+    const auto res = CompileExternalDictToDir(yaml_path, out_dir);
+    CHECK(res.ok);
+    CHECK(res.primary_count == 2);
+    CHECK(res.output_bytes >= 4096);
+    CHECK(FileExists(res.output_path));
+
+    // Verify PDI1 magic and version in header
+    std::vector<uint8_t> raw;
+    CHECK(ReadFileBytes(res.output_path, &raw) && raw.size() >= 64);
+    CHECK(std::memcmp(raw.data(), "PDI1", 4) == 0);
+
+    // 2. Delta .pdict with negative frequency suppression
+    std::vector<PdictEntry> delta_entries = {
+        {"ce shi", "\xE6\xB5\x8B\xE8\xAF\x95", -1},
+    };
+    PdictCompileOptions delta_opts;
+    delta_opts.flags = 1;
+    delta_opts.weight_bias = 0;
+    const std::wstring delta_path = PathJoin(out_dir, L"delta.pdict");
+    const auto dres = WritePdictFile(delta_entries, delta_path, delta_opts);
+    CHECK(dres.ok && dres.primary_count == 1);
+    CHECK(ReadFileBytes(delta_path, &raw) && raw.size() >= 64);
+    CHECK(std::memcmp(raw.data(), "PDI1", 4) == 0);
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -806,6 +894,7 @@ int wmain(int argc, wchar_t** argv) {
     RunCase("WinUtilAndStoreKey", TestWinUtilAndStoreKey);
     RunCase("ChainFileAndManifest", TestChainFileAndManifest);
     RunCase("RimeDictRoundTrip", TestRimeDictRoundTrip);
+    RunCase("PdictCompiler", TestPdictCompiler);
     RunCase("ClipboardIoAndOcr", TestClipboardIoAndOcr);
     RunCase("CoreEngineEndToEnd", TestCoreEngineEndToEnd);
 
