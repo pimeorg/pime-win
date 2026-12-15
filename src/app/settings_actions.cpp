@@ -3,6 +3,7 @@
 #include "app/settings_internal.h"
 
 #include <commdlg.h>
+#include <shellapi.h>
 #include <shlobj.h>
 
 #include <algorithm>
@@ -36,6 +37,48 @@ std::wstring PickFolder(HWND owner, const wchar_t* title) {
     return ok ? std::wstring(path) : std::wstring();
 }
 
+namespace {
+
+void ScanCacheDir(const std::wstring& dir, uint32_t* files, uint64_t* bytes) {
+    WIN32_FIND_DATAW entry{};
+    HANDLE find = FindFirstFileW(PathJoin(dir, L"*").c_str(), &entry);
+    if (find == INVALID_HANDLE_VALUE) return;
+    do {
+        if (wcscmp(entry.cFileName, L".") == 0 ||
+            wcscmp(entry.cFileName, L"..") == 0) {
+            continue;
+        }
+        const std::wstring full = PathJoin(dir, entry.cFileName);
+        if (entry.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            ScanCacheDir(full, files, bytes);
+        } else {
+            ++(*files);
+            *bytes += (static_cast<uint64_t>(entry.nFileSizeHigh) << 32) |
+                      entry.nFileSizeLow;
+        }
+    } while (FindNextFileW(find, &entry));
+    FindClose(find);
+}
+
+}  // namespace
+
+void RefreshClipboardCacheSummary(AppState& s) {
+    uint32_t files = 0;
+    uint64_t bytes = 0;
+    ScanCacheDir(PathJoin(DataDirectory(), L"clipboard"), &files, &bytes);
+    s.clip_cache_files = files;
+    s.clip_cache_bytes = bytes;
+}
+
+void OpenClipboardCacheDir(AppState& s, HWND window) {
+    const std::wstring dir = PathJoin(DataDirectory(), L"clipboard");
+    EnsureDirectory(dir);
+    RefreshClipboardCacheSummary(s);
+    ShellExecuteW(window, L"open", dir.c_str(), nullptr, nullptr,
+                  SW_SHOWNORMAL);
+    Invalidate(s, window);
+}
+
 void RunClipboardOp(AppState& s, HWND window, ClipboardOp op) {
     if (!EnsureEngine(s)) {
         s.clip_status = L"无法连接输入法引擎";
@@ -59,6 +102,7 @@ void RunClipboardOp(AppState& s, HWND window, ClipboardOp op) {
         Invalidate(s, window);
         return;
     }
+    RefreshClipboardCacheSummary(s);
     s.clip_status = message.empty() ? L"操作完成" : message;
     s.clip_status_ok = status == PIME_OK;
     Invalidate(s, window);
@@ -337,9 +381,9 @@ void DragPluginSetting(AppState& s, int id, float x) {
     if (spec.type != "int" || spec.max <= spec.min) return;
 
     // On the plugin card the track is the control box minus the trailing value
-    // label; the general page lays rows out itself, so read the box from there.
+    // label; General and Clipboard pages lay rows out themselves in general_rows.
     Box track{s.width - kMargin - 270.f, 0.f, s.width - kMargin - 64.f, 0.f};
-    if (s.page == Page::General) {
+    if (s.page == Page::General || s.page == Page::Clipboard) {
         for (const GeneralRow& row : s.layout.general_rows) {
             if (row.id == id) {
                 track = row.control;

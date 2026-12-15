@@ -47,20 +47,6 @@ bool IsVMode(const std::string& composition) {
            (composition[0] == 'v' || composition[0] == 'V');
 }
 
-// Removes the last UTF-8 scalar from a search query (Backspace).
-void PopUtf8(std::string* text) {
-    size_t i = text->size();
-    while (i > 0 && (static_cast<unsigned char>((*text)[i - 1]) & 0xC0) == 0x80)
-        --i;
-    if (i > 0) --i;
-    text->erase(i);
-}
-
-bool IsAsciiLetter(const std::string& text) {
-    if (text.size() != 1) return false;
-    const unsigned char c = static_cast<unsigned char>(text[0]);
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
-}
 
 std::mutex g_state_mutex;
 std::set<Client*> g_clients;
@@ -273,10 +259,20 @@ InputState CurrentInputState(const SessionUi& ui) {
     if (ui.clipboard_mode) {
         state.claim = kKeyClassLetter | kKeyClassDigit | kKeyClassSpace |
                       kKeyClassEnter | kKeyClassEscape | kKeyClassBackspace |
-                      kKeyClassDelete | kKeyClassArrow | kKeyClassHomeEnd |
-                      kKeyClassTab | kKeyClassPrintable;
-        // Ctrl+P pins/unpins the highlighted entry.
+                      kKeyClassDelete | kKeyClassArrow | kKeyClassPaging |
+                      kKeyClassHomeEnd | kKeyClassTab | kKeyClassPrintable;
+        // Clipboard panel shortcuts: Ctrl+P/C/O/E/F, Alt+Enter, F2/F4, Alt+1..9.
         state.claim_keys.push_back(InputClaimKey{'P', 2});
+        state.claim_keys.push_back(InputClaimKey{'C', 2});
+        state.claim_keys.push_back(InputClaimKey{'O', 2});
+        state.claim_keys.push_back(InputClaimKey{'E', 2});
+        state.claim_keys.push_back(InputClaimKey{'F', 2});
+        state.claim_keys.push_back(InputClaimKey{VK_RETURN, 4});
+        state.claim_keys.push_back(InputClaimKey{VK_F2, 0});
+        state.claim_keys.push_back(InputClaimKey{VK_F4, 0});
+        for (uint32_t k = '1'; k <= '9'; ++k) {
+            state.claim_keys.push_back(InputClaimKey{k, 4});
+        }
     } else if (ui.url_mode) {
         state.claim = kKeyClassLetter | kKeyClassDigit | kKeyClassPrintable |
                       kKeyClassSpace | kKeyClassEnter | kKeyClassEscape |
@@ -333,6 +329,8 @@ std::vector<UiCommand> ApplyCommands(SessionId session, const std::vector<UiComm
     bool clip_commit = false;
     bool strip_set = false;
     std::string strip_text;
+    int parsed_tab_counts[6] = {-1, -1, -1, -1, -1, -1};
+    bool have_tab_counts = false;
     for (const UiCommand& command : commands) {
         switch (command.kind) {
             case UiKind::Candidates:
@@ -344,17 +342,23 @@ std::vector<UiCommand> ApplyCommands(SessionId session, const std::vector<UiComm
                     item.comment = ToWide(candidate.comment);
                     item.label = ToWide(candidate.label);
                     ClipFields fields;
-                    if (DecodeClipFields(candidate.label, &fields) &&
-                        !fields["id"].empty()) {
-                        item.clip = ClipMetaFrom(fields);
-                        item.clip_entry = true;
-                        if (!item.clip.image_file.empty() &&
-                            !ClipboardAssetExists(item.clip.image_file)) {
-                            item.clip.missing = true;
-                        } else if (item.clip.text.empty() &&
-                                   !item.clip.text_file.empty() &&
-                                   !ClipboardAssetExists(item.clip.text_file)) {
-                            item.clip.missing = true;
+                    if (DecodeClipFields(candidate.label, &fields)) {
+                        if (!have_tab_counts &&
+                            ParseClipTabCounts(fields, parsed_tab_counts)) {
+                            have_tab_counts = true;
+                        }
+                        if (!fields["id"].empty()) {
+                            item.clip = ClipMetaFrom(fields);
+                            item.clip_entry = true;
+                            if (!item.clip.image_file.empty() &&
+                                !ClipboardAssetExists(item.clip.image_file)) {
+                                item.clip.missing = true;
+                            } else if (item.clip.text.empty() &&
+                                       !item.clip.text_file.empty() &&
+                                       !ClipboardAssetExists(
+                                           item.clip.text_file)) {
+                                item.clip.missing = true;
+                            }
                         }
                     }
                     items.push_back(std::move(item));
@@ -407,6 +411,15 @@ std::vector<UiCommand> ApplyCommands(SessionId session, const std::vector<UiComm
         if (it == g_ui.end()) return host;
         SessionUi& ui = it->second;
         const bool clipboard_was = ui.clipboard_mode;
+        const bool preserve_sel = ui.clipboard_preserve_sel;
+        const uint32_t prev_selected = ui.selected;
+        const int prev_first = ui.clipboard_first;
+        ui.clipboard_preserve_sel = false;
+        if (have_tab_counts) {
+            for (int i = 0; i < 6; ++i) {
+                ui.clipboard_tab_counts[i] = parsed_tab_counts[i];
+            }
+        }
         if (composition_changed) ui.composition = std::move(composition);
         if (strip_set) {
             ui.url_mode = !strip_text.empty();
@@ -414,23 +427,17 @@ std::vector<UiCommand> ApplyCommands(SessionId session, const std::vector<UiComm
             // The strip owns the display; a candidate list must not cover it.
             if (ui.url_mode) ClearCandidates(ui);
         }
-        // Commit and hide end the strip even when the same batch also carries
-        // fresh candidates: pime-core emits a commit followed by a candidates
-        // + hide pair after space/enter/digit picks.
-        //
-        // A commit is a pick: the shell reports the new surrounding right
-        // after, which re-runs the predict chain and pops a fresh
-        // prediction-only strip. Swallow the strips that follow a pick; the
-        // suppression lasts until the next composition starts, and never
-        // blocks the composition's own list.
         if (committed || hide || !show || items.empty() ||
             (ui.suppress_prediction && ui.composition.empty() &&
              !clipboard_was)) {
             ClearCandidates(ui);
             if (clipboard_was) {
                 ui.clipboard_mode = false;
+                ui.clipboard_standalone = false;
+                ui.clipboard_digit_search = false;
                 ui.clipboard_query.clear();
                 ui.clipboard_filter = 0;
+                ui.clipboard_first = 0;
                 ui.clipboard_multi.clear();
                 clipboard_closed = true;
             }
@@ -444,15 +451,27 @@ std::vector<UiCommand> ApplyCommands(SessionId session, const std::vector<UiComm
             ui.show_labels =
                 !ui.all_items.empty() && !ui.all_items[0].label.empty();
             ui.candidates_up = true;
-            ui.selected = 0;
+            if (clipboard_was && preserve_sel && !ui.all_items.empty()) {
+                const int total = static_cast<int>(ui.all_items.size());
+                const int vis = std::max(1, std::min(total, ClipboardRows()));
+                ui.selected = std::min<uint32_t>(
+                    prev_selected, static_cast<uint32_t>(total - 1));
+                ui.clipboard_first =
+                    std::clamp(prev_first, 0, std::max(0, total - vis));
+            } else {
+                ui.selected = 0;
+            }
             ui.suppress_prediction = false;
             // A composition starting while the clipboard list was up means
             // the user typed: the list is no longer the active mode, even
             // though this batch carries the new pinyin candidates.
             if (clipboard_was && composition_changed) {
                 ui.clipboard_mode = false;
+                ui.clipboard_standalone = false;
+                ui.clipboard_digit_search = false;
                 ui.clipboard_query.clear();
                 ui.clipboard_filter = 0;
+                ui.clipboard_first = 0;
                 ui.clipboard_multi.clear();
                 clipboard_closed = true;
             }
@@ -461,6 +480,7 @@ std::vector<UiCommand> ApplyCommands(SessionId session, const std::vector<UiComm
         if (committed) ui.suppress_prediction = true;
     }
     if (clipboard_closed) {
+        SyncClipboardMouseHook(false);
         WriteLog(LogLevel::Info, "clipboard", "list closed");
     }
     if (committed) {
@@ -475,21 +495,29 @@ std::vector<UiCommand> ApplyCommands(SessionId session, const std::vector<UiComm
 }
 
 void HideStrip(SessionId session) {
+    bool was_clip = false;
     {
         std::lock_guard<std::mutex> lock(g_state_mutex);
         const auto it = g_ui.find(session);
         if (it != g_ui.end()) {
+            was_clip = it->second.clipboard_mode;
             ClearCandidates(it->second);
             it->second.clipboard_mode = false;
+            it->second.clipboard_standalone = false;
+            it->second.clipboard_digit_search = false;
+            it->second.clipboard_preserve_sel = false;
             it->second.clipboard_query.clear();
             it->second.clipboard_filter = 0;
+            it->second.clipboard_first = 0;
             it->second.composition.clear();
             it->second.url_mode = false;
             it->second.url_text.clear();
         }
     }
+    if (was_clip) SyncClipboardMouseHook(false);
     PostUi([session] {
         if (g_shown == session) {
+            g_window.CloseClipboardPreview();
             g_window.Hide();
             g_shown = 0;
         }
@@ -539,10 +567,12 @@ void Render(SessionId session, bool badge) {
             return;
         }
         g_window.SetClipboardStyle(PanelStyle());
-        g_window.ShowClipboard(ui.all_items, ToWide(ui.clipboard_query),
-                               ui.clipboard_filter,
+        g_window.ShowClipboard(ui.all_items, ui.clipboard_tab_counts,
+                               ToWide(ui.clipboard_query), ui.clipboard_filter,
                                static_cast<int>(ui.selected),
-                               ui.clipboard_first, caret);
+                               ui.clipboard_first, caret,
+                               ui.clipboard_standalone,
+                               ui.clipboard_digit_search);
         g_shown = session;
         return;
     }
@@ -596,8 +626,12 @@ std::vector<UiCommand> ChangeMode(SessionId session, bool chinese,
             ui.composition.clear();
             ClearCandidates(ui);
             ui.clipboard_mode = false;
+            ui.clipboard_standalone = false;
+            ui.clipboard_digit_search = false;
+            ui.clipboard_preserve_sel = false;
             ui.clipboard_query.clear();
             ui.clipboard_filter = 0;
+            ui.clipboard_first = 0;
             ui.clipboard_multi.clear();
         }
         ui.chinese = chinese;
@@ -725,17 +759,7 @@ struct EngineUi final : CandidateWindow::Delegate {
             }
         }
         if (paste) {
-            if (shift) {
-                ClipMeta plain = meta;
-                plain.kind = L"text";
-                plain.html_file.clear();
-                plain.rtf_file.clear();
-                WriteClipboardEntry(plain, true);
-                CloseClipboardList(session);
-                PostUi([] { SendPasteKey(); });
-            } else {
-                PasteClipboardEntry(session, meta);
-            }
+            PasteClipboardEntry(session, meta, shift);
         } else {
             {
                 std::lock_guard<std::mutex> lock(g_state_mutex);
@@ -783,6 +807,14 @@ struct EngineUi final : CandidateWindow::Delegate {
         if (!RowMeta(g_shown, index, &meta)) return;
         DeleteClipboardEntries(g_shown, {meta});
     }
+    void OnClipboardPreview(int index) override {
+        if (!g_shown) return;
+        ToggleClipboardPreview(g_shown, index);
+    }
+    void OnClipboardPreviewAction(int index, int action) override {
+        if (!g_shown) return;
+        RunClipboardPreviewAction(g_shown, index, action);
+    }
     void OnClipboardFilter(int filter) override {
         if (!g_shown) return;
         const SessionId session = g_shown;
@@ -811,18 +843,66 @@ struct EngineUi final : CandidateWindow::Delegate {
             const int total = static_cast<int>(ui.all_items.size());
             if (total == 0) return;
             const int vis = std::max(1, std::min(total, ClipboardRows()));
-            const int selected = std::clamp(static_cast<int>(ui.selected) + rows,
-                                            0, total - 1);
-            if (selected == static_cast<int>(ui.selected)) return;
-            ui.selected = static_cast<uint32_t>(selected);
-            if (selected < ui.clipboard_first) ui.clipboard_first = selected;
-            if (selected >= ui.clipboard_first + vis) {
-                ui.clipboard_first = selected - vis + 1;
-            }
-            ui.clipboard_first =
-                std::clamp(ui.clipboard_first, 0, std::max(0, total - vis));
+            const int max_first = std::max(0, total - vis);
+            const int next_first =
+                std::clamp(ui.clipboard_first + rows, 0, max_first);
+            if (next_first == ui.clipboard_first) return;
+            ui.clipboard_first = next_first;
         }
         Render(session);
+    }
+    void OnClipboardScrollTo(int first) override {
+        if (!g_shown) return;
+        const SessionId session = g_shown;
+        {
+            std::lock_guard<std::mutex> lock(g_state_mutex);
+            const auto it = g_ui.find(session);
+            if (it == g_ui.end() || !it->second.clipboard_mode) return;
+            SessionUi& ui = it->second;
+            const int total = static_cast<int>(ui.all_items.size());
+            if (total == 0) return;
+            const int vis = std::max(1, std::min(total, ClipboardRows()));
+            const int max_first = std::max(0, total - vis);
+            const int next_first = std::clamp(first, 0, max_first);
+            if (next_first == ui.clipboard_first) return;
+            ui.clipboard_first = next_first;
+        }
+        Render(session);
+    }
+    void OnClipboardTogglePause() override {
+        ToggleClipboardPause();
+    }
+    void OnClipboardClearUnpinned() override {
+        if (!g_shown) return;
+        ClearClipboardUnpinned(g_shown);
+    }
+    void OnClipboardOpenSettings() override {
+        OpenClipboardSettingsWindow();
+    }
+    void OnClipboardSearchBoxClicked() override {
+        if (!g_shown) return;
+        const SessionId session = g_shown;
+        bool digit_mode = false;
+        {
+            std::lock_guard<std::mutex> lock(g_state_mutex);
+            const auto it = g_ui.find(session);
+            if (it == g_ui.end() || !it->second.clipboard_mode) return;
+            it->second.clipboard_digit_search =
+                !it->second.clipboard_digit_search;
+            digit_mode = it->second.clipboard_digit_search;
+        }
+        Render(session);
+        g_window.ShowClipboardToast(
+            digit_mode ? L"已开启数字搜索模式（0-9 输入搜索词，Alt+1-9 粘贴）"
+                       : L"已恢复 1-9 数字快捷键粘贴");
+    }
+    void OnClipboardStandaloneKey(UINT vkey, wchar_t ch, bool ctrl, bool shift,
+                                  bool alt) override {
+        if (!g_shown) return;
+        const uint32_t modifiers =
+            (shift ? 1u : 0u) | (ctrl ? 2u : 0u) | (alt ? 4u : 0u);
+        const std::string text = ch ? ToUtf8(std::wstring(1, ch)) : std::string();
+        HandleClipboardKey(g_shown, vkey, modifiers, text, nullptr);
     }
     void OnClipboardClearQuery() override {
         if (!g_shown) return;
@@ -832,6 +912,7 @@ struct EngineUi final : CandidateWindow::Delegate {
             const auto it = g_ui.find(session);
             if (it == g_ui.end() || !it->second.clipboard_mode) return;
             it->second.clipboard_query.clear();
+            it->second.clipboard_digit_search = false;
             it->second.selected = 0;
             it->second.clipboard_first = 0;
             it->second.page = 0;
@@ -922,13 +1003,20 @@ void DrainSessions() {
 
 void SyncCopyHook() {
     const ClipboardPolicy policy = CurrentPolicy();
-    const bool want = policy.enabled && policy.double_copy == "pin";
+    const bool want = policy.enabled &&
+                      (policy.double_copy == "pin" ||
+                       ClipboardHotkeyNeedsHookFallback());
     if (want && !g_copy_hook) {
         g_copy_hook = SetWindowsHookExW(WH_KEYBOARD_LL, CopyChordProc,
                                         GetModuleHandleW(nullptr), 0);
-        if (!g_copy_hook) {
+        if (g_copy_hook) {
+            WriteLog(LogLevel::Info, "engine",
+                     ClipboardHotkeyNeedsHookFallback()
+                         ? "keyboard hook active (hotkey fallback)"
+                         : "keyboard hook active (double-copy)");
+        } else {
             WriteLog(LogLevel::Warn, "engine",
-                     "double-copy hook failed err=" +
+                     "keyboard hook failed err=" +
                          std::to_string(GetLastError()));
         }
     } else if (!want && g_copy_hook) {
@@ -987,9 +1075,19 @@ LRESULT CALLBACK WakeProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
         OpenClipboardList();
         return 0;
     }
-    if (msg == WM_TIMER && wparam == kPasteQueueTimer) {
-        PasteQueueStep();
-        return 0;
+    if (msg == WM_TIMER) {
+        if (wparam == kPasteQueueTimer) {
+            PasteQueueStep();
+            return 0;
+        }
+        if (wparam == kClipboardCaptureTimer) {
+            OnClipboardCaptureTick();
+            return 0;
+        }
+        if (wparam == kDeferredPasteTimer) {
+            OnDeferredPasteTick();
+            return 0;
+        }
     }
     if (msg == WM_CLIPBOARDUPDATE) {
         OnClipboardUpdate();
@@ -998,6 +1096,9 @@ LRESULT CALLBACK WakeProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     if (msg == kEngineQuitMessage) {
         WriteLog(LogLevel::Info, "engine", "shutting down for update");
         KillTimer(hwnd, kPasteQueueTimer);
+        KillTimer(hwnd, kClipboardCaptureTimer);
+        KillTimer(hwnd, kDeferredPasteTimer);
+        SyncClipboardMouseHook(false);
         if (g_copy_hook) {
             UnhookWindowsHookEx(g_copy_hook);
             g_copy_hook = nullptr;
@@ -1007,6 +1108,7 @@ LRESULT CALLBACK WakeProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
             g_clipboard_hotkey = false;
         }
         RemoveClipboardFormatListener(hwnd);
+        StopClipboardWorker();
         g_window.Hide();
         g_shown = 0;
         PostQuitMessage(0);
@@ -1085,6 +1187,32 @@ void HandleMessage(Client* client, const Message& request) {
                 !reader.Str(&before) || !reader.Str(&after)) {
                 return;
             }
+            // Delegate clipboard-mode keys to the shared clipboard controller.
+            bool in_clipboard_mode = false;
+            {
+                std::lock_guard<std::mutex> lock(g_state_mutex);
+                g_active_session = request.session;
+                const auto it = g_ui.find(request.session);
+                if (it != g_ui.end()) {
+                    const SessionUi& ui = it->second;
+                    in_clipboard_mode = !ui.url_mode && ui.clipboard_mode &&
+                                        ui.candidates_up;
+                }
+            }
+            if (in_clipboard_mode) {
+                if (event.action != PIME_KEY_DOWN) {
+                    SendKeyReply(client, request.session, request, true, {});
+                    return;
+                }
+                std::vector<UiCommand> clip_host;
+                const bool handled = HandleClipboardKey(
+                    request.session, event.keycode, event.modifiers, event.text,
+                    &clip_host);
+                SendKeyReply(client, request.session, request, handled,
+                             clip_host);
+                return;
+            }
+
             // Left/right step the highlight through the visible page and roll
             // over to the neighbouring page at either edge. Up/down are just
             // the page keys. Space and a number pick the slot, which the
@@ -1092,15 +1220,6 @@ void HandleMessage(Client* client, const Message& request) {
             // here, not by the format plugin.
             bool handled_locally = false;
             bool pick = false;
-            bool clipboard_search = false;
-            bool clipboard_close = false;
-            bool clipboard_pick = false;
-            bool clipboard_command = false;
-            uint32_t clipboard_pick_index = 0;
-            uint32_t clipboard_command_action = 0;
-            uint32_t clipboard_command_index = 0;
-            uint32_t clipboard_filter_value = 0;
-            std::string search_query;
             uint32_t pick_index = 0;
             int page_step = 0;       // left/right rolled over a page edge
             bool page_last = false;  // rolling back selects the previous tail
@@ -1117,17 +1236,13 @@ void HandleMessage(Client* client, const Message& request) {
             const int enter_action = CoreEngine::Instance().enter_action();
             {
                 std::lock_guard<std::mutex> lock(g_state_mutex);
-                g_active_session = request.session;
                 const auto it = g_ui.find(request.session);
                 if (it != g_ui.end()) {
                     SessionUi& ui = it->second;
                     const bool composing = !ui.composition.empty();
                     const bool v_mode = composing && IsVMode(ui.composition);
-                    // A clipboard list behaves like a composition for paging
-                    // and picking, even though the preedit is empty.
-                    const bool list_up = (composing || ui.clipboard_mode) &&
-                                         ui.candidates_up && !ui.items.empty() &&
-                                         !v_mode;
+                    const bool list_up = composing && ui.candidates_up &&
+                                         !ui.items.empty() && !v_mode;
                     old_start = ui.page_start;
                     int digit = 0;
                     if ((event.modifiers & 1) == 0 &&
@@ -1152,8 +1267,7 @@ void HandleMessage(Client* client, const Message& request) {
                             (toggle_key == 1 && !right_shift) ||
                             (toggle_key == 2 && right_shift);
                         if (plain && !(request.flags & kKeyFlagShiftUsed) &&
-                            key_allowed &&
-                            !ui.clipboard_mode && !ui.url_mode) {
+                            key_allowed && !ui.url_mode) {
                             toggle_mode = true;
                             toggle_target = !ui.chinese;
                         }
@@ -1161,160 +1275,12 @@ void HandleMessage(Client* client, const Message& request) {
                     }
 
                     // Escape dismisses an idle prediction/calculator strip.
-                    if (!handled_locally && !composing && !ui.clipboard_mode &&
-                        !ui.url_mode && ui.candidates_up &&
-                        event.keycode == VK_ESCAPE) {
+                    if (!handled_locally && !composing && !ui.url_mode &&
+                        ui.candidates_up && event.keycode == VK_ESCAPE) {
                         ClearCandidates(ui);
                         handled_locally = true;
                     }
 
-                    // The clipboard list is type-to-filter: letters and
-                    // punctuation edit the query, Backspace removes a scalar,
-                    // Esc clears the query first and closes on the next press.
-                    // Digits, space and Enter stay selection keys.
-                    if (!ui.url_mode && ui.clipboard_mode && ui.candidates_up) {
-                        const int total = static_cast<int>(ui.all_items.size());
-                        const int rows =
-                            std::max(1, std::min(total, ClipboardRows()));
-                        auto sync_scroll = [&]() {
-                            if (total <= 0) {
-                                ui.selected = 0;
-                                ui.clipboard_first = 0;
-                                return;
-                            }
-                            if (static_cast<int>(ui.selected) >= total) {
-                                ui.selected = static_cast<uint32_t>(total - 1);
-                            }
-                            if (static_cast<int>(ui.selected) <
-                                ui.clipboard_first) {
-                                ui.clipboard_first =
-                                    static_cast<int>(ui.selected);
-                            }
-                            if (static_cast<int>(ui.selected) >=
-                                ui.clipboard_first + rows) {
-                                ui.clipboard_first =
-                                    static_cast<int>(ui.selected) - rows + 1;
-                            }
-                            const int max_first = std::max(0, total - rows);
-                            ui.clipboard_first =
-                                std::clamp(ui.clipboard_first, 0, max_first);
-                        };
-                        sync_scroll();
-                        if (event.keycode == VK_ESCAPE) {
-                            if (!ui.clipboard_multi.empty()) {
-                                ui.clipboard_multi.clear();
-                            } else if (!ui.clipboard_query.empty()) {
-                                ui.clipboard_query.clear();
-                                ui.selected = 0;
-                                ui.clipboard_first = 0;
-                                ui.page = 0;
-                                clipboard_search = true;
-                            } else {
-                                clipboard_close = true;
-                            }
-                            handled_locally = true;
-                        } else if (event.keycode == VK_BACK) {
-                            if (!ui.clipboard_query.empty()) {
-                                PopUtf8(&ui.clipboard_query);
-                                ui.selected = 0;
-                                ui.clipboard_first = 0;
-                                ui.page = 0;
-                                clipboard_search = true;
-                            }
-                            handled_locally = true;
-                        } else if ((event.modifiers & 2) && event.keycode == 'P') {
-                            clipboard_command = true;
-                            clipboard_command_action = PIME_CLIPBOARD_PIN;
-                            clipboard_command_index =
-                                static_cast<uint32_t>(ui.selected);
-                            handled_locally = true;
-                        } else if (event.keycode == VK_DELETE) {
-                            clipboard_command = true;
-                            clipboard_command_action = PIME_CLIPBOARD_DELETE;
-                            clipboard_command_index =
-                                static_cast<uint32_t>(ui.selected);
-                            handled_locally = true;
-                        } else if (event.keycode == VK_UP ||
-                                   event.keycode == VK_DOWN) {
-                            if (event.keycode == VK_UP && ui.selected > 0) {
-                                --ui.selected;
-                            } else if (event.keycode == VK_DOWN &&
-                                       ui.selected + 1 <
-                                           static_cast<uint32_t>(total)) {
-                                ++ui.selected;
-                            }
-                            sync_scroll();
-                            handled_locally = true;
-                        } else if (event.keycode == VK_PRIOR ||
-                                   event.keycode == VK_NEXT) {
-                            if (total > 0) {
-                                const int delta =
-                                    event.keycode == VK_PRIOR ? -rows : rows;
-                                ui.selected = static_cast<uint32_t>(std::clamp(
-                                    static_cast<int>(ui.selected) + delta, 0,
-                                    total - 1));
-                                sync_scroll();
-                            }
-                            handled_locally = true;
-                        } else if (event.keycode == VK_HOME ||
-                                   event.keycode == VK_END) {
-                            if (total > 0) {
-                                ui.selected =
-                                    event.keycode == VK_HOME
-                                        ? 0
-                                        : static_cast<uint32_t>(total - 1);
-                                sync_scroll();
-                            }
-                            handled_locally = true;
-                        } else if (event.keycode == VK_LEFT ||
-                                   event.keycode == VK_RIGHT ||
-                                   event.keycode == VK_TAB) {
-                            const ClipboardPolicy policy = CurrentPolicy();
-                            const int direction =
-                                (event.keycode == VK_LEFT ||
-                                 (event.keycode == VK_TAB &&
-                                  (event.modifiers & 1)))
-                                    ? -1
-                                    : 1;
-                            int next = static_cast<int>(ui.clipboard_filter);
-                            for (int step = 0; step < 6; ++step) {
-                                next = (next + direction + 6) % 6;
-                                if (policy.tabs[next]) break;
-                            }
-                            ui.clipboard_filter = static_cast<uint32_t>(next);
-                            ui.selected = 0;
-                            ui.clipboard_first = 0;
-                            clipboard_command = true;
-                            clipboard_command_action = PIME_CLIPBOARD_FILTER;
-                            clipboard_filter_value = ui.clipboard_filter;
-                            handled_locally = true;
-                        } else if (event.keycode == VK_RETURN ||
-                                   event.keycode == VK_SPACE) {
-                            if (ui.selected < ui.all_items.size() &&
-                                ui.all_items[ui.selected].clip_entry) {
-                                clipboard_pick = true;
-                                clipboard_pick_index = ui.selected;
-                            }
-                            handled_locally = true;
-                        } else if (digit > 0) {
-                            const int slot = ui.clipboard_first + digit - 1;
-                            if (slot >= 0 && slot < total &&
-                                ui.all_items[slot].clip_entry) {
-                                clipboard_pick = true;
-                                clipboard_pick_index =
-                                    static_cast<uint32_t>(slot);
-                            }
-                            handled_locally = true;
-                        } else if (!event.text.empty()) {
-                            ui.clipboard_query += event.text;
-                            ui.selected = 0;
-                            ui.clipboard_first = 0;
-                            ui.page = 0;
-                            clipboard_search = true;
-                            handled_locally = true;
-                        }
-                        search_query = ui.clipboard_query;
-                    }
                     if (!handled_locally) {
                         // Up/Down move candidate highlight in both horizontal
                         // and vertical layouts; Left/Right/Home/End edit the
@@ -1337,17 +1303,15 @@ void HandleMessage(Client* client, const Message& request) {
                             } else {
                                 handled_locally = true;  // first slot, first page
                             }
-                        } else if (event.keycode == VK_RETURN &&
-                                   list_up &&
-                                   (ui.clipboard_mode || enter_action == 1)) {
+                        } else if (event.keycode == VK_RETURN && list_up &&
+                                   enter_action == 1) {
                             pick = true;
                             pick_index = ui.page_start + ui.selected;
                         } else if (event.keycode == VK_SPACE && list_up &&
-                                   (ui.clipboard_mode || space_selects)) {
+                                   space_selects) {
                             pick = true;
                             pick_index = ui.page_start + ui.selected;
-                        } else if (list_up && digit > 0 &&
-                                   (ui.clipboard_mode || number_selects)) {
+                        } else if (list_up && digit > 0 && number_selects) {
                             const uint32_t slot = static_cast<uint32_t>(digit) - 1;
                             if (slot < ui.items.size()) {
                                 pick = true;
@@ -1385,68 +1349,6 @@ void HandleMessage(Client* client, const Message& request) {
                 const std::vector<UiCommand> commands =
                     ChangeMode(request.session, toggle_target, nullptr);
                 SendKeyReply(client, request.session, request, true, commands);
-                PostUi([session = request.session] { Render(session); });
-                return;
-            }
-            if (clipboard_close) CloseClipboardList(request.session);
-            if (clipboard_search) {
-                const KeyResult result = CoreEngine::Instance().Clipboard(
-                    request.session, PIME_CLIPBOARD_SEARCH, search_query);
-                const std::vector<UiCommand> host =
-                    ApplyCommands(request.session, result.commands);
-                size_t shown = 0;
-                {
-                    std::lock_guard<std::mutex> lock(g_state_mutex);
-                    const auto it = g_ui.find(request.session);
-                    if (it != g_ui.end()) shown = it->second.items.size();
-                }
-                WriteLog(LogLevel::Info, "clipboard",
-                         "search len=" + std::to_string(search_query.size()) +
-                             " shown=" + std::to_string(shown));
-                SendKeyReply(client, request.session, request, result.handled,
-                             host);
-                PostUi([session = request.session] { Render(session); });
-                return;
-            }
-            if (clipboard_pick) {
-                const KeyResult result =
-                    CoreEngine::Instance().Select(request.session,
-                                                  clipboard_pick_index);
-                const std::vector<UiCommand> host =
-                    ApplyCommands(request.session, result.commands);
-                SendKeyReply(client, request.session, request, result.handled,
-                             host);
-                PostUi([session = request.session] { Render(session); });
-                return;
-            }
-            if (clipboard_command) {
-                if (clipboard_command_action == PIME_CLIPBOARD_PIN ||
-                    clipboard_command_action == PIME_CLIPBOARD_DELETE) {
-                    const std::vector<ClipMeta> entries = SelectedEntries(
-                        request.session,
-                        static_cast<int>(clipboard_command_index));
-                    if (!entries.empty()) {
-                        if (clipboard_command_action == PIME_CLIPBOARD_PIN) {
-                            bool all_pinned = true;
-                            for (const ClipMeta& e : entries) {
-                                if (!e.pinned) all_pinned = false;
-                            }
-                            PinClipboardEntries(request.session, entries,
-                                                !all_pinned);
-                        } else {
-                            DeleteClipboardEntries(request.session, entries);
-                        }
-                    }
-                    SendKeyReply(client, request.session, request, true, {});
-                    return;
-                }
-                const KeyResult result = CoreEngine::Instance().ClipboardAction(
-                    request.session, clipboard_command_action,
-                    clipboard_command_index, clipboard_filter_value);
-                const std::vector<UiCommand> host =
-                    ApplyCommands(request.session, result.commands);
-                SendKeyReply(client, request.session, request, result.handled,
-                             host);
                 PostUi([session = request.session] { Render(session); });
                 return;
             }
@@ -1541,14 +1443,19 @@ void HandleMessage(Client* client, const Message& request) {
                         ui.composition.clear();
                         ClearCandidates(ui);
                         ui.clipboard_mode = false;
+                        ui.clipboard_standalone = false;
+                        ui.clipboard_digit_search = false;
+                        ui.clipboard_preserve_sel = false;
                         ui.clipboard_query.clear();
                         ui.clipboard_filter = 0;
+                        ui.clipboard_first = 0;
                         ui.clipboard_multi.clear();
                     }
                 }
                 CoreEngine::Instance().Reset(request.session);
                 PostUi([session = request.session] {
                     if (g_shown == session) {
+                        g_window.CloseClipboardPreview();
                         g_window.Hide();
                         g_shown = 0;
                     }
@@ -1568,23 +1475,31 @@ void HandleMessage(Client* client, const Message& request) {
         case MsgKind::Reset: {
             CoreEngine::Instance().Reset(request.session);
             // The chain dropped its buffer, so no preedit is left to select in.
+            bool was_clip = false;
             {
                 std::lock_guard<std::mutex> lock(g_state_mutex);
                 const auto it = g_ui.find(request.session);
                 if (it != g_ui.end()) {
+                    was_clip = it->second.clipboard_mode;
                     it->second.composition.clear();
                     it->second.url_mode = false;
                     it->second.url_text.clear();
                     ClearCandidates(it->second);
                     it->second.clipboard_mode = false;
+                    it->second.clipboard_standalone = false;
+                    it->second.clipboard_digit_search = false;
+                    it->second.clipboard_preserve_sel = false;
                     it->second.clipboard_query.clear();
                     it->second.clipboard_filter = 0;
+                    it->second.clipboard_first = 0;
                     it->second.clipboard_multi.clear();
                 }
             }
+            if (was_clip) SyncClipboardMouseHook(false);
             PushInputState(request.session);
             PostUi([session = request.session] {
                 if (g_shown == session) {
+                    g_window.CloseClipboardPreview();
                     g_window.Hide();
                     g_shown = 0;
                 }
@@ -1713,6 +1628,12 @@ void HandleMessage(Client* client, const Message& request) {
                         const ClipboardPolicy policy = CurrentPolicy();
                         CollectClipAssets(policy.max_items,
                                           policy.retention_days);
+                        PostUi([] {
+                            g_window.InvalidateThumbnails();
+                            if (g_shown && g_window.showing_clipboard()) {
+                                RefreshClipboardPanel(g_shown);
+                            }
+                        });
                         message = L"已导入剪贴板历史";
                     }
                 }
@@ -1723,10 +1644,12 @@ void HandleMessage(Client* client, const Message& request) {
                     message = L"清空剪贴板历史失败";
                 } else {
                     ClearClipAssets();
-                    if (g_shown) {
-                        const SessionId session = g_shown;
-                        PostUi([session] { Render(session); });
-                    }
+                    PostUi([] {
+                        g_window.InvalidateThumbnails();
+                        if (g_shown && g_window.showing_clipboard()) {
+                            RefreshClipboardPanel(g_shown);
+                        }
+                    });
                     message = L"已清空剪贴板历史与缓存";
                 }
             }
@@ -1973,6 +1896,7 @@ void RunServer() {
                  "AddClipboardFormatListener failed err=" +
                      std::to_string(GetLastError()));
     }
+    StartClipboardWorker();
     ApplyClipboardHotkey();
     SyncCopyHook();
     g_clipboard_session = CoreEngine::Instance().OpenSession(

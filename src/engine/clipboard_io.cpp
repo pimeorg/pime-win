@@ -1,14 +1,26 @@
 #include "engine/clipboard_io.h"
 
 #include <commdlg.h>
+#include <roapi.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shlwapi.h>
-#include <winhttp.h>
+#include <wincrypt.h>
 #include <wincodec.h>
+#include <winhttp.h>
+#include <winstring.h>
+
+#include <windows.foundation.collections.h>
+#include <windows.foundation.h>
+#include <windows.globalization.h>
+#include <windows.graphics.imaging.h>
+#include <Windows.Graphics.Imaging.Interop.h>
+#include <windows.media.ocr.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -19,6 +31,7 @@
 #include <vector>
 
 #include <wrl/client.h>
+#include <wrl/implements.h>
 
 #include "common/log.h"
 #include "common/win_util.h"
@@ -57,6 +70,14 @@ std::wstring AssetRelative(const std::wstring& subdir, const std::wstring& name)
     return relative;
 }
 
+uint64_t FileSizeOnDisk(const std::wstring& path) {
+    WIN32_FILE_ATTRIBUTE_DATA data{};
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &data)) {
+        return 0;
+    }
+    return (static_cast<uint64_t>(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
+}
+
 // ---- flat record coding ----------------------------------------------------
 
 bool Unreserved(unsigned char c) {
@@ -65,8 +86,7 @@ bool Unreserved(unsigned char c) {
            c == '~';
 }
 
-std::string PercentEncode(const std::wstring& text) {
-    const std::string utf8 = ToUtf8(text);
+std::string PercentEncodeUtf8(const std::string& utf8) {
     static const char* kHex = "0123456789ABCDEF";
     std::string out;
     out.reserve(utf8.size());
@@ -80,6 +100,10 @@ std::string PercentEncode(const std::wstring& text) {
         }
     }
     return out;
+}
+
+std::string PercentEncode(const std::wstring& text) {
+    return PercentEncodeUtf8(ToUtf8(text));
 }
 
 int HexValue(char c) {
@@ -180,11 +204,8 @@ std::vector<uint8_t> ToBytes(const std::wstring& text) {
     return std::vector<uint8_t>(utf8.begin(), utf8.end());
 }
 
-std::vector<uint8_t> ToBytes(const std::string& text) {
-    return std::vector<uint8_t>(text.begin(), text.end());
-}
-
-uint64_t Fnv1a(const uint8_t* data, size_t size, uint64_t seed = 1469598103934665603ull) {
+uint64_t Fnv1a(const uint8_t* data, size_t size,
+               uint64_t seed = 1469598103934665603ull) {
     uint64_t hash = seed;
     for (size_t i = 0; i < size; ++i) {
         hash ^= data[i];
@@ -216,15 +237,14 @@ std::wstring MakeId(const std::wstring& kind,
 
 // ---- WIC -------------------------------------------------------------------
 
-bool DecodeImage(const std::vector<uint8_t>& bytes,
-                 IWICImagingFactory* wic,
+bool DecodeImage(const std::vector<uint8_t>& bytes, IWICImagingFactory* wic,
                  ComPtr<IWICBitmapSource>* source, UINT* width, UINT* height) {
     if (!wic || bytes.empty()) return false;
     std::vector<uint8_t> mutable_bytes = bytes;
     ComPtr<IWICStream> stream;
     if (FAILED(wic->CreateStream(&stream))) return false;
-    if (FAILED(stream->InitializeFromMemory(mutable_bytes.data(),
-                                            static_cast<DWORD>(mutable_bytes.size())))) {
+    if (FAILED(stream->InitializeFromMemory(
+            mutable_bytes.data(), static_cast<DWORD>(mutable_bytes.size())))) {
         return false;
     }
     ComPtr<IWICBitmapDecoder> decoder;
@@ -251,6 +271,28 @@ bool DecodeImage(const std::vector<uint8_t>& bytes,
         }
         if (FAILED(converter.As(source))) return false;
     }
+    if (width) *width = w;
+    if (height) *height = h;
+    return true;
+}
+
+bool ReadPngDimensionsOnDisk(const std::wstring& path, uint32_t* width,
+                             uint32_t* height) {
+    ComPtr<IWICImagingFactory> wic;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr,
+                                CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic)))) {
+        return false;
+    }
+    ComPtr<IWICBitmapDecoder> decoder;
+    if (FAILED(wic->CreateDecoderFromFilename(
+            path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand,
+            &decoder))) {
+        return false;
+    }
+    ComPtr<IWICBitmapFrameDecode> frame;
+    if (FAILED(decoder->GetFrame(0, &frame))) return false;
+    UINT w = 0, h = 0;
+    if (FAILED(frame->GetSize(&w, &h)) || !w || !h) return false;
     if (width) *width = w;
     if (height) *height = h;
     return true;
@@ -283,19 +325,20 @@ bool SaveThumbnail(IWICImagingFactory* wic, IWICBitmapSource* source,
                    const std::wstring& path, uint32_t max_edge) {
     UINT w = 0, h = 0;
     if (FAILED(source->GetSize(&w, &h)) || !w || !h) return false;
-    const double scale = std::min(1.0, std::min(static_cast<double>(max_edge) / w,
-                                                 static_cast<double>(max_edge) / h));
+    const double scale =
+        std::min(1.0, std::min(static_cast<double>(max_edge) / w,
+                               static_cast<double>(max_edge) / h));
     const UINT tw = std::max(1u, static_cast<UINT>(w * scale));
     const UINT th = std::max(1u, static_cast<UINT>(h * scale));
     ComPtr<IWICBitmapScaler> scaler;
     if (FAILED(wic->CreateBitmapScaler(&scaler))) return false;
-    if (FAILED(scaler->Initialize(source, tw, th, WICBitmapInterpolationModeFant))) {
+    if (FAILED(scaler->Initialize(source, tw, th,
+                                  WICBitmapInterpolationModeFant))) {
         return false;
     }
     return SavePng(wic, scaler.Get(), path);
 }
 
-// CF_DIB payload -> a BMP file image WIC can decode.
 std::vector<uint8_t> DibToBmp(const std::vector<uint8_t>& dib) {
     if (dib.size() < sizeof(BITMAPINFOHEADER)) return {};
     BITMAPINFOHEADER header{};
@@ -305,8 +348,7 @@ std::vector<uint8_t> DibToBmp(const std::vector<uint8_t>& dib) {
     }
     uint32_t palette = 0;
     if (header.biBitCount <= 8) {
-        palette = header.biClrUsed ? header.biClrUsed
-                                   : (1u << header.biBitCount);
+        palette = header.biClrUsed ? header.biClrUsed : (1u << header.biBitCount);
         palette *= 4;
     } else if (header.biSize == sizeof(BITMAPINFOHEADER) &&
                header.biCompression == BI_BITFIELDS) {
@@ -327,6 +369,20 @@ bool EncodeImageAssets(const std::vector<uint8_t>& source_bytes,
                        const std::wstring& id, std::wstring* image_rel,
                        std::wstring* thumb_rel, uint32_t* width,
                        uint32_t* height, uint64_t* bytes) {
+    const std::wstring img_rel = AssetRelative(L"images", id + L".png");
+    const std::wstring thm_rel = AssetRelative(L"thumbs", id + L".png");
+    const std::wstring image_path = ClipboardAssetPath(img_rel);
+    const std::wstring thumb_path = ClipboardAssetPath(thm_rel);
+
+    // Fast path: identical image content hash already materialized on disk.
+    if (FileExists(image_path) && FileExists(thumb_path) &&
+        ReadPngDimensionsOnDisk(image_path, width, height)) {
+        *image_rel = img_rel;
+        *thumb_rel = thm_rel;
+        if (bytes) *bytes = FileSizeOnDisk(image_path);
+        return true;
+    }
+
     ComPtr<IWICImagingFactory> wic;
     if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr,
                                 CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic)))) {
@@ -336,30 +392,18 @@ bool EncodeImageAssets(const std::vector<uint8_t>& source_bytes,
     UINT w = 0, h = 0;
     if (!DecodeImage(source_bytes, wic.Get(), &source, &w, &h)) return false;
 
-    const std::wstring image_name = id + L".png";
-    const std::wstring thumb_name = id + L".png";
-    const std::wstring image_path =
-        ClipboardAssetPath(AssetRelative(L"images", image_name));
-    const std::wstring thumb_path =
-        ClipboardAssetPath(AssetRelative(L"thumbs", thumb_name));
-    const std::wstring image_dir = ClipboardAssetPath(L"images");
-    const std::wstring thumb_dir = ClipboardAssetPath(L"thumbs");
-    if (!EnsureDirectory(image_dir) || !EnsureDirectory(thumb_dir)) return false;
+    if (!EnsureDirectory(ClipboardAssetPath(L"images")) ||
+        !EnsureDirectory(ClipboardAssetPath(L"thumbs"))) {
+        return false;
+    }
     if (!SavePng(wic.Get(), source.Get(), image_path)) return false;
-    if (!SaveThumbnail(wic.Get(), source.Get(), thumb_path, 96)) return false;
+    if (!SaveThumbnail(wic.Get(), source.Get(), thumb_path, 128)) return false;
 
-    *image_rel = AssetRelative(L"images", image_name);
-    *thumb_rel = AssetRelative(L"thumbs", thumb_name);
+    *image_rel = img_rel;
+    *thumb_rel = thm_rel;
     if (width) *width = w;
     if (height) *height = h;
-    if (bytes) {
-        WIN32_FILE_ATTRIBUTE_DATA data{};
-        if (GetFileAttributesExW(image_path.c_str(), GetFileExInfoStandard,
-                                 &data)) {
-            *bytes = (static_cast<uint64_t>(data.nFileSizeHigh) << 32) |
-                     data.nFileSizeLow;
-        }
-    }
+    if (bytes) *bytes = FileSizeOnDisk(image_path);
     return true;
 }
 
@@ -371,7 +415,6 @@ std::vector<uint8_t> PngFileBytes(const ClipMeta& meta) {
     return bytes;
 }
 
-// PNG file -> CF_DIB payload (BITMAPINFOHEADER + bottom-up BGRA rows).
 std::vector<uint8_t> PngToDib(const std::vector<uint8_t>& png) {
     ComPtr<IWICImagingFactory> wic;
     if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr,
@@ -407,11 +450,249 @@ std::vector<uint8_t> PngToDib(const std::vector<uint8_t>& png) {
     header.biSizeImage = static_cast<DWORD>(pixels.size());
     std::memcpy(dib.data(), &header, sizeof(header));
     for (UINT row = 0; row < h; ++row) {
-        std::memcpy(dib.data() + header_size + static_cast<size_t>(row) * stride,
-                    pixels.data() + static_cast<size_t>(h - 1 - row) * stride,
-                    stride);
+        std::memcpy(
+            dib.data() + header_size + static_cast<size_t>(row) * stride,
+            pixels.data() + static_cast<size_t>(h - 1 - row) * stride, stride);
     }
     return dib;
+}
+
+// ---- offline Windows 10/11 OCR (WRL ABI, zero exceptions) ------------------
+
+bool IsFullwidthPunct(wchar_t ch) {
+    return (ch >= 0x3000 && ch <= 0x303F) || (ch >= 0xFF00 && ch <= 0xFFEF);
+}
+
+bool IsCjkOrFullwidth(wchar_t ch) {
+    return (ch >= 0x2E80 && ch <= 0x9FFF) || (ch >= 0x3040 && ch <= 0x30FF) ||
+           (ch >= 0xAC00 && ch <= 0xD7AF) || (ch >= 0xF900 && ch <= 0xFAFF) ||
+           IsFullwidthPunct(ch);
+}
+
+bool ShouldInsertOcrSpace(const std::wstring& prev, const std::wstring& curr) {
+    if (prev.empty() || curr.empty()) return false;
+    const wchar_t p = prev.back();
+    const wchar_t c = curr.front();
+    if (IsCjkOrFullwidth(p) || IsCjkOrFullwidth(c)) return false;
+    if (IsFullwidthPunct(p) || IsFullwidthPunct(c)) return false;
+    if (c == L'.' || c == L',' || c == L';' || c == L':' || c == L'!' ||
+        c == L'?' || c == L')' || c == L']' || c == L'}') {
+        return false;
+    }
+    if (p == L'(' || p == L'[' || p == L'{' || p == L'/' || p == L'\\') {
+        return false;
+    }
+    return true;
+}
+
+using OcrResultOp = ABI::Windows::Foundation::IAsyncOperation<
+    ABI::Windows::Media::Ocr::OcrResult*>;
+using OcrCompletedHandler = ABI::Windows::Foundation::
+    IAsyncOperationCompletedHandler<ABI::Windows::Media::Ocr::OcrResult*>;
+
+class OcrWaitHandler final
+    : public Microsoft::WRL::RuntimeClass<
+          Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>,
+          OcrCompletedHandler, Microsoft::WRL::FtmBase> {
+public:
+    explicit OcrWaitHandler(HANDLE done) : done_(done) {}
+    IFACEMETHODIMP Invoke(OcrResultOp*, AsyncStatus status) override {
+        status_ = status;
+        if (done_) SetEvent(done_);
+        return S_OK;
+    }
+    AsyncStatus status() const { return status_; }
+
+private:
+    HANDLE done_ = nullptr;
+    AsyncStatus status_ = AsyncStatus::Started;
+};
+
+std::wstring HStringToWide(HSTRING hs) {
+    if (!hs) return {};
+    UINT32 len = 0;
+    const wchar_t* raw = WindowsGetStringRawBuffer(hs, &len);
+    return (raw && len) ? std::wstring(raw, len) : std::wstring();
+}
+
+bool RunWindowsOcrOnFile(const std::wstring& image_path, std::wstring* out) {
+    if (!out) return false;
+    out->clear();
+    if (!FileExists(image_path)) return false;
+
+    const HRESULT ro = RoInitialize(RO_INIT_MULTITHREADED);
+    const bool uninit_ro = SUCCEEDED(ro);
+    struct RoGuard {
+        bool active;
+        ~RoGuard() {
+            if (active) RoUninitialize();
+        }
+    } guard{uninit_ro};
+
+    HSTRING ocr_class = nullptr;
+    const wchar_t* const kOcrClass = RuntimeClass_Windows_Media_Ocr_OcrEngine;
+    if (FAILED(WindowsCreateString(kOcrClass,
+                                   static_cast<UINT32>(wcslen(kOcrClass)),
+                                   &ocr_class))) {
+        return false;
+    }
+    ComPtr<ABI::Windows::Media::Ocr::IOcrEngineStatics> statics;
+    const HRESULT fac_hr =
+        RoGetActivationFactory(ocr_class, IID_PPV_ARGS(&statics));
+    WindowsDeleteString(ocr_class);
+    if (FAILED(fac_hr) || !statics) return false;
+
+    UINT32 max_dim = 4096;
+    statics->get_MaxImageDimension(&max_dim);
+    if (max_dim == 0) max_dim = 4096;
+
+    ComPtr<ABI::Windows::Media::Ocr::IOcrEngine> engine;
+    statics->TryCreateFromUserProfileLanguages(&engine);
+    if (!engine) {
+        ComPtr<ABI::Windows::Foundation::Collections::IVectorView<
+            ABI::Windows::Globalization::Language*>>
+            langs;
+        UINT32 lang_count = 0;
+        if (SUCCEEDED(statics->get_AvailableRecognizerLanguages(&langs)) &&
+            langs && SUCCEEDED(langs->get_Size(&lang_count)) && lang_count > 0) {
+            ComPtr<ABI::Windows::Globalization::ILanguage> first_lang;
+            if (SUCCEEDED(langs->GetAt(0, &first_lang)) && first_lang) {
+                statics->TryCreateFromLanguage(first_lang.Get(), &engine);
+            }
+        }
+    }
+    if (!engine) return false;
+
+    // Decode & scale via WIC, then wrap into ISoftwareBitmap via interop.
+    ComPtr<IWICImagingFactory> wic;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr,
+                                CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic)))) {
+        return false;
+    }
+    ComPtr<IWICBitmapDecoder> decoder;
+    if (FAILED(wic->CreateDecoderFromFilename(
+            image_path.c_str(), nullptr, GENERIC_READ,
+            WICDecodeMetadataCacheOnLoad, &decoder))) {
+        return false;
+    }
+    ComPtr<IWICBitmapFrameDecode> frame;
+    if (FAILED(decoder->GetFrame(0, &frame))) return false;
+    UINT w = 0, h = 0;
+    if (FAILED(frame->GetSize(&w, &h)) || !w || !h) return false;
+
+    ComPtr<IWICBitmapSource> src = frame;
+    if (w > max_dim || h > max_dim) {
+        const double scale = std::min(static_cast<double>(max_dim) / w,
+                                      static_cast<double>(max_dim) / h);
+        const UINT sw = std::max(1u, static_cast<UINT>(std::floor(w * scale)));
+        const UINT sh = std::max(1u, static_cast<UINT>(std::floor(h * scale)));
+        ComPtr<IWICBitmapScaler> scaler;
+        if (FAILED(wic->CreateBitmapScaler(&scaler)) ||
+            FAILED(scaler->Initialize(src.Get(), sw, sh,
+                                      WICBitmapInterpolationModeFant))) {
+            return false;
+        }
+        src = scaler;
+    }
+
+    ComPtr<IWICFormatConverter> converter;
+    if (FAILED(wic->CreateFormatConverter(&converter)) ||
+        FAILED(converter->Initialize(src.Get(), GUID_WICPixelFormat32bppPBGRA,
+                                     WICBitmapDitherTypeNone, nullptr, 0.0,
+                                     WICBitmapPaletteTypeCustom))) {
+        return false;
+    }
+    ComPtr<IWICBitmap> wic_bitmap;
+    if (FAILED(wic->CreateBitmapFromSource(
+            converter.Get(), WICBitmapCacheOnLoad, &wic_bitmap))) {
+        return false;
+    }
+
+    ComPtr<ISoftwareBitmapNativeFactory> sb_factory;
+    if (FAILED(CoCreateInstance(CLSID_SoftwareBitmapNativeFactory, nullptr,
+                                CLSCTX_INPROC_SERVER,
+                                IID_PPV_ARGS(&sb_factory))) ||
+        !sb_factory) {
+        return false;
+    }
+    ComPtr<ABI::Windows::Graphics::Imaging::ISoftwareBitmap> software_bmp;
+    if (FAILED(sb_factory->CreateFromWICBitmap(
+            wic_bitmap.Get(), TRUE, IID_PPV_ARGS(&software_bmp))) ||
+        !software_bmp) {
+        return false;
+    }
+
+    ComPtr<OcrResultOp> async_op;
+    if (FAILED(engine->RecognizeAsync(software_bmp.Get(), &async_op)) ||
+        !async_op) {
+        return false;
+    }
+
+    HANDLE event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!event) return false;
+    auto handler = Microsoft::WRL::Make<OcrWaitHandler>(event);
+    if (!handler || FAILED(async_op->put_Completed(handler.Get()))) {
+        CloseHandle(event);
+        return false;
+    }
+    const DWORD waited = WaitForSingleObject(event, 8000);
+    CloseHandle(event);
+    if (waited != WAIT_OBJECT_0 ||
+        handler->status() != AsyncStatus::Completed) {
+        return false;
+    }
+
+    ComPtr<ABI::Windows::Media::Ocr::IOcrResult> result;
+    if (FAILED(async_op->GetResults(&result)) || !result) return false;
+
+    ComPtr<ABI::Windows::Foundation::Collections::IVectorView<
+        ABI::Windows::Media::Ocr::OcrLine*>>
+        lines;
+    UINT32 line_count = 0;
+    if (FAILED(result->get_Lines(&lines)) || !lines ||
+        FAILED(lines->get_Size(&line_count)) || line_count == 0) {
+        return false;
+    }
+
+    std::wstring formatted;
+    for (UINT32 i = 0; i < line_count; ++i) {
+        ComPtr<ABI::Windows::Media::Ocr::IOcrLine> line;
+        if (FAILED(lines->GetAt(i, &line)) || !line) continue;
+        ComPtr<ABI::Windows::Foundation::Collections::IVectorView<
+            ABI::Windows::Media::Ocr::OcrWord*>>
+            words;
+        UINT32 word_count = 0;
+        if (FAILED(line->get_Words(&words)) || !words ||
+            FAILED(words->get_Size(&word_count)) || word_count == 0) {
+            continue;
+        }
+        std::wstring line_str;
+        std::wstring prev_word;
+        for (UINT32 w_idx = 0; w_idx < word_count; ++w_idx) {
+            ComPtr<ABI::Windows::Media::Ocr::IOcrWord> word;
+            if (FAILED(words->GetAt(w_idx, &word)) || !word) continue;
+            HSTRING hs = nullptr;
+            if (FAILED(word->get_Text(&hs)) || !hs) continue;
+            std::wstring token = HStringToWide(hs);
+            WindowsDeleteString(hs);
+            while (!token.empty() && iswspace(token.front())) token.erase(0, 1);
+            while (!token.empty() && iswspace(token.back())) token.pop_back();
+            if (token.empty()) continue;
+            if (!prev_word.empty() && ShouldInsertOcrSpace(prev_word, token)) {
+                line_str.push_back(L' ');
+            }
+            line_str += token;
+            prev_word = std::move(token);
+        }
+        if (!line_str.empty()) {
+            if (!formatted.empty()) formatted.push_back(L'\n');
+            formatted += line_str;
+        }
+    }
+
+    if (formatted.empty()) return false;
+    *out = std::move(formatted);
+    return true;
 }
 
 // ---- asset index -----------------------------------------------------------
@@ -437,9 +718,10 @@ void LoadAssetsLocked() {
             tab = pos == std::string::npos ? line.size() : pos + 1;
             return pos != std::string::npos;
         };
-        if (!next(&id) || !next(&time) || !next(&pinned) || !next(&size)) {
+        if (!next(&id) || !next(&time) || !next(&pinned)) {
             continue;
         }
+        size = line.substr(tab);
         AssetIndexEntry entry;
         entry.time_ms = _strtoui64(time.c_str(), nullptr, 10);
         entry.pinned = pinned == "1";
@@ -450,7 +732,7 @@ void LoadAssetsLocked() {
 
 bool RemoveAssetFilesLocked(const std::wstring& id) {
     const std::wstring names[] = {
-        L".txt", L".html", L".rtf", L".files",
+        L".txt", L".html", L".rtf", L".files", L".ocr.txt",
     };
     bool removed = false;
     for (const std::wstring& suffix : names) {
@@ -534,6 +816,7 @@ ClipFields ClipFieldsFrom(const ClipMeta& meta) {
     Put(&f, "note", meta.note);
     Put(&f, "url", meta.url);
     Put(&f, "url_title", meta.url_title);
+    Put(&f, "ocr", meta.ocr);
     PutNumber(&f, "img_w", meta.img_w);
     PutNumber(&f, "img_h", meta.img_h);
     PutNumber(&f, "fc", meta.file_count);
@@ -564,6 +847,7 @@ ClipMeta ClipMetaFrom(const ClipFields& fields) {
     meta.note = WideValue(fields, "note");
     meta.url = WideValue(fields, "url");
     meta.url_title = WideValue(fields, "url_title");
+    meta.ocr = WideValue(fields, "ocr");
     meta.img_w = U32Value(fields, "img_w");
     meta.img_h = U32Value(fields, "img_h");
     meta.file_count = U32Value(fields, "fc");
@@ -584,6 +868,24 @@ ClipMeta ClipMetaFrom(const ClipFields& fields) {
         start = end + 1;
     }
     return meta;
+}
+
+bool ParseClipTabCounts(const ClipFields& fields, int out_counts[6]) {
+    if (!out_counts) return false;
+    const std::wstring tc = WideValue(fields, "tc");
+    if (tc.empty()) return false;
+    size_t start = 0;
+    int idx = 0;
+    while (idx < 6 && start <= tc.size()) {
+        const size_t comma = tc.find(L',', start);
+        const std::wstring part =
+            tc.substr(start, comma == std::wstring::npos ? std::wstring::npos
+                                                         : comma - start);
+        out_counts[idx++] = std::max(0, _wtoi(part.c_str()));
+        if (comma == std::wstring::npos) break;
+        start = comma + 1;
+    }
+    return idx == 6;
 }
 
 // ---- public: paths ---------------------------------------------------------
@@ -615,7 +917,10 @@ bool WriteClipAsset(const std::wstring& subdir, const std::wstring& name,
     const std::wstring dir = ClipboardAssetPath(subdir);
     if (!EnsureDirectory(dir)) return false;
     const std::wstring rel = AssetRelative(subdir, name);
-    if (!WriteFileBytes(ClipboardAssetPath(rel), bytes)) return false;
+    const std::wstring full = ClipboardAssetPath(rel);
+    if (!FileExists(full)) {
+        if (!WriteFileBytes(full, bytes)) return false;
+    }
     if (relative) *relative = rel;
     return true;
 }
@@ -685,7 +990,7 @@ void RememberAsset(const std::wstring& id, uint64_t time_ms, uint64_t bytes,
     AssetIndexEntry& entry = g_assets[id];
     if (!entry.time_ms) entry.time_ms = time_ms;
     entry.time_ms = std::max(entry.time_ms, time_ms);
-    entry.bytes = bytes;
+    if (bytes) entry.bytes = bytes;
     entry.pinned = entry.pinned || pinned;
 }
 
@@ -747,22 +1052,35 @@ void CollectClipAssets(uint32_t max_items, uint32_t retention_days) {
     }
 }
 
-// ---- public: capture -------------------------------------------------------
+void ClipboardCacheStats(uint32_t* entry_count, uint64_t* total_bytes) {
+    std::lock_guard<std::mutex> lock(g_asset_mutex);
+    LoadAssetsLocked();
+    uint64_t sum = 0;
+    for (const auto& entry : g_assets) sum += entry.second.bytes;
+    if (entry_count) *entry_count = static_cast<uint32_t>(g_assets.size());
+    if (total_bytes) *total_bytes = sum;
+}
 
-bool CaptureClipboard(const CaptureOptions& options, ClipMeta* out,
-                      std::wstring* reason) {
+// ---- public: two-stage capture ---------------------------------------------
+
+bool SnapshotClipboard(const CaptureOptions& options, ClipboardSnapshot* out,
+                       std::wstring* reason) {
     EnsureClipboardFormats();
     if (reason) reason->clear();
+    if (!out) return false;
+    *out = ClipboardSnapshot{};
+
     bool opened = false;
-    for (int attempt = 0; attempt < 4 && !opened; ++attempt) {
+    for (int attempt = 0; attempt < 3 && !opened; ++attempt) {
         opened = OpenClipboard(nullptr) != FALSE;
-        if (!opened) Sleep(8);
+        if (!opened) Sleep(4);
     }
     if (!opened) {
         if (reason) *reason = L"open";
         return false;
     }
 
+    out->sequence = GetClipboardSequenceNumber();
     bool skip = false;
     if (g_format_ignore && IsClipboardFormatAvailable(g_format_ignore)) skip = true;
     if (!skip && g_format_priv_exclude &&
@@ -773,7 +1091,8 @@ bool CaptureClipboard(const CaptureOptions& options, ClipMeta* out,
         IsClipboardFormatAvailable(g_format_priv_viewer)) {
         skip = true;
     }
-    if (!skip && g_format_can_include && IsClipboardFormatAvailable(g_format_can_include)) {
+    if (!skip && g_format_can_include &&
+        IsClipboardFormatAvailable(g_format_can_include)) {
         DWORD include = 1;
         if (ReadDword(GetClipboardData(g_format_can_include), &include) &&
             include == 0) {
@@ -786,8 +1105,7 @@ bool CaptureClipboard(const CaptureOptions& options, ClipMeta* out,
         return false;
     }
 
-    ClipMeta meta;
-    meta.time_ms = static_cast<uint64_t>(
+    out->time_ms = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch())
             .count());
@@ -805,108 +1123,150 @@ bool CaptureClipboard(const CaptureOptions& options, ClipMeta* out,
                 return false;
             }
         }
-        const HANDLE data = GetClipboardData(CF_HDROP);
-        const auto drop = static_cast<HDROP>(data);
+        const auto drop = static_cast<HDROP>(GetClipboardData(CF_HDROP));
         if (drop) {
             const UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
-            for (UINT i = 0; i < count && meta.files.size() < 512; ++i) {
+            for (UINT i = 0; i < count && out->files.size() < 512; ++i) {
                 const UINT len = DragQueryFileW(drop, i, nullptr, 0);
                 if (!len) continue;
                 std::wstring path(len + 1, L'\0');
                 if (!DragQueryFileW(drop, i, path.data(), len + 1)) continue;
                 path.resize(len);
-                meta.files.push_back(std::move(path));
+                out->files.push_back(std::move(path));
             }
         }
-        if (!meta.files.empty()) {
-            std::wstring joined;
-            for (size_t i = 0; i < meta.files.size(); ++i) {
-                if (i) joined.push_back(L'\n');
-                joined += meta.files[i];
-            }
-            meta.kind = L"files";
-            meta.sub = L"file";
-            meta.file_count = static_cast<uint32_t>(meta.files.size());
-            meta.text = joined;
-            meta.preview = ClipPreview(joined, 120);
+        if (!out->files.empty()) {
+            out->kind = L"files";
+            out->sub = L"file";
         }
     }
 
-    std::vector<uint8_t> html_bytes;
-    std::vector<uint8_t> rtf_bytes;
-    if (meta.kind.empty() && options.capture_text) {
-        std::wstring text;
+    if (out->kind.empty() && options.capture_text) {
         if (IsClipboardFormatAvailable(CF_UNICODETEXT)) {
             const HANDLE data = GetClipboardData(CF_UNICODETEXT);
             if (const auto* value =
                     static_cast<const wchar_t*>(GlobalLock(data))) {
                 size_t len = 0;
                 while (len < kMaxTextChars && value[len]) ++len;
-                text.assign(value, len);
+                out->text.assign(value, len);
                 GlobalUnlock(data);
             }
         }
-        if (!text.empty()) {
-            meta.kind = L"text";
-            meta.sub = L"plain";
-            meta.text = std::move(text);
+        if (!out->text.empty()) {
+            out->kind = L"text";
+            out->sub = L"plain";
         }
         if (g_format_html && IsClipboardFormatAvailable(g_format_html)) {
-            if (ReadGlobalBytes(GetClipboardData(g_format_html), &html_bytes)) {
-                meta.kind = L"rich";
-                meta.sub = L"html";
+            if (ReadGlobalBytes(GetClipboardData(g_format_html),
+                                &out->html_bytes)) {
+                out->kind = L"rich";
+                out->sub = L"html";
             }
         }
         if (g_format_rtf && IsClipboardFormatAvailable(g_format_rtf)) {
-            if (ReadGlobalBytes(GetClipboardData(g_format_rtf), &rtf_bytes)) {
-                if (meta.kind.empty() || meta.kind == L"text") {
-                    meta.kind = L"rich";
+            if (ReadGlobalBytes(GetClipboardData(g_format_rtf),
+                                &out->rtf_bytes)) {
+                if (out->kind.empty() || out->kind == L"text") {
+                    out->kind = L"rich";
                 }
-                if (meta.sub == L"plain") meta.sub = L"rtf";
+                if (out->sub == L"plain" || out->sub.empty()) out->sub = L"rtf";
             }
         }
-        if (meta.kind.empty() && !meta.text.empty()) meta.kind = L"text";
+        if (out->kind.empty() && !out->text.empty()) out->kind = L"text";
     }
 
-    std::vector<uint8_t> png_bytes;
-    if (meta.kind.empty() && options.capture_images) {
+    if (out->kind.empty() && options.capture_images) {
         if (g_format_png && IsClipboardFormatAvailable(g_format_png)) {
-            ReadGlobalBytes(GetClipboardData(g_format_png), &png_bytes);
+            ReadGlobalBytes(GetClipboardData(g_format_png), &out->image_bytes);
         }
-        if (png_bytes.empty() && IsClipboardFormatAvailable(CF_DIB)) {
+        if (out->image_bytes.empty() && IsClipboardFormatAvailable(CF_DIB)) {
             std::vector<uint8_t> dib;
             if (ReadGlobalBytes(GetClipboardData(CF_DIB), &dib)) {
-                png_bytes = DibToBmp(dib);
+                out->image_bytes = DibToBmp(dib);
             }
         }
-        if (!png_bytes.empty()) {
+        if (!out->image_bytes.empty()) {
             const uint64_t limit =
                 static_cast<uint64_t>(options.max_image_mb) * 1024ull * 1024ull;
-            if (limit && png_bytes.size() > limit) {
+            if (limit && out->image_bytes.size() > limit) {
                 CloseClipboard();
                 if (reason) *reason = L"image-too-big";
                 return false;
             }
-            meta.kind = L"image";
-            meta.sub = L"image";
+            out->kind = L"image";
+            out->sub = L"image";
         }
     }
 
     CloseClipboard();
-    if (meta.kind.empty()) {
+    if (out->kind.empty()) {
+        if (reason) *reason = L"unsupported";
+        return false;
+    }
+    return true;
+}
+
+bool MaterializeClipboardSnapshot(ClipboardSnapshot&& snapshot,
+                                  const CaptureOptions& options,
+                                  ClipMeta* out, std::wstring* reason) {
+    if (snapshot.kind.empty()) {
         if (reason) *reason = L"unsupported";
         return false;
     }
 
-    // Assets: compute the content id first, then write only what changed.
+    ClipMeta meta;
+    meta.kind = snapshot.kind;
+    meta.sub = snapshot.sub;
+    meta.time_ms = snapshot.time_ms;
+    meta.app = std::move(snapshot.app);
+    meta.app_path = std::move(snapshot.app_path);
+    meta.files = std::move(snapshot.files);
+    meta.text = std::move(snapshot.text);
+
+    if (meta.kind == L"files" && !meta.files.empty()) {
+        std::wstring joined;
+        for (size_t i = 0; i < meta.files.size(); ++i) {
+            if (i) joined.push_back(L'\n');
+            joined += meta.files[i];
+        }
+        meta.file_count = static_cast<uint32_t>(meta.files.size());
+        meta.text = std::move(joined);
+        meta.preview = ClipPreview(meta.text, 120);
+    }
+
     std::vector<std::vector<uint8_t>> parts;
     if (!meta.text.empty()) parts.push_back(ToBytes(meta.text));
-    if (!html_bytes.empty()) parts.push_back(html_bytes);
-    if (!rtf_bytes.empty()) parts.push_back(rtf_bytes);
-    if (!png_bytes.empty()) parts.push_back(png_bytes);
+    if (!snapshot.html_bytes.empty()) parts.push_back(snapshot.html_bytes);
+    if (!snapshot.rtf_bytes.empty()) parts.push_back(snapshot.rtf_bytes);
+    if (!snapshot.image_bytes.empty()) parts.push_back(snapshot.image_bytes);
     meta.id = MakeId(meta.kind, parts);
     const std::wstring id = meta.id;
-    meta.preview = meta.preview.empty() ? ClipPreview(meta.text, 120) : meta.preview;
+
+    // Classify URL / color / path BEFORE externalizing long text.
+    std::wstring trimmed = meta.text;
+    while (!trimmed.empty() && iswspace(trimmed.front())) trimmed.erase(0, 1);
+    while (!trimmed.empty() && iswspace(trimmed.back())) trimmed.pop_back();
+    if (!trimmed.empty()) {
+        if (trimmed.find_first_of(L" \t\r\n") == std::wstring::npos &&
+            (trimmed.rfind(L"http://", 0) == 0 ||
+             trimmed.rfind(L"https://", 0) == 0 ||
+             trimmed.rfind(L"www.", 0) == 0)) {
+            meta.sub = L"url";
+            meta.url = trimmed;
+        } else if (ParseColorText(trimmed, &meta.color)) {
+            meta.sub = L"color";
+        } else if (meta.kind == L"text" &&
+                   trimmed.find(L'\n') == std::wstring::npos &&
+                   ((trimmed.size() >= 3 && iswalpha(trimmed[0]) &&
+                     trimmed[1] == L':' &&
+                     (trimmed[2] == L'\\' || trimmed[2] == L'/')) ||
+                    trimmed.rfind(L"\\\\", 0) == 0)) {
+            meta.sub = L"path";
+        }
+    }
+
+    meta.preview =
+        meta.preview.empty() ? ClipPreview(meta.text, 120) : meta.preview;
 
     std::wstring relative;
     if (!meta.text.empty()) {
@@ -918,14 +1278,16 @@ bool CaptureClipboard(const CaptureOptions& options, ClipMeta* out,
         meta.text_file = relative;
         if (!inline_text) meta.text.clear();
     }
-    if (!html_bytes.empty()) {
-        meta.bytes += html_bytes.size();
-        WriteClipAsset(L"payloads", id + L".html", html_bytes, &relative);
+    if (!snapshot.html_bytes.empty()) {
+        meta.bytes += snapshot.html_bytes.size();
+        WriteClipAsset(L"payloads", id + L".html", snapshot.html_bytes,
+                       &relative);
         meta.html_file = relative;
     }
-    if (!rtf_bytes.empty()) {
-        meta.bytes += rtf_bytes.size();
-        WriteClipAsset(L"payloads", id + L".rtf", rtf_bytes, &relative);
+    if (!snapshot.rtf_bytes.empty()) {
+        meta.bytes += snapshot.rtf_bytes.size();
+        WriteClipAsset(L"payloads", id + L".rtf", snapshot.rtf_bytes,
+                       &relative);
         meta.rtf_file = relative;
     }
     if (!meta.files.empty()) {
@@ -935,12 +1297,12 @@ bool CaptureClipboard(const CaptureOptions& options, ClipMeta* out,
             joined += meta.files[i];
         }
         std::vector<uint8_t> bytes = ToBytes(joined);
-        meta.bytes += bytes.size();
+        if (meta.bytes == 0) meta.bytes = bytes.size();
         WriteClipAsset(L"payloads", id + L".files", bytes, &relative);
         meta.files_file = relative;
     }
-    if (!png_bytes.empty()) {
-        if (!EncodeImageAssets(png_bytes, id, &meta.image_file,
+    if (!snapshot.image_bytes.empty()) {
+        if (!EncodeImageAssets(snapshot.image_bytes, id, &meta.image_file,
                                &meta.thumb_file, &meta.img_w, &meta.img_h,
                                &meta.bytes)) {
             if (reason) *reason = L"image-decode";
@@ -948,27 +1310,27 @@ bool CaptureClipboard(const CaptureOptions& options, ClipMeta* out,
         }
         meta.preview = L"图片 " + std::to_wstring(meta.img_w) + L"×" +
                        std::to_wstring(meta.img_h);
-    }
-
-    // The URL / color probes are cheap; the plugin does the richer taxonomy.
-    std::wstring trimmed = meta.text;
-    while (!trimmed.empty() && iswspace(trimmed.front())) trimmed.erase(0, 1);
-    while (!trimmed.empty() && iswspace(trimmed.back())) trimmed.pop_back();
-    if (trimmed.rfind(L"http://", 0) == 0 || trimmed.rfind(L"https://", 0) == 0 ||
-        trimmed.rfind(L"www.", 0) == 0) {
-        meta.sub = L"url";
-        meta.url = trimmed;
-    } else if (ParseColorText(trimmed, &meta.color)) {
-        meta.sub = L"color";
-    } else if (meta.kind == L"text" && trimmed.find(L'\n') == std::wstring::npos &&
-               trimmed.find(L'\\') != std::wstring::npos) {
-        meta.sub = L"path";
+        // Reuse cached OCR immediately if this image was seen before.
+        std::vector<uint8_t> cached_ocr;
+        if (ReadClipPayload(AssetRelative(L"payloads", id + L".ocr.txt"),
+                            &cached_ocr) &&
+            !cached_ocr.empty()) {
+            meta.ocr = ToWide(std::string(cached_ocr.begin(), cached_ocr.end()));
+        }
     }
 
     RememberAsset(meta.id, meta.time_ms, meta.bytes, false);
     SaveAssetIndex();
     if (out) *out = std::move(meta);
     return true;
+}
+
+bool CaptureClipboard(const CaptureOptions& options, ClipMeta* out,
+                      std::wstring* reason) {
+    ClipboardSnapshot snapshot;
+    if (!SnapshotClipboard(options, &snapshot, reason)) return false;
+    return MaterializeClipboardSnapshot(std::move(snapshot), options, out,
+                                        reason);
 }
 
 bool CaptureFileList(const std::vector<std::wstring>& paths,
@@ -996,8 +1358,7 @@ bool CaptureFileList(const std::vector<std::wstring>& paths,
     meta.bytes = text_bytes.size();
     WriteClipAsset(L"payloads", meta.id + L".txt", text_bytes, &relative);
     meta.text_file = relative;
-    std::vector<uint8_t> files_bytes = ToBytes(meta.text);
-    WriteClipAsset(L"payloads", meta.id + L".files", files_bytes, &relative);
+    WriteClipAsset(L"payloads", meta.id + L".files", text_bytes, &relative);
     meta.files_file = relative;
     if (static_cast<uint32_t>(meta.text.size()) > inline_chars) {
         meta.text.clear();
@@ -1008,10 +1369,50 @@ bool CaptureFileList(const std::vector<std::wstring>& paths,
     return true;
 }
 
+// ---- public: offline image OCR ---------------------------------------------
+
+bool ExtractClipImageOcr(const ClipMeta& meta, std::wstring* out_text) {
+    if (!out_text) return false;
+    out_text->clear();
+    if (!meta.ocr.empty()) {
+        *out_text = meta.ocr;
+        return true;
+    }
+    if (meta.id.empty() || meta.image_file.empty()) return false;
+    const std::wstring cache_rel =
+        AssetRelative(L"payloads", meta.id + L".ocr.txt");
+    std::vector<uint8_t> cached;
+    if (ReadClipPayload(cache_rel, &cached) && !cached.empty()) {
+        *out_text = ToWide(std::string(cached.begin(), cached.end()));
+        return !out_text->empty();
+    }
+    std::wstring abs_image;
+    if (!ResolveClipAsset(meta.image_file, &abs_image)) return false;
+    std::wstring extracted;
+    if (!RunWindowsOcrOnFile(abs_image, &extracted) || extracted.empty()) {
+        return false;
+    }
+    const std::vector<uint8_t> utf8 = ToBytes(extracted);
+    std::wstring saved_rel;
+    WriteClipAsset(L"payloads", meta.id + L".ocr.txt", utf8, &saved_rel);
+    *out_text = std::move(extracted);
+    return true;
+}
+
 // ---- public: classification helpers ---------------------------------------
 
-bool ParseColorText(const std::wstring& text, std::wstring* hex) {
-    if (text.empty()) return false;
+bool ParseColorText(const std::wstring& raw_text, std::wstring* hex) {
+    if (!hex) return false;
+    size_t head = 0;
+    size_t tail = raw_text.size();
+    while (head < tail && iswspace(raw_text[head])) ++head;
+    while (tail > head &&
+           (iswspace(raw_text[tail - 1]) || raw_text[tail - 1] == L';')) {
+        --tail;
+    }
+    if (head >= tail) return false;
+    const std::wstring text = raw_text.substr(head, tail - head);
+
     auto hex_digit = [](wchar_t c) -> int {
         if (c >= L'0' && c <= L'9') return c - L'0';
         if (c >= L'a' && c <= L'f') return c - L'a' + 10;
@@ -1028,56 +1429,118 @@ bool ParseColorText(const std::wstring& text, std::wstring* hex) {
             std::wstring expanded;
             if (body.size() <= 4) {
                 for (wchar_t c : body) {
-                    expanded.push_back(c);
-                    expanded.push_back(c);
+                    expanded.push_back(static_cast<wchar_t>(towupper(c)));
+                    expanded.push_back(static_cast<wchar_t>(towupper(c)));
                 }
             } else {
-                expanded = body;
+                for (wchar_t c : body) {
+                    expanded.push_back(static_cast<wchar_t>(towupper(c)));
+                }
             }
             if (expanded.size() == 8) {
                 // CSS #RRGGBBAA -> #AARRGGBB for the swatch.
-                std::wstring argb = L"#";
-                argb += expanded.substr(6, 2);
-                argb += expanded.substr(0, 6);
-                *hex = argb;
+                *hex = L"#" + expanded.substr(6, 2) + expanded.substr(0, 6);
             } else {
                 *hex = L"#" + expanded.substr(0, 6);
             }
             return true;
         }
     }
-    const std::wstring lower = [&] {
-        std::wstring s = text;
-        for (wchar_t& c : s) c = static_cast<wchar_t>(towlower(c));
-        return s;
-    }();
-    if (lower.rfind(L"rgb(", 0) == 0 || lower.rfind(L"rgba(", 0) == 0) {
-        const size_t open = lower.find(L'(');
-        const size_t close = lower.find(L')');
-        if (open == std::wstring::npos || close == std::wstring::npos) return false;
-        std::wstring body = lower.substr(open + 1, close - open - 1);
-        int values[4] = {0, 0, 0, 255};
-        int count = 0;
-        size_t start = 0;
-        for (int i = 0; i < 4 && start <= body.size(); ++i) {
-            const size_t comma = body.find(L',', start);
-            std::wstring token =
-                body.substr(start, comma == std::wstring::npos
-                                        ? std::wstring::npos
-                                        : comma - start);
-            token.erase(std::remove_if(token.begin(), token.end(),
-                                       [](wchar_t c) { return iswspace(c); }),
-                        token.end());
-            if (token.empty()) break;
-            values[i] = std::clamp(_wtoi(token.c_str()), 0, 255);
-            ++count;
-            if (comma == std::wstring::npos) break;
-            start = comma + 1;
+
+    std::wstring lower = text;
+    for (wchar_t& c : lower) c = static_cast<wchar_t>(towlower(c));
+    const size_t open = lower.find(L'(');
+    const size_t close = lower.rfind(L')');
+    if (open == std::wstring::npos || close == std::wstring::npos ||
+        close != lower.size() - 1) {
+        return false;
+    }
+
+    auto split_args = [](const std::wstring& body) {
+        std::vector<std::wstring> tokens;
+        size_t i = 0;
+        while (i < body.size()) {
+            while (i < body.size() &&
+                   (iswspace(body[i]) || body[i] == L',' || body[i] == L'/')) {
+                ++i;
+            }
+            if (i >= body.size()) break;
+            const size_t start = i;
+            while (i < body.size() && !iswspace(body[i]) && body[i] != L',' &&
+                   body[i] != L'/') {
+                ++i;
+            }
+            tokens.push_back(body.substr(start, i - start));
         }
-        if (count < 3) return false;
-        wchar_t buffer[10] = {};
-        swprintf_s(buffer, L"#%02X%02X%02X", values[0], values[1], values[2]);
-        *hex = buffer;
+        return tokens;
+    };
+    auto parse_alpha = [](const std::wstring& tok) -> int {
+        const double v = _wtof(tok.c_str());
+        if (!tok.empty() && tok.back() == L'%') {
+            return std::clamp(
+                static_cast<int>(std::lround((v * 255.0) / 100.0)), 0, 255);
+        }
+        if (v <= 1.0) {
+            return std::clamp(static_cast<int>(std::lround(v * 255.0)), 0, 255);
+        }
+        return std::clamp(static_cast<int>(std::lround(v)), 0, 255);
+    };
+    auto format_argb = [](int r, int g, int b, int a) {
+        wchar_t buf[12] = {};
+        if (a < 255) {
+            swprintf_s(buf, L"#%02X%02X%02X%02X", a, r, g, b);
+        } else {
+            swprintf_s(buf, L"#%02X%02X%02X", r, g, b);
+        }
+        return std::wstring(buf);
+    };
+
+    const std::wstring fn = lower.substr(0, open);
+    const std::vector<std::wstring> args =
+        split_args(lower.substr(open + 1, close - open - 1));
+    if ((fn == L"rgb" || fn == L"rgba") && args.size() >= 3) {
+        auto chan = [](const std::wstring& tok) {
+            const double v = _wtof(tok.c_str());
+            if (!tok.empty() && tok.back() == L'%') {
+                return std::clamp(
+                    static_cast<int>(std::lround((v * 255.0) / 100.0)), 0, 255);
+            }
+            return std::clamp(static_cast<int>(std::lround(v)), 0, 255);
+        };
+        const int r = chan(args[0]);
+        const int g = chan(args[1]);
+        const int b = chan(args[2]);
+        const int a = args.size() >= 4 ? parse_alpha(args[3]) : 255;
+        *hex = format_argb(r, g, b, a);
+        return true;
+    }
+    if ((fn == L"hsl" || fn == L"hsla") && args.size() >= 3) {
+        double h = std::fmod(_wtof(args[0].c_str()), 360.0);
+        if (h < 0) h += 360.0;
+        const double s = std::clamp(_wtof(args[1].c_str()) / 100.0, 0.0, 1.0);
+        const double l = std::clamp(_wtof(args[2].c_str()) / 100.0, 0.0, 1.0);
+        const double c = (1.0 - std::fabs(2.0 * l - 1.0)) * s;
+        const double x = c * (1.0 - std::fabs(std::fmod(h / 60.0, 2.0) - 1.0));
+        const double m = l - c / 2.0;
+        double r1 = 0, g1 = 0, b1 = 0;
+        if (h < 60) {
+            r1 = c; g1 = x;
+        } else if (h < 120) {
+            r1 = x; g1 = c;
+        } else if (h < 180) {
+            g1 = c; b1 = x;
+        } else if (h < 240) {
+            g1 = x; b1 = c;
+        } else if (h < 300) {
+            r1 = x; b1 = c;
+        } else {
+            r1 = c; b1 = x;
+        }
+        const int r = std::clamp(static_cast<int>(std::lround((r1 + m) * 255.0)), 0, 255);
+        const int g = std::clamp(static_cast<int>(std::lround((g1 + m) * 255.0)), 0, 255);
+        const int b = std::clamp(static_cast<int>(std::lround((b1 + m) * 255.0)), 0, 255);
+        const int a = args.size() >= 4 ? parse_alpha(args[3]) : 255;
+        *hex = format_argb(r, g, b, a);
         return true;
     }
     return false;
@@ -1087,7 +1550,9 @@ std::wstring ClipPreview(const std::wstring& text, uint32_t chars) {
     std::wstring line;
     line.reserve(std::min<size_t>(text.size(), chars + 16));
     bool space = false;
-    for (wchar_t c : text) {
+    bool truncated = false;
+    for (size_t i = 0; i < text.size(); ++i) {
+        const wchar_t c = text[i];
         const bool whitespace = c == L' ' || c == L'\t' || c == L'\r' ||
                                 c == L'\n' || c == 0x3000;
         if (whitespace) {
@@ -1099,11 +1564,17 @@ std::wstring ClipPreview(const std::wstring& text, uint32_t chars) {
             space = false;
         }
         line.push_back(c);
-        if (line.size() >= chars) break;
+        if (c >= 0xD800 && c <= 0xDBFF && i + 1 < text.size()) {
+            line.push_back(text[++i]);
+        }
+        if (line.size() >= chars) {
+            truncated = (i + 1 < text.size());
+            break;
+        }
     }
     while (!line.empty() && line.back() == L' ') line.pop_back();
     if (line.empty()) return L"（空白）";
-    if (line.size() >= chars) line += L"…";
+    if (truncated) line += L"…";
     return line;
 }
 
@@ -1126,11 +1597,19 @@ bool ReadClipText(const ClipMeta& meta, std::wstring* text) {
         if (text) *text = ToWide(std::string(bytes.begin(), bytes.end()));
         return true;
     }
+    if (!meta.preview.empty() && meta.kind != L"image") {
+        if (text) *text = meta.preview;
+        return true;
+    }
     return false;
 }
 
 bool ReadClipFilePaths(const ClipMeta& meta, std::vector<std::wstring>* paths) {
     if (paths) paths->clear();
+    if (!meta.files.empty()) {
+        if (paths) *paths = meta.files;
+        return true;
+    }
     std::vector<uint8_t> bytes;
     if (!ReadClipPayload(meta.files_file, &bytes)) return false;
     const std::wstring text = ToWide(std::string(bytes.begin(), bytes.end()));
@@ -1140,6 +1619,7 @@ bool ReadClipFilePaths(const ClipMeta& meta, std::vector<std::wstring>* paths) {
         std::wstring path =
             text.substr(start, end == std::wstring::npos ? std::wstring::npos
                                                          : end - start);
+        if (!path.empty() && path.back() == L'\r') path.pop_back();
         if (!path.empty()) {
             if (paths) paths->push_back(std::move(path));
         }
@@ -1162,7 +1642,9 @@ bool SetClipboardBytes(UINT format, const std::vector<uint8_t>& bytes,
         return false;
     }
     std::memcpy(target, bytes.data(), bytes.size());
-    if (extra) std::memset(static_cast<uint8_t*>(target) + bytes.size(), 0, extra);
+    if (extra) {
+        std::memset(static_cast<uint8_t*>(target) + bytes.size(), 0, extra);
+    }
     GlobalUnlock(memory);
     if (!SetClipboardData(format, memory)) {
         GlobalFree(memory);
@@ -1205,8 +1687,8 @@ bool SetClipboardDropFiles(const std::vector<std::wstring>& files) {
     }
     drop->pFiles = sizeof(DROPFILES);
     drop->fWide = TRUE;
-    auto* cursor = reinterpret_cast<wchar_t*>(reinterpret_cast<uint8_t*>(drop) +
-                                             header);
+    auto* cursor = reinterpret_cast<wchar_t*>(
+        reinterpret_cast<uint8_t*>(drop) + header);
     for (const auto& file : files) {
         std::memcpy(cursor, file.c_str(), file.size() * sizeof(wchar_t));
         cursor += file.size();
@@ -1222,6 +1704,25 @@ bool SetClipboardDropFiles(const std::vector<std::wstring>& files) {
 }
 
 }  // namespace
+
+bool WriteClipboardPlainText(const std::wstring& text) {
+    EnsureClipboardFormats();
+    bool opened = false;
+    for (int attempt = 0; attempt < 4 && !opened; ++attempt) {
+        opened = OpenClipboard(nullptr) != FALSE;
+        if (!opened) Sleep(6);
+    }
+    if (!opened) return false;
+    EmptyClipboard();
+    DWORD marker = 1;
+    SetClipboardBytes(g_format_ignore,
+                      std::vector<uint8_t>(reinterpret_cast<uint8_t*>(&marker),
+                                           reinterpret_cast<uint8_t*>(&marker) +
+                                               sizeof(marker)));
+    const bool ok = SetClipboardText(text);
+    CloseClipboard();
+    return ok;
+}
 
 bool WriteClipboardEntry(const ClipMeta& meta, bool plain_text) {
     EnsureClipboardFormats();
@@ -1239,7 +1740,7 @@ bool WriteClipboardEntry(const ClipMeta& meta, bool plain_text) {
     bool opened = false;
     for (int attempt = 0; attempt < 4 && !opened; ++attempt) {
         opened = OpenClipboard(nullptr) != FALSE;
-        if (!opened) Sleep(8);
+        if (!opened) Sleep(6);
     }
     if (!opened) return false;
     EmptyClipboard();
@@ -1249,12 +1750,16 @@ bool WriteClipboardEntry(const ClipMeta& meta, bool plain_text) {
                                            reinterpret_cast<uint8_t*>(&marker) +
                                                sizeof(marker)));
     if (meta.kind == L"image") {
-        SetClipboardBytes(g_format_png, png);
-        const std::vector<uint8_t> dib = PngToDib(png);
-        if (!dib.empty()) SetClipboardBytes(CF_DIB, dib);
-        if (!text.empty()) SetClipboardText(text);
+        if (plain_text && !meta.ocr.empty()) {
+            SetClipboardText(meta.ocr);
+        } else {
+            SetClipboardBytes(g_format_png, png);
+            const std::vector<uint8_t> dib = PngToDib(png);
+            if (!dib.empty()) SetClipboardBytes(CF_DIB, dib);
+            if (!text.empty()) SetClipboardText(text);
+        }
     } else if (meta.kind == L"files") {
-        SetClipboardDropFiles(files);
+        if (!plain_text) SetClipboardDropFiles(files);
         if (!text.empty()) SetClipboardText(text);
     } else {
         SetClipboardText(text);
@@ -1266,41 +1771,64 @@ bool WriteClipboardEntry(const ClipMeta& meta, bool plain_text) {
 }
 
 bool SendPasteKey() {
-    INPUT inputs[4] = {};
-    inputs[0].type = INPUT_KEYBOARD;
-    inputs[0].ki.wVk = VK_CONTROL;
-    inputs[1].type = INPUT_KEYBOARD;
-    inputs[1].ki.wVk = 'V';
-    inputs[2].type = INPUT_KEYBOARD;
-    inputs[2].ki.wVk = 'V';
-    inputs[2].ki.dwFlags = KEYEVENTF_KEYUP;
-    inputs[3].type = INPUT_KEYBOARD;
-    inputs[3].ki.wVk = VK_CONTROL;
-    inputs[3].ki.dwFlags = KEYEVENTF_KEYUP;
-    return SendInput(4, inputs, sizeof(INPUT)) == 4;
+    std::vector<INPUT> inputs;
+    inputs.reserve(12);
+    auto push_key = [&](WORD vk, DWORD flags) {
+        INPUT in{};
+        in.type = INPUT_KEYBOARD;
+        in.ki.wVk = vk;
+        in.ki.dwFlags = flags;
+        inputs.push_back(in);
+    };
+
+    // Release any held Shift / Alt / Win modifiers so Shift+Paste or hotkey
+    // invocation never synthesizes Ctrl+Shift+V or re-triggers Ctrl+Alt+V.
+    const WORD release_vks[] = {VK_LSHIFT, VK_RSHIFT, VK_SHIFT,
+                                VK_LMENU,  VK_RMENU,  VK_MENU,
+                                VK_LWIN,   VK_RWIN};
+    for (WORD vk : release_vks) {
+        if ((GetAsyncKeyState(vk) & 0x8000) != 0) {
+            push_key(vk, KEYEVENTF_KEYUP);
+        }
+    }
+
+    push_key(VK_CONTROL, 0);
+    push_key('V', 0);
+    push_key('V', KEYEVENTF_KEYUP);
+    push_key(VK_CONTROL, KEYEVENTF_KEYUP);
+
+    return SendInput(static_cast<UINT>(inputs.size()), inputs.data(),
+                     sizeof(INPUT)) == inputs.size();
 }
 
 bool OpenClipUrl(const ClipMeta& meta) {
     std::wstring url = meta.url;
     if (url.empty()) ReadClipText(meta, &url);
+    while (!url.empty() && iswspace(url.front())) url.erase(0, 1);
+    while (!url.empty() && iswspace(url.back())) url.pop_back();
     if (url.empty()) return false;
     if (url.rfind(L"www.", 0) == 0) url = L"https://" + url;
     if (url.rfind(L"http://", 0) != 0 && url.rfind(L"https://", 0) != 0) {
         return false;
     }
-    return reinterpret_cast<INT_PTR>(ShellExecuteW(nullptr, L"open",
-                                                   url.c_str(), nullptr,
-                                                   nullptr, SW_SHOWNORMAL)) > 32;
+    return reinterpret_cast<INT_PTR>(ShellExecuteW(
+               nullptr, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) >
+           32;
 }
 
 bool RevealClipInExplorer(const ClipMeta& meta) {
     std::vector<std::wstring> files;
     if (!ReadClipFilePaths(meta, &files) || files.empty()) {
-        ReadClipText(meta, &files.emplace_back());
-        if (files.size() == 1 && files[0].empty()) return false;
+        std::wstring single;
+        ReadClipText(meta, &single);
+        while (!single.empty() && iswspace(single.front())) single.erase(0, 1);
+        while (!single.empty() && iswspace(single.back())) single.pop_back();
+        if (single.empty()) return false;
+        files.push_back(std::move(single));
     }
     for (const std::wstring& file : files) {
-        if (!FileExists(file)) continue;
+        const DWORD attrs = GetFileAttributesW(file.c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES) continue;
         const std::wstring argument = L"/select,\"" + file + L"\"";
         reinterpret_cast<INT_PTR>(
             ShellExecuteW(nullptr, L"open", L"explorer.exe", argument.c_str(),
@@ -1326,7 +1854,7 @@ bool SaveClipImage(HWND owner, const ClipMeta& meta) {
     return WriteFileBytes(path, bytes);
 }
 
-// ---- public: source app / title --------------------------------------------
+// ---- public: source app / transforms / title -------------------------------
 
 void ForegroundApp(std::wstring* name, std::wstring* path) {
     if (name) name->clear();
@@ -1354,95 +1882,138 @@ void ForegroundApp(std::wstring* name, std::wstring* path) {
     CloseHandle(process);
 }
 
+namespace {
+
+bool LooksLikeListLine(const std::wstring& line) {
+    if (line.size() >= 2 &&
+        (line[0] == L'-' || line[0] == L'*' || line[0] == 0x2022 ||
+         line[0] == 0x25AA || line[0] == 0x25CF) &&
+        iswspace(line[1])) {
+        return true;
+    }
+    size_t i = 0;
+    if (!line.empty() && (line[0] == L'(' || line[0] == 0xFF08)) ++i;
+    const size_t digits_start = i;
+    while (i < line.size() && line[i] >= L'0' && line[i] <= L'9') ++i;
+    if (i > digits_start && i < line.size()) {
+        const wchar_t mark = line[i];
+        if ((mark == L'.' || mark == L')' || mark == 0x3001 || mark == 0xFF09) &&
+            (i + 1 >= line.size() || iswspace(line[i + 1]) ||
+             IsCjkOrFullwidth(line[i + 1]))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+}  // namespace
+
 std::wstring TransformClipText(const std::wstring& text, ClipTransform kind) {
     if (text.empty()) return text;
+    auto trim_ws = [](const std::wstring& s) {
+        size_t start = 0, end = s.size();
+        while (start < end && iswspace(s[start])) ++start;
+        while (end > start && iswspace(s[end - 1])) --end;
+        return s.substr(start, end - start);
+    };
+
     if (kind == ClipTransform::JsonPretty ||
         kind == ClipTransform::JsonMinify) {
-        const std::wstring trimmed = [&] {
-            size_t start = 0;
-            size_t end = text.size();
-            while (start < end && iswspace(text[start])) ++start;
-            while (end > start && iswspace(text[end - 1])) --end;
-            return text.substr(start, end - start);
-        }();
+        const std::wstring trimmed = trim_ws(text);
         if (trimmed.size() < 2 ||
             !((trimmed.front() == L'{' && trimmed.back() == L'}') ||
               (trimmed.front() == L'[' && trimmed.back() == L']'))) {
             return text;
         }
-        std::wstring out;
-        out.reserve(text.size() + text.size() / 2);
-        int indent = 0;
-        bool in_string = false;
-        bool escaped = false;
-        auto newline = [&](int depth) {
-            if (kind == ClipTransform::JsonPretty) {
-                out.push_back(L'\n');
-                out.append(static_cast<size_t>(depth) * 2, L' ');
+        // Strip non-string whitespace first so empty container checks (`{}`/`[]`)
+        // work reliably even when the input was already multi-line indented.
+        std::wstring compact;
+        compact.reserve(trimmed.size());
+        bool in_str = false;
+        bool esc = false;
+        for (wchar_t c : trimmed) {
+            if (in_str) {
+                compact.push_back(c);
+                if (esc) esc = false;
+                else if (c == L'\\') esc = true;
+                else if (c == L'"') in_str = false;
+            } else if (c == L'"') {
+                in_str = true;
+                compact.push_back(c);
+            } else if (!iswspace(c)) {
+                compact.push_back(c);
             }
+        }
+        if (kind == ClipTransform::JsonMinify) return compact;
+
+        std::wstring out;
+        out.reserve(compact.size() + compact.size() / 2);
+        int indent = 0;
+        in_str = false;
+        esc = false;
+        auto newline = [&](int depth) {
+            out.push_back(L'\n');
+            out.append(static_cast<size_t>(std::max(0, depth)) * 2, L' ');
         };
-        for (size_t i = 0; i < trimmed.size(); ++i) {
-            const wchar_t c = trimmed[i];
-            if (in_string) {
+        for (size_t i = 0; i < compact.size(); ++i) {
+            const wchar_t c = compact[i];
+            if (in_str) {
                 out.push_back(c);
-                if (escaped) {
-                    escaped = false;
-                } else if (c == L'\\') {
-                    escaped = true;
-                } else if (c == L'"') {
-                    in_string = false;
-                }
+                if (esc) esc = false;
+                else if (c == L'\\') esc = true;
+                else if (c == L'"') in_str = false;
                 continue;
             }
             if (c == L'"') {
-                in_string = true;
+                in_str = true;
                 out.push_back(c);
                 continue;
             }
-            if (iswspace(c)) continue;
             if (c == L'{' || c == L'[') {
                 out.push_back(c);
-                const wchar_t next = i + 1 < trimmed.size() ? trimmed[i + 1] : 0;
-                if (kind == ClipTransform::JsonPretty &&
-                    !(next == L'}' || next == L']')) {
+                const wchar_t next = i + 1 < compact.size() ? compact[i + 1] : 0;
+                if (!(next == L'}' || next == L']')) {
                     ++indent;
                     newline(indent);
                 }
             } else if (c == L'}' || c == L']') {
-                if (kind == ClipTransform::JsonPretty) {
-                    const wchar_t prev = i > 0 ? trimmed[i - 1] : 0;
-                    if (!(prev == L'{' || prev == L'[')) {
-                        --indent;
-                        newline(indent < 0 ? 0 : indent);
-                    }
+                const wchar_t prev = i > 0 ? compact[i - 1] : 0;
+                if (!(prev == L'{' || prev == L'[')) {
+                    --indent;
+                    newline(indent);
                 }
                 out.push_back(c);
             } else if (c == L',') {
                 out.push_back(c);
                 newline(indent);
             } else if (c == L':') {
-                out.push_back(c);
-                if (kind == ClipTransform::JsonPretty) out.push_back(L' ');
+                out.push_back(L':');
+                out.push_back(L' ');
             } else {
                 out.push_back(c);
             }
         }
         return out;
     }
+
     if (kind == ClipTransform::UntrackUrl) {
-        const std::wstring trimmed = [&] {
-            size_t start = 0, end = text.size();
-            while (start < end && iswspace(text[start])) ++start;
-            while (end > start && iswspace(text[end - 1])) --end;
-            return text.substr(start, end - start);
-        }();
+        const std::wstring trimmed = trim_ws(text);
         const size_t query = trimmed.find(L'?');
         if (query == std::wstring::npos ||
             (trimmed.rfind(L"http://", 0) != 0 &&
-             trimmed.rfind(L"https://", 0) != 0)) {
+             trimmed.rfind(L"https://", 0) != 0 &&
+             trimmed.rfind(L"www.", 0) != 0)) {
             return text;
         }
         const std::wstring base = trimmed.substr(0, query);
+        std::wstring lower_base = base;
+        for (wchar_t& c : lower_base) c = static_cast<wchar_t>(towlower(c));
+        const bool media_host =
+            lower_base.find(L"youtube.com") != std::wstring::npos ||
+            lower_base.find(L"youtu.be") != std::wstring::npos ||
+            lower_base.find(L"spotify.com") != std::wstring::npos ||
+            lower_base.find(L"music.163.com") != std::wstring::npos;
+
         std::wstring tail = trimmed.substr(query + 1);
         const size_t hash = tail.find(L'#');
         std::wstring fragment;
@@ -1450,29 +2021,49 @@ std::wstring TransformClipText(const std::wstring& text, ClipTransform kind) {
             fragment = tail.substr(hash);
             tail.resize(hash);
         }
-        static const wchar_t* kTracking[] = {
-            L"utm_", L"fbclid", L"gclid", L"msclkid", L"yclid", L"twclid",
-            L"igshid", L"mc_cid", L"mc_eid", L"_hsenc", L"_hsmi", L"mkt_tok",
-            L"spm", L"vd_source", L"unique_k", L"share_source",
-            L"share_medium", L"share_plat", L"xsec_token", L"xsec_source",
-            L"scene", L"srcid", L"chksm",
+        static const wchar_t* kPrefixes[] = {
+            L"utm_", L"spm", L"share_", L"xsec_", L"sharer_shareinfo",
+        };
+        static const wchar_t* kExact[] = {
+            L"fbclid",       L"gclid",         L"dclid",       L"msclkid",
+            L"yclid",        L"twclid",        L"igshid",      L"mc_cid",
+            L"mc_eid",       L"_hsenc",        L"_hsmi",       L"mkt_tok",
+            L"vero_id",      L"oly_anon_id",   L"oly_enc_id",  L"rb_clickid",
+            L"s_kwcid",      L"wickedid",      L"from_spmid",  L"vd_source",
+            L"unique_k",     L"buvid",         L"is_story_h5", L"xhsshare",
+            L"tt_from",      L"chksm",         L"mpshare",     L"scene",
+            L"srcid",        L"ascene",        L"wx_header",   L"poc_token",
+            L"abtest_cookie",
         };
         std::wstring kept;
         size_t start = 0;
         bool removed = false;
         while (start <= tail.size()) {
-            size_t end = tail.find(L'&', start);
-            std::wstring pair =
-                tail.substr(start, end == std::wstring::npos ? std::wstring::npos
-                                                             : end - start);
+            const size_t end = tail.find(L'&', start);
+            const std::wstring pair = tail.substr(
+                start, end == std::wstring::npos ? std::wstring::npos
+                                                 : end - start);
             const size_t eq = pair.find(L'=');
-            const std::wstring key = pair.substr(0, eq);
+            std::wstring key = pair.substr(0, eq);
+            for (wchar_t& c : key) c = static_cast<wchar_t>(towlower(c));
             bool drop = false;
-            for (const wchar_t* prefix : kTracking) {
+            for (const wchar_t* prefix : kPrefixes) {
                 if (key.rfind(prefix, 0) == 0) {
                     drop = true;
                     break;
                 }
+            }
+            if (!drop) {
+                for (const wchar_t* exact : kExact) {
+                    if (key == exact) {
+                        drop = true;
+                        break;
+                    }
+                }
+            }
+            if (!drop && media_host &&
+                (key == L"si" || key == L"pp" || key == L"feature")) {
+                drop = true;
             }
             if (drop) {
                 removed = true;
@@ -1489,19 +2080,17 @@ std::wstring TransformClipText(const std::wstring& text, ClipTransform kind) {
         out += fragment;
         return out;
     }
+
     if (kind == ClipTransform::MergePdfLines) {
-        // Normalize, then join hard-wrapped lines while preserving blank-line
-        // paragraph breaks, bullets and hyphenated English words.
         std::wstring normalized;
         normalized.reserve(text.size());
         for (wchar_t c : text) {
-            if (c == L'\r') continue;
-            normalized.push_back(c);
+            if (c != L'\r') normalized.push_back(c);
         }
         std::vector<std::wstring> lines;
         size_t start = 0;
         while (start <= normalized.size()) {
-            size_t end = normalized.find(L'\n', start);
+            const size_t end = normalized.find(L'\n', start);
             std::wstring line = normalized.substr(
                 start, end == std::wstring::npos ? std::wstring::npos
                                                  : end - start);
@@ -1529,17 +2118,13 @@ std::wstring TransformClipText(const std::wstring& text, ClipTransform kind) {
                 content = true;
                 continue;
             }
-            const wchar_t prev = out.back();
-            const wchar_t next = line.front();
-            const bool bullet =
-                line.size() >= 2 &&
-                ((line[0] == L'-' || line[0] == L'*' || line[0] == 0x2022) &&
-                 iswspace(line[1]));
-            if (bullet) {
+            if (LooksLikeListLine(line)) {
                 out.push_back(L'\n');
                 out += line;
                 continue;
             }
+            const wchar_t prev = out.back();
+            const wchar_t next = line.front();
             if (prev == L'-' && out.size() >= 2 &&
                 ((out[out.size() - 2] >= L'a' && out[out.size() - 2] <= L'z') ||
                  (out[out.size() - 2] >= L'A' && out[out.size() - 2] <= L'Z')) &&
@@ -1548,13 +2133,7 @@ std::wstring TransformClipText(const std::wstring& text, ClipTransform kind) {
                 out += line;
                 continue;
             }
-            const auto cjk = [](wchar_t c) {
-                return (c >= 0x2E80 && c <= 0x9FFF) ||
-                       (c >= 0xAC00 && c <= 0xD7A3) ||
-                       (c >= 0xF900 && c <= 0xFAFF) ||
-                       (c >= 0xFF00 && c <= 0xFF60);
-            };
-            if (cjk(prev) && cjk(next)) {
+            if (IsCjkOrFullwidth(prev) && IsCjkOrFullwidth(next)) {
                 out += line;
             } else {
                 out.push_back(L' ');
@@ -1563,31 +2142,130 @@ std::wstring TransformClipText(const std::wstring& text, ClipTransform kind) {
         }
         return out;
     }
+
+    if (kind == ClipTransform::CleanWhitespace) {
+        std::wstring normalized;
+        normalized.reserve(text.size());
+        for (wchar_t c : text) {
+            if (c != L'\r') normalized.push_back(c);
+        }
+        std::wstring out;
+        int blank_run = 0;
+        size_t start = 0;
+        while (start <= normalized.size()) {
+            const size_t end = normalized.find(L'\n', start);
+            std::wstring line = normalized.substr(
+                start, end == std::wstring::npos ? std::wstring::npos
+                                                 : end - start);
+            while (!line.empty() && (line.back() == L' ' || line.back() == L'\t')) {
+                line.pop_back();
+            }
+            if (line.empty()) {
+                if (!out.empty()) ++blank_run;
+            } else {
+                if (!out.empty()) {
+                    out.push_back(L'\n');
+                    if (blank_run > 0) out.push_back(L'\n');
+                }
+                blank_run = 0;
+                out += line;
+            }
+            if (end == std::wstring::npos) break;
+            start = end + 1;
+        }
+        return out;
+    }
+
+    if (kind == ClipTransform::ToUpper || kind == ClipTransform::ToLower) {
+        const DWORD flag =
+            kind == ClipTransform::ToUpper ? LCMAP_UPPERCASE : LCMAP_LOWERCASE;
+        const int needed = LCMapStringEx(
+            LOCALE_NAME_INVARIANT, flag, text.c_str(),
+            static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr, 0);
+        if (needed <= 0) return text;
+        std::wstring out(static_cast<size_t>(needed), L'\0');
+        LCMapStringEx(LOCALE_NAME_INVARIANT, flag, text.c_str(),
+                      static_cast<int>(text.size()), out.data(), needed,
+                      nullptr, nullptr, 0);
+        return out;
+    }
+
+    if (kind == ClipTransform::Base64Encode) {
+        const std::string utf8 = ToUtf8(text);
+        if (utf8.empty()) return text;
+        DWORD chars = 0;
+        const DWORD flags = CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF;
+        if (!CryptBinaryToStringW(
+                reinterpret_cast<const BYTE*>(utf8.data()),
+                static_cast<DWORD>(utf8.size()), flags, nullptr, &chars) ||
+            chars == 0) {
+            return text;
+        }
+        std::wstring out(chars, L'\0');
+        if (!CryptBinaryToStringW(
+                reinterpret_cast<const BYTE*>(utf8.data()),
+                static_cast<DWORD>(utf8.size()), flags, out.data(), &chars)) {
+            return text;
+        }
+        while (!out.empty() && out.back() == L'\0') out.pop_back();
+        return out;
+    }
+
+    if (kind == ClipTransform::Base64Decode) {
+        const std::wstring trimmed = trim_ws(text);
+        if (trimmed.empty()) return text;
+        DWORD bytes_len = 0;
+        if (!CryptStringToBinaryW(trimmed.c_str(),
+                                  static_cast<DWORD>(trimmed.size()),
+                                  CRYPT_STRING_BASE64, nullptr, &bytes_len,
+                                  nullptr, nullptr) ||
+            bytes_len == 0) {
+            return text;
+        }
+        std::vector<BYTE> decoded(bytes_len);
+        if (!CryptStringToBinaryW(trimmed.c_str(),
+                                  static_cast<DWORD>(trimmed.size()),
+                                  CRYPT_STRING_BASE64, decoded.data(),
+                                  &bytes_len, nullptr, nullptr)) {
+            return text;
+        }
+        const std::string raw(reinterpret_cast<const char*>(decoded.data()),
+                              bytes_len);
+        const std::wstring wide = ToWide(raw);
+        return wide.empty() ? text : wide;
+    }
+
+    if (kind == ClipTransform::UrlEncode) {
+        return ToWide(PercentEncode(text));
+    }
+
+    if (kind == ClipTransform::UrlDecode) {
+        return PercentDecode(ToUtf8(text));
+    }
+
     return text;
 }
 
 std::wstring FetchUrlTitle(const std::wstring& url) {
     if (url.empty()) return {};
-    // Never fetch private-looking links: credentials, signed CDN URLs, search
-    // results, or anything with a query that looks like an auth token.
     const std::wstring lower = [&] {
         std::wstring s = url;
         for (wchar_t& c : s) c = static_cast<wchar_t>(towlower(c));
         return s;
     }();
-    const wchar_t* blocked[] = {L"token=", L"sign=", L"signature=", L"auth=",
-                                L"password=", L"session=", L"key=", L"@",
-                                L"localhost", L"127.0.0.1"};
+    const wchar_t* blocked[] = {L"token=",     L"sign=",      L"signature=",
+                                L"auth=",      L"password=",  L"session=",
+                                L"key=",       L"@",          L"localhost",
+                                L"127.0.0.1"};
     for (const wchar_t* token : blocked) {
         if (lower.find(token) != std::wstring::npos) return {};
     }
 
     std::wstring wide = url;
     if (wide.rfind(L"www.", 0) == 0) wide = L"https://" + wide;
-    HINTERNET session = WinHttpOpen(L"PIME clipboard title/1.0",
-                                    WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                                    WINHTTP_NO_PROXY_NAME,
-                                    WINHTTP_NO_PROXY_BYPASS, 0);
+    HINTERNET session = WinHttpOpen(
+        L"PIME clipboard title/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+        WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!session) return {};
     WinHttpSetTimeouts(session, 2500, 2500, 2500, 2500);
     URL_COMPONENTS parts{};
@@ -1607,12 +2285,11 @@ std::wstring FetchUrlTitle(const std::wstring& url) {
         WinHttpCloseHandle(session);
         return {};
     }
-    const DWORD flags = parts.nScheme == INTERNET_SCHEME_HTTPS
-                            ? WINHTTP_FLAG_SECURE
-                            : 0;
-    HINTERNET request = WinHttpOpenRequest(connect, L"GET", path, nullptr,
-                                           WINHTTP_NO_REFERER,
-                                           WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+    const DWORD flags =
+        parts.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0;
+    HINTERNET request = WinHttpOpenRequest(
+        connect, L"GET", path, nullptr, WINHTTP_NO_REFERER,
+        WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
     if (!request) {
         WinHttpCloseHandle(connect);
         WinHttpCloseHandle(session);
@@ -1624,10 +2301,10 @@ std::wstring FetchUrlTitle(const std::wstring& url) {
         WinHttpReceiveResponse(request, nullptr)) {
         DWORD status = 0;
         DWORD status_size = sizeof(status);
-        WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE |
-                                         WINHTTP_QUERY_FLAG_NUMBER,
-                             WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_size,
-                             WINHTTP_NO_HEADER_INDEX);
+        WinHttpQueryHeaders(
+            request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+            WINHTTP_HEADER_NAME_BY_INDEX, &status, &status_size,
+            WINHTTP_NO_HEADER_INDEX);
         if (status >= 200 && status < 300) {
             std::string html;
             char buffer[4096];

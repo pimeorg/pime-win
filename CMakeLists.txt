@@ -144,7 +144,7 @@ target_compile_definitions(pime_engine PRIVATE
 target_compile_options(pime_engine PRIVATE /utf-8 /W4 /permissive-)
 target_link_libraries(pime_engine PRIVATE
     pime_host ole32 user32 gdi32 shell32 shcore d2d1 dwrite windowscodecs
-    comdlg32 winhttp)
+    comdlg32 winhttp crypt32 runtimeobject)
 set_target_properties(pime_engine PROPERTIES
     OUTPUT_NAME "pime_engine"
     PREFIX ""
@@ -250,13 +250,15 @@ if(PIME_WIN_BUILD_TESTS)
     add_executable(pime_win_tests
         tests/test_main.cpp
         src/app/rime_dict.cpp
+        src/engine/clipboard_io.cpp
     )
     target_compile_definitions(pime_win_tests PRIVATE
         UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_include_directories(pime_win_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_compile_options(pime_win_tests PRIVATE /utf-8 /W4 /permissive-)
     target_link_libraries(pime_win_tests PRIVATE
-        pime_host advapi32 shell32 ole32 user32)
+        pime_host advapi32 shell32 ole32 user32 gdi32 shcore windowscodecs
+        comdlg32 winhttp crypt32 runtimeobject)
     add_dependencies(pime_win_tests pime_dist)
     add_test(NAME pime_win_tests
         COMMAND pime_win_tests --res "${PIME_DIST_DIR}")

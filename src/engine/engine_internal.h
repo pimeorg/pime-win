@@ -24,7 +24,11 @@ constexpr UINT kEngineUiMessage = WM_APP + 0x52;
 constexpr UINT kEngineQuitMessage = WM_APP + 0x53;
 constexpr int kClipboardHotkeyId = 0x5043;
 constexpr UINT kPasteQueueTimer = 0x5044;
+constexpr UINT kClipboardCaptureTimer = 0x5045;
+constexpr UINT kDeferredPasteTimer = 0x5046;
 constexpr UINT kPasteQueueStepMs = 320;
+constexpr UINT kClipboardDebounceMs = 28;
+constexpr UINT kDeferredPasteDelayMs = 16;
 constexpr DWORD kDropEffectCopy = 1;
 constexpr DWORD kDropEffectMove = 2;
 constexpr char kClipboardAlias[] = "pime-clipboard";
@@ -37,9 +41,13 @@ struct SessionUi {
     bool vertical = false;
     bool candidates_up = false;
     bool clipboard_mode = false;
+    bool clipboard_standalone = false;
+    bool clipboard_digit_search = false;
+    bool clipboard_preserve_sel = false;
     std::string clipboard_query;
     uint32_t clipboard_filter = 0;
     int clipboard_first = 0;
+    int clipboard_tab_counts[6] = {-1, -1, -1, -1, -1, -1};
     uint32_t selected = 0;
     std::string composition;
     std::vector<CandidateItem> all_items;
@@ -59,6 +67,7 @@ struct ClipboardPolicy {
     bool paused = false;
     bool capture_text = true;
     bool capture_images = true;
+    bool ocr_images = true;
     bool capture_files = true;
     bool source_app = true;
     bool move_to_top = true;
@@ -67,7 +76,7 @@ struct ClipboardPolicy {
     std::string secret_mode = "mask";
     std::string click_behavior = "copy_single_paste_double";
     std::string double_copy = "none";
-    std::string hotkey = "win_v";
+    std::string hotkey = "ctrl_alt_v";
     std::string excluded_apps;
     uint32_t max_items = 200;
     uint32_t retention_days = 30;
@@ -105,6 +114,8 @@ void ApplyLocal(SessionId session, const KeyResult& result);
 // Clipboard controller (defined in engine_clipboard.cpp).
 ClipboardPolicy CurrentPolicy();
 SessionId ClipboardSession();
+void StartClipboardWorker();
+void StopClipboardWorker();
 void RefreshClipboardPolicy();
 void RefreshClipboardPanel(SessionId session);
 int ClipboardRows();
@@ -112,18 +123,36 @@ ClipboardStyle PanelStyle();
 bool RegisterClipboardHotkey();
 void EnsureClipboardHotkey();
 void ApplyClipboardHotkey();
+bool ClipboardHotkeyNeedsHookFallback();
+void SyncCopyHook();
 bool IsClipboardSentinel(const std::string& text);
 void ExecuteClipboardEntry(SessionId session, const ClipMeta& meta);
 KeyResult SendClipboardCommand(SessionId session, const ClipFields& fields);
-void RunClipboardCommand(SessionId session, const ClipFields& fields);
+void RunClipboardCommand(SessionId session, const ClipFields& fields,
+                         bool preserve_selection = true);
 LRESULT CALLBACK CopyChordProc(int code, WPARAM wparam, LPARAM lparam);
 void OnClipboardUpdate();
+void OnClipboardCaptureTick();
+void OnDeferredPasteTick();
 void OpenClipboardList();
 void CloseClipboardList(SessionId session);
+void SyncClipboardMouseHook(bool want);
+
+// Shared keyboard handler for both TSF clipboard mode and standalone focus mode.
+bool HandleClipboardKey(SessionId session, uint32_t keycode, uint32_t modifiers,
+                        const std::string& text,
+                        std::vector<UiCommand>* out_host_commands);
+
 bool RowMeta(SessionId session, int index, ClipMeta* meta);
 std::vector<ClipMeta> SelectedEntries(SessionId session, int fallback);
 void CopyClipboardEntry(SessionId session, const ClipMeta& meta, bool plain);
-void PasteClipboardEntry(SessionId session, const ClipMeta& meta);
+void PasteClipboardEntry(SessionId session, const ClipMeta& meta,
+                         bool plain = false);
+void ToggleClipboardPreview(SessionId session, int index);
+void RunClipboardPreviewAction(SessionId session, int index, int action);
+void ExtractAndCopyImageOcr(SessionId session, const ClipMeta& meta);
+void ToggleClipboardPause();
+void OpenClipboardSettingsWindow();
 void DeleteClipboardEntries(SessionId session,
                             const std::vector<ClipMeta>& entries);
 void PinClipboardEntries(SessionId session,

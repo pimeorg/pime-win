@@ -267,7 +267,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     } else if (demo) {
         result = pimewin::RunDemoApp(instance, pime);
     } else {
-        result = pimewin::RunSettingsApp(instance);
+        const std::wstring page =
+            argv ? FlagValue(argc, argv, L"--page") : std::wstring();
+        const bool open_clip = lstrcmpiW(page.c_str(), L"clipboard") == 0;
+        result = pimewin::RunSettingsApp(instance, open_clip);
     }
 
     if (SUCCEEDED(com)) CoUninitialize();

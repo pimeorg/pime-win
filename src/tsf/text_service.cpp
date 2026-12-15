@@ -804,15 +804,17 @@ private:
         if (ModifierDown(VK_MENU)) modifiers |= 4;
         if (ModifierDown(VK_LWIN) || ModifierDown(VK_RWIN)) modifiers |= 8;
         const InputState state = IpcClient::Instance().state(session_);
+        for (const InputClaimKey& key : state.claim_keys) {
+            if (vkey == key.keycode &&
+                (key.modifiers == 0
+                     ? modifiers == 0
+                     : (modifiers & key.modifiers) == key.modifiers)) {
+                return true;
+            }
+        }
         if (modifiers & (2 | 4 | 8)) {
             // Modifier shortcuts stay with the app unless the engine listed
-            // this exact combination (the clipboard list's Ctrl+P).
-            for (const InputClaimKey& key : state.claim_keys) {
-                if (vkey == key.keycode &&
-                    (modifiers & key.modifiers) == key.modifiers) {
-                    return true;
-                }
-            }
+            // this exact combination in claim_keys above.
             return false;
         }
         // Shift+navigation selects text in the app; only plain arrows move the

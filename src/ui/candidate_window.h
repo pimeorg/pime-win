@@ -1,9 +1,12 @@
-// Candidate strip / mode badge, drawn with Direct2D + DirectWrite into a
-// layered window. No UI toolkit: one Win32 window, one DIB, one UpdateLayeredWindow.
+// Candidate strip / mode badge / clipboard quick-paste panel, drawn with
+// Direct2D + DirectWrite into a layered window. No UI toolkit: one Win32
+// window, capacity-pooled WIC/DIB surface, one UpdateLayeredWindow.
 #pragma once
 
 #include <windows.h>
 
+#include <deque>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -11,8 +14,6 @@
 #include <dwrite.h>
 #include <wincodec.h>
 #include <wrl/client.h>
-
-#include <map>
 
 #include "engine/clipboard_io.h"
 
@@ -42,17 +43,18 @@ public:
         virtual void OnCandidatePicked(int slot) = 0;
         virtual void OnPageRequested(int direction) = 0;  // -1 previous, +1 next
         virtual void OnModeToggled() = 0;
-        // Clipboard panel (the default no-ops keep the strip delegate small).
+        // Clipboard panel callbacks.
         virtual void OnClipboardPicked(int index) { (void)index; }
-        // Single/double click with modifiers: the engine maps this to the
-        // configured copy/paste behaviour and multi-select.
         virtual void OnClipboardClicked(int index, bool ctrl, bool shift,
                                         bool double_click) {
-            (void)ctrl; (void)shift; (void)double_click;
+            (void)ctrl;
+            (void)shift;
+            (void)double_click;
             OnClipboardPicked(index);
         }
         virtual void OnClipboardContext(int index, POINT screen) {
-            (void)index; (void)screen;
+            (void)index;
+            (void)screen;
         }
         virtual void OnClipboardContextEmpty(POINT screen) { (void)screen; }
         virtual void OnClipboardFilesDropped(
@@ -61,9 +63,28 @@ public:
         }
         virtual void OnClipboardPin(int index) { (void)index; }
         virtual void OnClipboardDelete(int index) { (void)index; }
+        virtual void OnClipboardPreview(int index) { (void)index; }
+        virtual void OnClipboardPreviewAction(int index, int action) {
+            (void)index;
+            (void)action;
+        }
         virtual void OnClipboardFilter(int filter) { (void)filter; }
-        // Mouse wheel: moves the highlight by `rows` (negative scrolls up).
+        // Mouse wheel scrolls viewport by `rows` (positive = down).
         virtual void OnClipboardScrolled(int rows) { (void)rows; }
+        // Scrollbar drag/click jumps viewport top row to `first`.
+        virtual void OnClipboardScrollTo(int first) { (void)first; }
+        virtual void OnClipboardTogglePause() {}
+        virtual void OnClipboardClearUnpinned() {}
+        virtual void OnClipboardOpenSettings() {}
+        virtual void OnClipboardSearchBoxClicked() {}
+        virtual void OnClipboardStandaloneKey(UINT vkey, wchar_t ch, bool ctrl,
+                                              bool shift, bool alt) {
+            (void)vkey;
+            (void)ch;
+            (void)ctrl;
+            (void)shift;
+            (void)alt;
+        }
         virtual void OnClipboardClearQuery() {}
         virtual void OnClipboardClose() {}
         virtual ~Delegate() = default;
@@ -76,31 +97,35 @@ public:
     void Destroy();
 
     void SetDark(bool dark);
-    // 0 = horizontal strip, 1 = vertical list; font is the candidate text
-    // size in DIP. Applied to the next paint, and immediately when visible.
     void SetStyle(bool vertical, uint32_t font_dip);
 
-    // `caret` is the composition caret in physical screen pixels. `page` is
-    // the zero-based page shown; `has_prev`/`has_next` drive the chevrons.
-    // `selected` is the slot space will commit (highlighted, -1 for none).
     void ShowCandidates(const std::vector<CandidateItem>& items, int page,
                         bool has_prev, bool has_next, const RECT& caret,
                         int selected = -1);
-    // The address being typed in URL mode: a non-interactive strip labelled
-    // 网址, showing the tail of a long address.
     void ShowUrl(const std::wstring& text, const RECT& caret);
     void ShowModeBadge(bool chinese, const RECT& caret);
-    // Clipboard panel: a searchable list with tabs, type tags and pin marks.
-    // `filter` is 0 all, 1 text, 2 images, 3 links, 4 files, 5 pinned;
-    // `selected` is the absolute index in `items`.
+
+    // Clipboard panel: searchable list with tabs, live counts, semantic tags,
+    // thumbnails, color swatches, hover actions, and inline detail preview.
     void ShowClipboard(const std::vector<CandidateItem>& items,
-                       const std::wstring& query, uint32_t filter, int selected,
-                       int first, const RECT& caret);
+                       const int tab_counts[6], const std::wstring& query,
+                       uint32_t filter, int selected, int first,
+                       const RECT& caret, bool standalone_focus = false,
+                       bool digit_search_mode = false);
+    void OpenClipboardPreview(int index, const ClipMeta& meta,
+                              const std::wstring& full_text);
+    void CloseClipboardPreview();
+    bool clipboard_preview_open() const { return clipboard_ && preview_open_; }
+    int clipboard_preview_index() const { return preview_index_; }
+    void ScrollClipboardPreview(int lines);
+
     void ShowClipboardToast(const std::wstring& text);
     void SetClipboardStyle(const ClipboardStyle& style);
+    void InvalidateThumbnails();
     void Hide();
     HWND hwnd() const { return hwnd_; }
     bool visible() const { return visible_; }
+    bool showing_clipboard() const { return visible_ && clipboard_; }
     bool showing_badge() const { return visible_ && badge_; }
 
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wparam,
@@ -115,10 +140,12 @@ private:
     void LayoutClipboard();
     void Paint();
     void PaintClipboard(ID2D1SolidColorBrush* brush);
-    ID2D1Bitmap* Thumbnail(const std::wstring& relative);
+    void PaintClipboardPreview(ID2D1SolidColorBrush* brush);
+    ID2D1Bitmap* Thumbnail(const std::wstring& relative, bool full_res = false);
     bool EnsureTargets(float width_dip, float height_dip);
+    void SetFocusableMode(bool focusable);
     float Scale() const;
-    int HitTest(int x, int y) const;  // -2 prev, -1 next, >=0 slot, -100 chip
+    int HitTest(int x, int y) const;
     void UpdateHover(int hit);
     void ShowAt(const RECT& caret);
 
@@ -129,7 +156,7 @@ private:
     };
     struct HitBox {
         D2D1_RECT_F rect{};
-        int kind = -100;  // -100 none, -2 prev page, -1 next page
+        int kind = -100;
     };
 
     HWND hwnd_ = nullptr;
@@ -139,12 +166,30 @@ private:
     bool badge_ = false;
     bool url_ = false;
     bool clipboard_ = false;
+    bool standalone_focus_ = false;
+    bool digit_search_mode_ = false;
+    bool user_dragged_ = false;
+    bool dragging_window_ = false;
+    bool dragging_scrollbar_ = false;
+    POINT drag_start_cursor_{};
+    POINT drag_start_origin_{};
+    float scroll_drag_offset_ = 0.0f;
+
+    // Inline detail preview state
+    bool preview_open_ = false;
+    int preview_index_ = -1;
+    ClipMeta preview_meta_;
+    std::wstring preview_text_;
+    float preview_scroll_ = 0.0f;
+    float preview_max_scroll_ = 0.0f;
+
     std::wstring url_text_;
     std::wstring query_;
     uint32_t filter_ = 0;
+    int tab_counts_[6] = {-1, -1, -1, -1, -1, -1};
     ClipboardStyle style_;
     int clipboard_first_ = 0;
-    int wheel_delta_ = 0;  // sub-notch wheel remainder, so trackpads scroll
+    int wheel_delta_ = 0;
     bool chinese_ = true;
     bool vertical_ = false;
     uint32_t font_dip_ = 15;
@@ -159,17 +204,20 @@ private:
     std::vector<ItemBox> items_;
     std::vector<HitBox> hits_;
     D2D1_RECT_F chip_rect_{};
+    D2D1_RECT_F scrollbar_track_{};
+    D2D1_RECT_F scrollbar_thumb_{};
     float card_width_ = 0;
     float card_height_ = 0;
     float window_width_ = 0;
     float window_height_ = 0;
     int origin_x_ = 0;
     int origin_y_ = 0;
-    int hot_ = -100;
+    int hot_ = -1000;
     UINT_PTR badge_timer_ = 0;
     UINT_PTR toast_timer_ = 0;
     std::wstring toast_text_;
     bool ignore_next_lbutton_up_ = false;
+    bool suppress_deactivate_close_ = false;
 
     Microsoft::WRL::ComPtr<ID2D1Factory> d2d_;
     Microsoft::WRL::ComPtr<IDWriteFactory> dwrite_;
@@ -177,9 +225,16 @@ private:
     Microsoft::WRL::ComPtr<IDWriteTextFormat> text_format_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> label_format_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> comment_format_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> center_small_format_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> chip_format_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> clip_format_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> preview_body_format_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> meta_format_;
+
+    // CPU-decoded WIC bitmaps (LRU capped) + target-bound D2D bitmaps cleared
+    // whenever `target_` is recreated so EndDraw never fails across domains.
+    std::map<std::wstring, Microsoft::WRL::ComPtr<IWICBitmap>> wic_cache_;
+    std::deque<std::wstring> wic_lru_;
     std::map<std::wstring, Microsoft::WRL::ComPtr<ID2D1Bitmap>> thumbnails_;
 
     Microsoft::WRL::ComPtr<IWICBitmap> bitmap_;
@@ -188,8 +243,10 @@ private:
     HBITMAP dib_ = nullptr;
     HGDIOBJ old_bitmap_ = nullptr;
     void* dib_bits_ = nullptr;
-    UINT target_width_ = 0;
-    UINT target_height_ = 0;
+    UINT cap_width_ = 0;
+    UINT cap_height_ = 0;
+    UINT active_width_ = 0;
+    UINT active_height_ = 0;
     bool com_initialized_ = false;
 };
 

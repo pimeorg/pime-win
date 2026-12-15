@@ -50,7 +50,13 @@ void ActivateById(AppState& s, HWND window, int id) {
                 !s.plugins_loaded) {
                 LoadPluginsEditor(s);
             }
+            if (s.page == Page::Clipboard) {
+                RefreshClipboardCacheSummary(s);
+            }
             Invalidate(s, window);
+            return;
+        case kClipOpenDir:
+            OpenClipboardCacheDir(s, window);
             return;
         case kClipExport:
             RunClipboardOp(s, window, ClipboardOp::Export);
@@ -320,6 +326,7 @@ std::vector<int> FocusOrder(const AppState& s) {
         for (const GeneralRow& row : s.layout.general_rows) {
             order.push_back(row.id);
         }
+        order.push_back(kClipOpenDir);
         order.push_back(kClipExport);
         order.push_back(kClipImport);
         order.push_back(kClipClear);
@@ -699,7 +706,7 @@ LRESULT CALLBACK WndProc(HWND window, UINT message, WPARAM wparam,
     return DefWindowProcW(window, message, wparam, lparam);
 }
 
-int RunSettingsApp(HINSTANCE instance) {
+int RunSettingsApp(HINSTANCE instance, bool open_clipboard_page) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
     WNDCLASSEXW wc{};
@@ -721,7 +728,10 @@ int RunSettingsApp(HINSTANCE instance) {
 
     AppState state;
     state.instance = instance;
-
+    if (open_clipboard_page) {
+        state.page = Page::Clipboard;
+        RefreshClipboardCacheSummary(state);
+    }
     const DWORD style =
         WS_OVERLAPPEDWINDOW & ~WS_MAXIMIZEBOX & ~WS_THICKFRAME;
     const UINT dpi = GetDpiForSystem();

@@ -17,7 +17,11 @@
 #include "common/store_key.h"
 #include "common/user_dict_format.h"
 #include "common/win_util.h"
+#include "engine/clipboard_io.h"
 #include "engine/core_engine.h"
+
+#include <wincodec.h>
+#include <wrl/client.h>
 
 namespace {
 
@@ -383,7 +387,7 @@ void TestCoreEngineEndToEnd() {
     engine.UserDictClear(&reply);
     CHECK(reply.status == 0);
 
-    // 6. Clipboard Lua plugin round-trip
+    // 6. Clipboard Lua plugin 2.1.0 full feature matrix
     engine.Clipboard(session, PIME_CLIPBOARD_UPDATE, "alpha-clip");
     engine.Clipboard(session, PIME_CLIPBOARD_UPDATE, "beta-clip");
     r = engine.Clipboard(session, PIME_CLIPBOARD_OPEN, "");
@@ -394,6 +398,180 @@ void TestCoreEngineEndToEnd() {
     r = engine.Select(session, 0);
     CHECK(r.handled);
     CHECK(FindCommit(r) == "alpha-clip");
+
+    // 6b. Structured records, Pinyin initials + polyphone search, multi-keyword
+    //     AND search, '/' literal digit search, image OCR search, secret mask,
+    //     tab counts, ID-based note/pin/delete, and set_paused.
+    {
+        ClipFields add1;
+        add1["op"] = "add";
+        add1["id"] = "doc_hyjy_1";
+        add1["kind"] = "text";
+        add1["sub"] = "plain";
+        // "项目会议纪要 2026"
+        add1["text"] = ClipEscape(L"\u9879\u76EE\u4F1A\u8BAE\u7EAA\u8981 2026");
+        add1["preview"] = ClipEscape(L"\u9879\u76EE\u4F1A\u8BAE\u7EAA\u8981 2026");
+        add1["app"] = ClipEscape(L"Notepad");
+        engine.Clipboard(session, PIME_CLIPBOARD_UPDATE,
+                         EncodeClipFields(add1, true));
+
+        ClipFields add2;
+        add2["op"] = "add";
+        add2["id"] = "doc_yhhz_2";
+        add2["kind"] = "text";
+        add2["sub"] = "plain";
+        // "银行行长审批通过" (polyphones 行=yinhang + 行=hangzhang -> yhhz)
+        add2["text"] = ClipEscape(L"\u94F6\u884C\u884C\u957F\u5BA1\u6279\u901A\u8FC7");
+        add2["preview"] = ClipEscape(L"\u94F6\u884C\u884C\u957F\u5BA1\u6279\u901A\u8FC7");
+        engine.Clipboard(session, PIME_CLIPBOARD_UPDATE,
+                         EncodeClipFields(add2, true));
+
+        ClipFields add_url;
+        add_url["op"] = "add";
+        add_url["id"] = "url_1";
+        add_url["kind"] = "text";
+        add_url["sub"] = "url";
+        add_url["url"] = ClipEscape(L"https://example.com/docs");
+        add_url["text"] = ClipEscape(L"https://example.com/docs");
+        add_url["preview"] = ClipEscape(L"https://example.com/docs");
+        engine.Clipboard(session, PIME_CLIPBOARD_UPDATE,
+                         EncodeClipFields(add_url, true));
+
+        ClipFields add_img;
+        add_img["op"] = "add";
+        add_img["id"] = "img_ocr_1";
+        add_img["kind"] = "image";
+        add_img["image_file"] = ClipEscape(L"images\\img_ocr_1.png");
+        add_img["thumb_file"] = ClipEscape(L"thumbs\\img_ocr_1.png");
+        add_img["w"] = "800";
+        add_img["h"] = "600";
+        add_img["preview"] = ClipEscape(L"图片 800×600");
+        engine.Clipboard(session, PIME_CLIPBOARD_UPDATE,
+                         EncodeClipFields(add_img, true));
+
+        // Secret masking test (OpenAI-style sk-... token >= 16 chars)
+        ClipFields add_sec;
+        add_sec["op"] = "add";
+        add_sec["id"] = "sec_1";
+        add_sec["kind"] = "text";
+        add_sec["sub"] = "plain";
+        add_sec["text"] = ClipEscape(L"API_KEY=sk-proj1234567890abcdefghij");
+        add_sec["preview"] = ClipEscape(L"API_KEY=sk-proj1234567890abcdefghij");
+        engine.Clipboard(session, PIME_CLIPBOARD_UPDATE,
+                         EncodeClipFields(add_sec, true));
+
+        r = engine.Clipboard(session, PIME_CLIPBOARD_OPEN, "");
+        CHECK(r.handled);
+        auto open_cands = FindCandidates(r);
+        CHECK(open_cands.size() >= 5);
+        // Secret preview must be masked with ellipsis in candidate text
+        CHECK(open_cands[0].text.find("abcdefghij") == std::string::npos);
+
+        // Verify live tab counts (`tc=all,text,img,url,files,pin`)
+        ClipFields label_fields;
+        int tc[6] = {-1, -1, -1, -1, -1, -1};
+        CHECK(DecodeClipFields(open_cands[0].label, &label_fields));
+        CHECK(ParseClipTabCounts(label_fields, tc));
+        CHECK(tc[0] >= 5 && tc[2] == 1 && tc[3] >= 1);
+
+        // Pinyin initials search: "hyjy" -> "项目会议纪要 2026"
+        r = engine.Clipboard(session, PIME_CLIPBOARD_SEARCH, "hyjy");
+        auto s_cands = FindCandidates(r);
+        CHECK(s_cands.size() == 1);
+        CHECK(DecodeClipFields(s_cands[0].label, &label_fields) &&
+              label_fields["id"] == "doc_hyjy_1");
+
+        // Polyphone initials search: "yhhz" -> "银行行长审批通过"
+        r = engine.Clipboard(session, PIME_CLIPBOARD_SEARCH, "yhhz");
+        s_cands = FindCandidates(r);
+        CHECK(s_cands.size() == 1);
+        CHECK(DecodeClipFields(s_cands[0].label, &label_fields) &&
+              label_fields["id"] == "doc_yhhz_2");
+
+        // Multi-keyword AND search: "hyjy 2026" matches, "hyjy 9999" misses
+        r = engine.Clipboard(session, PIME_CLIPBOARD_SEARCH, "hyjy 2026");
+        s_cands = FindCandidates(r);
+        CHECK(s_cands.size() == 1 &&
+              DecodeClipFields(s_cands[0].label, &label_fields) &&
+              label_fields["id"] == "doc_hyjy_1");
+
+        r = engine.Clipboard(session, PIME_CLIPBOARD_SEARCH, "hyjy 9999");
+        s_cands = FindCandidates(r);
+        CHECK(s_cands.size() == 1 &&
+              DecodeClipFields(s_cands[0].label, &label_fields) &&
+              label_fields["id"].empty());
+
+        // Leading '/' literal digit search: "/2026"
+        r = engine.Clipboard(session, PIME_CLIPBOARD_SEARCH, "/2026");
+        s_cands = FindCandidates(r);
+        CHECK(s_cands.size() == 1 &&
+              DecodeClipFields(s_cands[0].label, &label_fields) &&
+              label_fields["id"] == "doc_hyjy_1");
+
+        // Background OCR update (`op=set_ocr`) -> searchable by Pinyin initials & digits
+        ClipFields set_ocr;
+        set_ocr["op"] = "set_ocr";
+        set_ocr["id"] = "img_ocr_1";
+        // "电子发票 889900" -> initials "dzfp"
+        set_ocr["ocr"] = ClipEscape(L"\u7535\u5B50\u53D1\u7968 889900");
+        engine.Clipboard(session, PIME_CLIPBOARD_COMMAND,
+                         EncodeClipFields(set_ocr, true));
+
+        r = engine.Clipboard(session, PIME_CLIPBOARD_SEARCH, "dzfp 889900");
+        s_cands = FindCandidates(r);
+        CHECK(s_cands.size() == 1 &&
+              DecodeClipFields(s_cands[0].label, &label_fields) &&
+              label_fields["id"] == "img_ocr_1");
+
+        // ID-based note (`op=note`) -> searchable by Pinyin initials ("bxd" -> "报销单")
+        ClipFields set_note;
+        set_note["op"] = "note";
+        set_note["id"] = "img_ocr_1";
+        set_note["text"] = ClipEscape(L"\u62A5\u9500\u5355");
+        engine.Clipboard(session, PIME_CLIPBOARD_COMMAND,
+                         EncodeClipFields(set_note, true));
+        r = engine.Clipboard(session, PIME_CLIPBOARD_SEARCH, "bxd");
+        s_cands = FindCandidates(r);
+        CHECK(s_cands.size() == 1 &&
+              DecodeClipFields(s_cands[0].label, &label_fields) &&
+              label_fields["id"] == "img_ocr_1");
+
+        // Batch pin + Pinned filter tab (filter = 5)
+        r = engine.Clipboard(session, PIME_CLIPBOARD_SEARCH, "");
+        ClipFields pin_cmd;
+        pin_cmd["op"] = "batch";
+        pin_cmd["action"] = "pin";
+        pin_cmd["value"] = "1";
+        pin_cmd["ids"] = "img_ocr_1";
+        engine.Clipboard(session, PIME_CLIPBOARD_COMMAND,
+                         EncodeClipFields(pin_cmd, true));
+        r = engine.ClipboardAction(session, PIME_CLIPBOARD_FILTER, 0, 5);
+        s_cands = FindCandidates(r);
+        CHECK(s_cands.size() == 1 &&
+              DecodeClipFields(s_cands[0].label, &label_fields) &&
+              label_fields["id"] == "img_ocr_1");
+
+        // Pause toggle (`op=set_paused`) ignores updates until resumed
+        ClipFields pause_on;
+        pause_on["op"] = "set_paused";
+        pause_on["value"] = "1";
+        engine.Clipboard(session, PIME_CLIPBOARD_COMMAND,
+                         EncodeClipFields(pause_on, true));
+        engine.Clipboard(session, PIME_CLIPBOARD_UPDATE, "ignored-while-paused");
+        r = engine.ClipboardAction(session, PIME_CLIPBOARD_FILTER, 0, 0);
+        r = engine.Clipboard(session, PIME_CLIPBOARD_SEARCH, "ignored-while-paused");
+        s_cands = FindCandidates(r);
+        CHECK(s_cands.size() == 1 &&
+              DecodeClipFields(s_cands[0].label, &label_fields) &&
+              label_fields["id"].empty());
+
+        ClipFields pause_off;
+        pause_off["op"] = "set_paused";
+        pause_off["value"] = "0";
+        engine.Clipboard(session, PIME_CLIPBOARD_COMMAND,
+                         EncodeClipFields(pause_off, true));
+        engine.Clipboard(session, PIME_CLIPBOARD_CLOSE, "");
+    }
 
     // 7. Scheme switch to english.cbor and back
     CHECK(engine.SwitchChain("english.cbor"));
@@ -406,6 +584,164 @@ void TestCoreEngineEndToEnd() {
 
     engine.CloseSession(session);
     engine.FlushStore();
+}
+
+void TestClipboardIoAndOcr() {
+    // 1. Flat wire record coding + sentinel + tab counts
+    ClipFields fields;
+    fields["id"] = "abc123";
+    fields["text"] = ClipEscape(L"Hello & World = 100% 你好");
+    fields["tc"] = "12,7,2,1,2,3";
+    const std::string encoded = EncodeClipFields(fields, true);
+    CHECK(encoded.rfind("\x1ePIMECLIP1&", 0) == 0);
+    ClipFields decoded;
+    CHECK(DecodeClipFields(encoded, &decoded));
+    CHECK(decoded["id"] == "abc123");
+    CHECK(ClipUnescape(decoded["text"]) == L"Hello & World = 100% 你好");
+    int counts[6] = {};
+    CHECK(ParseClipTabCounts(decoded, counts));
+    CHECK(counts[0] == 12 && counts[1] == 7 && counts[2] == 2 &&
+          counts[3] == 1 && counts[4] == 2 && counts[5] == 3);
+
+    // 2. CSS color extraction (#RGB, #RGBA, #RRGGBB, #RRGGBBAA, rgb/rgba, hsl/hsla)
+    std::wstring hex;
+    CHECK(ParseColorText(L"#f0a", &hex) && hex == L"#FF00AA");
+    CHECK(ParseColorText(L" #2f6bff ", &hex) && hex == L"#2F6BFF");
+    CHECK(ParseColorText(L"#2F6BFF80", &hex) && hex == L"#802F6BFF");
+    CHECK(ParseColorText(L"rgb(47, 107, 255)", &hex) && hex == L"#2F6BFF");
+    CHECK(ParseColorText(L"rgba(255, 0, 128, 0.5)", &hex) && hex == L"#80FF0080");
+    CHECK(ParseColorText(L"hsl(240, 100%, 50%)", &hex) && hex == L"#0000FF");
+    CHECK(ParseColorText(L"hsla(120, 100%, 50%, 50%)", &hex) &&
+          hex == L"#8000FF00");
+    CHECK(!ParseColorText(L"not a color #12", &hex));
+
+    // 3. Text transforms
+    const std::wstring pretty =
+        TransformClipText(L"{\"a\":1,\"b\":[\"x\",true]}",
+                          ClipTransform::JsonPretty);
+    CHECK(pretty.find(L"\n  \"a\": 1") != std::wstring::npos);
+    CHECK(TransformClipText(pretty, ClipTransform::JsonMinify) ==
+          L"{\"a\":1,\"b\":[\"x\",true]}");
+
+    const std::wstring clean_url = TransformClipText(
+        L"https://www.bilibili.com/video/BV1xx?spm_id_from=333.999&p=2&vd_source=abcdef",
+        ClipTransform::UntrackUrl);
+    CHECK(clean_url == L"https://www.bilibili.com/video/BV1xx?p=2");
+    CHECK(TransformClipText(L"www.example.com/page?utm_source=wx&fbclid=123",
+                            ClipTransform::UntrackUrl) ==
+          L"www.example.com/page");
+
+    const std::wstring pdf_fixed = TransformClipText(
+        L"First broken\nline here.\n- Bullet one\n1. Numbered one\n\nSecond\nparagraph.",
+        ClipTransform::MergePdfLines);
+    CHECK(pdf_fixed.find(L"First broken line here.") != std::wstring::npos);
+    CHECK(pdf_fixed.find(L"\n- Bullet one\n1. Numbered one") !=
+          std::wstring::npos);
+
+    CHECK(TransformClipText(L"a   \nb  \n\n\n\nc",
+                            ClipTransform::CleanWhitespace) == L"a\nb\n\nc");
+    CHECK(TransformClipText(L"Abc 123", ClipTransform::ToUpper) == L"ABC 123");
+    CHECK(TransformClipText(L"Abc 123", ClipTransform::ToLower) == L"abc 123");
+
+    const std::wstring sample = L"PIME 剪贴板 2026 🚀";
+    const std::wstring b64 =
+        TransformClipText(sample, ClipTransform::Base64Encode);
+    CHECK(!b64.empty() && b64 != sample);
+    CHECK(TransformClipText(b64, ClipTransform::Base64Decode) == sample);
+
+    const std::wstring url_enc =
+        TransformClipText(sample, ClipTransform::UrlEncode);
+    CHECK(url_enc.find(L"%") != std::wstring::npos);
+    CHECK(TransformClipText(url_enc, ClipTransform::UrlDecode) == sample);
+
+    // Surrogate-pair safe ClipPreview
+    const std::wstring emoji_str = L"A\xD83D\xDE80" L"BC";
+    const std::wstring prev = ClipPreview(emoji_str, 2);
+    CHECK(!prev.empty());
+
+    // 4. Offline Windows OCR smoke test on a synthetic high-contrast PNG
+    const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    {
+        const std::wstring test_id =
+            L"unittest_ocr_" + std::to_wstring(GetCurrentProcessId());
+        const int w = 360, h = 96;
+        BITMAPINFO bmi{};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = w;
+        bmi.bmiHeader.biHeight = -h;
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+        void* bits = nullptr;
+        HDC mem_dc = CreateCompatibleDC(nullptr);
+        HBITMAP dib =
+            CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (mem_dc && dib && bits) {
+            HGDIOBJ old_bmp = SelectObject(mem_dc, dib);
+            RECT rc{0, 0, w, h};
+            FillRect(mem_dc, &rc,
+                     static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
+            HFONT font = CreateFontW(-40, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+                                     DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+                                     CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                                     DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+            HGDIOBJ old_font = SelectObject(mem_dc, font);
+            SetBkMode(mem_dc, TRANSPARENT);
+            SetTextColor(mem_dc, RGB(0, 0, 0));
+            RECT text_rc{20, 20, w - 20, h - 20};
+            DrawTextW(mem_dc, L"PIME 2026", -1, &text_rc,
+                      DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            GdiFlush();
+            auto* px = static_cast<uint8_t*>(bits);
+            for (int i = 0; i < w * h; ++i) px[i * 4 + 3] = 255;
+
+            Microsoft::WRL::ComPtr<IWICImagingFactory> wic;
+            if (SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr,
+                                           CLSCTX_INPROC_SERVER,
+                                           IID_PPV_ARGS(&wic)))) {
+                EnsureDirectory(ClipboardAssetPath(L"images"));
+                const std::wstring rel = L"images\\" + test_id + L".png";
+                const std::wstring abs = ClipboardAssetPath(rel);
+                Microsoft::WRL::ComPtr<IWICStream> stream;
+                Microsoft::WRL::ComPtr<IWICBitmapEncoder> enc;
+                Microsoft::WRL::ComPtr<IWICBitmapFrameEncode> frame;
+                if (SUCCEEDED(wic->CreateStream(&stream)) &&
+                    SUCCEEDED(stream->InitializeFromFilename(abs.c_str(),
+                                                             GENERIC_WRITE)) &&
+                    SUCCEEDED(wic->CreateEncoder(GUID_ContainerFormatPng,
+                                                 nullptr, &enc)) &&
+                    SUCCEEDED(enc->Initialize(stream.Get(),
+                                              WICBitmapEncoderNoCache)) &&
+                    SUCCEEDED(enc->CreateNewFrame(&frame, nullptr)) &&
+                    SUCCEEDED(frame->Initialize(nullptr)) &&
+                    SUCCEEDED(frame->SetSize(w, h))) {
+                    WICPixelFormatGUID fmt = GUID_WICPixelFormat32bppBGRA;
+                    frame->SetPixelFormat(&fmt);
+                    frame->WritePixels(h, w * 4, w * h * 4,
+                                       static_cast<BYTE*>(bits));
+                    frame->Commit();
+                    enc->Commit();
+                }
+                stream.Reset();
+                ClipMeta img_meta;
+                img_meta.id = test_id;
+                img_meta.kind = L"image";
+                img_meta.image_file = rel;
+                std::wstring ocr_text;
+                if (ExtractClipImageOcr(img_meta, &ocr_text)) {
+                    CHECK(ocr_text.find(L"PIME") != std::wstring::npos ||
+                          ocr_text.find(L"2026") != std::wstring::npos);
+                }
+                RemoveClipAssets(test_id);
+            }
+            SelectObject(mem_dc, old_font);
+            DeleteObject(font);
+            SelectObject(mem_dc, old_bmp);
+        }
+        if (dib) DeleteObject(dib);
+        if (mem_dc) DeleteDC(mem_dc);
+    }
+    if (SUCCEEDED(com)) CoUninitialize();
 }
 
 }  // namespace
@@ -424,6 +760,7 @@ int wmain(int argc, wchar_t** argv) {
     RunCase("WinUtilAndStoreKey", TestWinUtilAndStoreKey);
     RunCase("ChainFileAndManifest", TestChainFileAndManifest);
     RunCase("RimeDictRoundTrip", TestRimeDictRoundTrip);
+    RunCase("ClipboardIoAndOcr", TestClipboardIoAndOcr);
     RunCase("CoreEngineEndToEnd", TestCoreEngineEndToEnd);
 
     std::printf("\nTotal: %d passed, %d failed\n", g_passed, g_failed);

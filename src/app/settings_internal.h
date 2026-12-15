@@ -71,6 +71,7 @@ enum : int {
     kRestore = 79,
     kImportScheme = 80,
     kImportPlugin = 81,
+    kClipOpenDir = 82,
     kMenuItem = 100,
     kDictRow = 200,
     kPlugCard = 3000,
@@ -133,6 +134,7 @@ struct Layout {
     Box preset[8];
     int preset_count = 0;
     Box restore;
+    Box clip_open_dir;
     Box clip_export;
     Box clip_import;
     Box clip_clear;
@@ -238,6 +240,8 @@ struct AppState {
 
     std::wstring clip_status;
     bool clip_status_ok = true;
+    uint32_t clip_cache_files = 0;
+    uint64_t clip_cache_bytes = 0;
 
     Layout layout;
 };
@@ -269,8 +273,9 @@ int HitTest(const AppState& s, float x, float y);
 void Draw(AppState& s);
 
 // settings_actions.cpp
+void RefreshClipboardCacheSummary(AppState& s);
+void OpenClipboardCacheDir(AppState& s, HWND window);
 void RunClipboardOp(AppState& s, HWND window, ClipboardOp op);
-void EnsureCatalog(AppState& s);
 void LoadEditorFromScheme(AppState& s, const std::wstring& id);
 void LoadPluginsEditor(AppState& s);
 void SelectPreset(AppState& s, HWND window, int index);

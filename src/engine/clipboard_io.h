@@ -1,11 +1,10 @@
 // Host side of the clipboard history feature.
 //
-// The engine process owns the platform clipboard: it reads every format the
-// policy enables, stores the bytes it captured under %LOCALAPPDATA%\PIME\
-// clipboard, and writes an entry back when the user picks it. The chain's
-// clipboard plugin owns the ordered history, filtering and classification; the
-// wire between the two is a flat `k=v&k=v` record (percent-encoded), carried
-// through the existing pime_core clipboard text payload.
+// The engine process owns the platform clipboard: it snapshots enabled formats
+// immediately, materializes byte assets and offline OCR off the UI thread under
+// %LOCALAPPDATA%\PIME\clipboard, and writes an entry back when picked. The
+// chain's clipboard plugin owns ordered history, search and classification;
+// the wire between the two is a flat `k=v&k=v` record (percent-encoded).
 #pragma once
 
 #include <windows.h>
@@ -31,12 +30,13 @@ struct ClipMeta {
     std::wstring files_file;  // payloads/<id>.files (newline-joined paths)
     std::wstring image_file;  // images/<id>.png
     std::wstring thumb_file;  // thumbs/<id>.png
-    std::wstring color;       // #RRGGBB(AA) for a color entry
+    std::wstring color;       // #RRGGBB or #AARRGGBB for a color entry
     std::wstring app;         // source application display name
     std::wstring app_path;    // source executable path
     std::wstring note;        // user note / search alias
     std::wstring url;         // URL when sub == url
     std::wstring url_title;   // fetched page title
+    std::wstring ocr;         // extracted image text (offline Windows OCR)
     std::vector<std::wstring> files;
     uint32_t img_w = 0;
     uint32_t img_h = 0;
@@ -59,6 +59,8 @@ std::string ClipEscape(const std::wstring& text);
 std::wstring ClipUnescape(const std::string& text);
 ClipFields ClipFieldsFrom(const ClipMeta& meta);
 ClipMeta ClipMetaFrom(const ClipFields& fields);
+// Parses optional `tc=c0,c1,c2,c3,c4,c5` tab counts from a candidate record.
+bool ParseClipTabCounts(const ClipFields& fields, int out_counts[6]);
 
 struct CaptureOptions {
     bool capture_text = true;
@@ -68,9 +70,29 @@ struct CaptureOptions {
     uint32_t inline_chars = 2048;
 };
 
-// Reads the platform clipboard. Returns false when the clipboard is empty, is
-// marked private, is a cut, or the enabled capture types do not match. Asset
-// files are written under ClipboardDir.
+// Raw in-memory clipboard snapshot taken quickly while holding OpenClipboard,
+// then materialized on a background worker thread without blocking UI/hooks.
+struct ClipboardSnapshot {
+    DWORD sequence = 0;
+    uint64_t time_ms = 0;
+    std::wstring kind;
+    std::wstring sub;
+    std::wstring text;
+    std::wstring app;
+    std::wstring app_path;
+    std::vector<std::wstring> files;
+    std::vector<uint8_t> html_bytes;
+    std::vector<uint8_t> rtf_bytes;
+    std::vector<uint8_t> image_bytes;
+};
+
+bool SnapshotClipboard(const CaptureOptions& options, ClipboardSnapshot* out,
+                       std::wstring* reason);
+bool MaterializeClipboardSnapshot(ClipboardSnapshot&& snapshot,
+                                  const CaptureOptions& options,
+                                  ClipMeta* out, std::wstring* reason);
+
+// Convenience synchronous wrapper (Snapshot + Materialize).
 bool CaptureClipboard(const CaptureOptions& options, ClipMeta* out,
                       std::wstring* reason);
 // Builds a files entry from paths (drag/drop import). Writes assets like a
@@ -82,11 +104,9 @@ bool CaptureFileList(const std::vector<std::wstring>& paths,
 std::wstring ClipboardDir();
 std::wstring ClipboardAssetPath(const std::wstring& relative);
 bool ClipboardAssetExists(const std::wstring& relative);
-// Resolves a relative asset name from a meta record to an absolute path.
 bool ResolveClipAsset(const std::wstring& relative, std::wstring* absolute);
 
-// Writes an asset relative to ClipboardDir (UTF-8 bytes) and records the entry
-// in the asset index. Returns the relative name.
+// Writes an asset relative to ClipboardDir and records the path.
 bool WriteClipAsset(const std::wstring& subdir, const std::wstring& name,
                     const std::vector<uint8_t>& bytes,
                     std::wstring* relative);
@@ -108,19 +128,23 @@ void ForgetAsset(const std::wstring& id);
 void RemoveClipAssets(const std::wstring& id);
 // Drops unpinned assets past retention and past max_items (newest kept).
 void CollectClipAssets(uint32_t max_items, uint32_t retention_days);
+void ClipboardCacheStats(uint32_t* entry_count, uint64_t* total_bytes);
 
-// Writes an entry back to the platform clipboard. copy keeps it available;
-// paste additionally sends Ctrl+V; plain_text drops rich payloads.
+// Writes an entry back to the platform clipboard; plain_text drops rich formats.
 bool WriteClipboardEntry(const ClipMeta& meta, bool plain_text);
+bool WriteClipboardPlainText(const std::wstring& text);
+// Synthesizes modifier-safe Ctrl+V (releases held Shift/Alt/Win first so
+// Shift+Paste never turns into Ctrl+Shift+V or re-triggers Ctrl+Alt+V).
 bool SendPasteKey();
 bool OpenClipUrl(const ClipMeta& meta);
 bool RevealClipInExplorer(const ClipMeta& meta);
-// Saves the entry's PNG through a Save As dialog. Returns false on cancel.
 bool SaveClipImage(HWND owner, const ClipMeta& meta);
 
-// Reads the plain text payload (text_file) of an externalized entry.
+// Offline Windows 10/11 OCR text extraction for an image entry (cached on disk).
+bool ExtractClipImageOcr(const ClipMeta& meta, std::wstring* out_text);
+
+// Reads the plain text payload (inline or text_file) of an entry.
 bool ReadClipText(const ClipMeta& meta, std::wstring* text);
-// Reads payloads/<id>.files.
 bool ReadClipFilePaths(const ClipMeta& meta, std::vector<std::wstring>* paths);
 bool ReadClipPayload(const std::wstring& relative, std::vector<uint8_t>* bytes);
 
@@ -128,10 +152,10 @@ bool ReadClipPayload(const std::wstring& relative, std::vector<uint8_t>* bytes);
 void InitClipboardFormats();
 bool ClipboardWriteIsOurs();
 
-// Classification shared with the panel: colour extraction for the swatch.
+// Classification shared with the panel: colour extraction (#RRGGBB / #AARRGGBB).
 bool ParseColorText(const std::wstring& text, std::wstring* hex);
 
-// Builds a preview (whitespace collapsed, UTF-8 safe truncation by chars).
+// Builds a preview (whitespace collapsed, UTF-16 safe truncation by chars).
 std::wstring ClipPreview(const std::wstring& text, uint32_t chars);
 
 // Background URL title fetch. Returns an empty string on failure/refusal.
@@ -142,9 +166,14 @@ enum class ClipTransform {
     JsonMinify,
     UntrackUrl,
     MergePdfLines,
+    CleanWhitespace,
+    ToUpper,
+    ToLower,
+    Base64Encode,
+    Base64Decode,
+    UrlEncode,
+    UrlDecode,
 };
-// Applies one of the built-in text clean-ups. Returns the input unchanged when
-// the transform does not apply (e.g. tracking-free URL, single-line text).
 std::wstring TransformClipText(const std::wstring& text, ClipTransform kind);
 
 // App identity of the current foreground window (source of a copy).

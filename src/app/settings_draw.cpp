@@ -393,6 +393,27 @@ std::wstring SettingLabel(const std::string& key) {
         {"wav_file", L"WAV 文件"},
         {"custom_model", L"自定义模型"},
         {"disabled", L"停用列表"},
+        {"paused", L"暂停记录"},
+        {"capture_text", L"记录文本与富文本"},
+        {"capture_images", L"记录图片与截图"},
+        {"ocr_images", L"识别图片文字（OCR）"},
+        {"capture_files", L"记录文件与文件夹"},
+        {"max_image_mb", L"单张图片上限（MB）"},
+        {"retention_days", L"保留天数"},
+        {"inline_chars", L"内联文本上限"},
+        {"secret_mode", L"敏感凭据"},
+        {"excluded_apps", L"排除应用"},
+        {"source_app", L"显示来源应用"},
+        {"move_to_top", L"复用后置顶"},
+        {"click_behavior", L"条目点击"},
+        {"density", L"列表密度"},
+        {"tabs_images", L"图片页签"},
+        {"tabs_links", L"链接页签"},
+        {"tabs_files", L"文件页签"},
+        {"tabs_pinned", L"收藏页签"},
+        {"hotkey", L"呼出快捷键"},
+        {"fetch_url_titles", L"获取链接标题"},
+        {"double_copy", L"连续复制手势"},
     };
     for (const auto& entry : kLabels) {
         if (key == entry.key) return entry.label;
@@ -507,9 +528,15 @@ void BuildLayout(AppState& s) {
         } else {
             l.general_view = Box{x0 + 8.f, 104.f, x1 - 8.f, 422.f};
             const float left = x0 + 20.f;
-            l.clip_export = Box{left, 458.f, left + 180.f, 494.f};
-            l.clip_import = Box{left + 192.f, 458.f, left + 372.f, 494.f};
-            l.clip_clear = Box{left + 384.f, 458.f, left + 564.f, 494.f};
+            const float gap = 10.f;
+            const float btn_w = (x1 - 20.f - left - gap * 3.f) / 4.f;
+            l.clip_open_dir = Box{left, 458.f, left + btn_w, 494.f};
+            l.clip_export =
+                Box{left + (btn_w + gap), 458.f, left + btn_w * 2.f + gap, 494.f};
+            l.clip_import = Box{left + (btn_w + gap) * 2.f, 458.f,
+                                left + btn_w * 3.f + gap * 2.f, 494.f};
+            l.clip_clear = Box{left + (btn_w + gap) * 3.f, 458.f,
+                               left + btn_w * 4.f + gap * 3.f, 494.f};
         }
 
         // Collect the settings the plugins declare for this page, then order
@@ -760,6 +787,7 @@ int HitTest(const AppState& s, float x, float y) {
                 return row.control.Contains(x, y) ? row.id : kNone;
             }
         }
+        if (s.layout.clip_open_dir.Contains(x, y)) return kClipOpenDir;
         if (s.layout.clip_export.Contains(x, y)) return kClipExport;
         if (s.layout.clip_import.Contains(x, y)) return kClipImport;
         if (s.layout.clip_clear.Contains(x, y)) return kClipClear;
@@ -1339,17 +1367,30 @@ void DrawClipboardPage(AppState& s) {
 
     const Box card2{x0, 442.f, x1, 570.f};
     DrawCard(s, card2);
+    DrawButton(s, s.layout.clip_open_dir, L"打开缓存目录", kClipOpenDir,
+               ButtonKind::Secondary);
     DrawButton(s, s.layout.clip_export, L"导出备份…", kClipExport,
                ButtonKind::Secondary);
     DrawButton(s, s.layout.clip_import, L"导入备份…", kClipImport,
                ButtonKind::Secondary);
     DrawButton(s, s.layout.clip_clear, L"清空全部…", kClipClear,
                ButtonKind::Danger);
-    DrawText(s, s.f_desc.Get(),
-             L"备份包含 history.json 与 payloads/、images/、thumbs/ 缓存；"
-             L"恢复到另一台机器时路径保持不变。",
-             Box{card2.l + 20.f, 504.f, card2.r - 20.f, 534.f},
-             p.secondary);
+    std::wstring size_str;
+    if (s.clip_cache_bytes < 1024) {
+        size_str = std::to_wstring(s.clip_cache_bytes) + L" B";
+    } else if (s.clip_cache_bytes < 1024 * 1024) {
+        size_str = std::to_wstring(s.clip_cache_bytes / 1024) + L" KB";
+    } else {
+        const uint64_t tenths = (s.clip_cache_bytes * 10) / (1024 * 1024);
+        size_str = std::to_wstring(tenths / 10) + L"." +
+                   std::to_wstring(tenths % 10) + L" MB";
+    }
+    const std::wstring summary =
+        L"本地缓存：" + std::to_wstring(s.clip_cache_files) + L" 个文件（" +
+        size_str +
+        L"） · 备份包含 history.json 与 payloads/、images/、thumbs/ 资产。";
+    DrawText(s, s.f_desc.Get(), summary,
+             Box{card2.l + 20.f, 504.f, card2.r - 20.f, 534.f}, p.secondary);
     if (!s.clip_status.empty()) {
         DrawText(s, s.f_desc.Get(), s.clip_status,
                  Box{card2.l + 20.f, 534.f, card2.r - 20.f, 564.f},
