@@ -28,6 +28,7 @@ constexpr size_t kIpcHeaderSize = 32;
 // shell adds: another key was pressed while Shift was held, so Shift is part of
 // a combination rather than a tap.
 constexpr uint32_t kKeyFlagShiftUsed = 1u << 1;
+constexpr uint32_t kKeyFlagRightShift = 1u << 2;
 
 enum class MsgKind : uint32_t {
     Hello = 1,

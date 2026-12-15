@@ -14,10 +14,17 @@ endif()
 get_filename_component(name "${SOURCE}" NAME)
 set(dest "${DEST_DIR}/${name}")
 
-if(EXISTS "${dest}")
-    execute_process(COMMAND "${CMAKE_COMMAND}" -E rm -f "${dest}.old"
+# Clean up any unlocked .old* leftovers from earlier builds.
+file(GLOB stale_olds "${dest}.old*")
+foreach(old_file IN LISTS stale_olds)
+    execute_process(COMMAND "${CMAKE_COMMAND}" -E rm -f "${old_file}"
                     OUTPUT_QUIET ERROR_QUIET)
-    execute_process(COMMAND "${CMAKE_COMMAND}" -E rename "${dest}" "${dest}.old"
+endforeach()
+
+if(EXISTS "${dest}")
+    string(RANDOM LENGTH 6 ALPHABET "0123456789abcdef" tag)
+    set(old_dest "${dest}.old.${tag}")
+    execute_process(COMMAND "${CMAKE_COMMAND}" -E rename "${dest}" "${old_dest}"
                     RESULT_VARIABLE renamed
                     OUTPUT_QUIET ERROR_QUIET)
     if(NOT renamed EQUAL 0)
@@ -30,11 +37,13 @@ execute_process(COMMAND "${CMAKE_COMMAND}" -E copy_if_different
                 RESULT_VARIABLE copied
                 OUTPUT_QUIET ERROR_QUIET)
 if(copied EQUAL 0)
-    execute_process(COMMAND "${CMAKE_COMMAND}" -E rm -f "${dest}.old"
-                    OUTPUT_QUIET ERROR_QUIET)
+    if(DEFINED old_dest)
+        execute_process(COMMAND "${CMAKE_COMMAND}" -E rm -f "${old_dest}"
+                        OUTPUT_QUIET ERROR_QUIET)
+    endif()
 else()
-    if(EXISTS "${dest}.old" AND NOT EXISTS "${dest}")
-        execute_process(COMMAND "${CMAKE_COMMAND}" -E rename "${dest}.old"
+    if(DEFINED old_dest AND EXISTS "${old_dest}" AND NOT EXISTS "${dest}")
+        execute_process(COMMAND "${CMAKE_COMMAND}" -E rename "${old_dest}"
                                 "${dest}"
                         OUTPUT_QUIET ERROR_QUIET)
     endif()

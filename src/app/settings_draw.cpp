@@ -498,10 +498,19 @@ void BuildLayout(AppState& s) {
                   h - 18.f};
     l.apply = Box{x1 - 130.f, h - 52.f, x1, h - 18.f};
 
-    if (s.page == Page::General) {
+    if (s.page == Page::General || s.page == Page::Clipboard) {
+        const bool is_clip_page = s.page == Page::Clipboard;
         const float row_right = x1 - 20.f;
-        l.chain = Box{row_right - 240.f, 120.f, row_right, 156.f};
-        l.general_view = Box{x0 + 8.f, 192.f, x1 - 8.f, 424.f};
+        if (!is_clip_page) {
+            l.chain = Box{row_right - 240.f, 120.f, row_right, 156.f};
+            l.general_view = Box{x0 + 8.f, 192.f, x1 - 8.f, 424.f};
+        } else {
+            l.general_view = Box{x0 + 8.f, 104.f, x1 - 8.f, 422.f};
+            const float left = x0 + 20.f;
+            l.clip_export = Box{left, 458.f, left + 180.f, 494.f};
+            l.clip_import = Box{left + 192.f, 458.f, left + 372.f, 494.f};
+            l.clip_clear = Box{left + 384.f, 458.f, left + 564.f, 494.f};
+        }
 
         // Collect the settings the plugins declare for this page, then order
         // them by their declared `order` (chain order breaks ties).
@@ -514,6 +523,8 @@ void BuildLayout(AppState& s) {
         for (int i = 0; i < static_cast<int>(s.edit_plugins.size()); ++i) {
             const EditPlugin& entry = s.edit_plugins[i];
             if (!entry.enabled || entry.meta < 0) continue;
+            const bool is_clip_plugin = entry.plugin.id == "pime-clipboard";
+            if (is_clip_page != is_clip_plugin) continue;
             const PluginMeta& meta = s.catalog[entry.meta];
             for (int j = 0; j < static_cast<int>(meta.settings.size()); ++j) {
                 const PluginSettingSpec& spec = meta.settings[j];
@@ -571,11 +582,6 @@ void BuildLayout(AppState& s) {
             BuildLayout(s);  // re-run once with the clamped offset
             return;
         }
-    } else if (s.page == Page::Clipboard) {
-        const float left = x0 + 20.f;
-        l.clip_export = Box{left, 170.f, left + 200.f, 206.f};
-        l.clip_import = Box{left + 210.f, 170.f, left + 410.f, 206.f};
-        l.clip_clear = Box{left, 282.f, left + 200.f, 318.f};
     } else if (s.page == Page::Appearance) {
         const float card_top = 96.f;
         const float left = x0 + 20.f;
@@ -660,9 +666,13 @@ void BuildLayout(AppState& s) {
                             static_cast<int>(spec.values.size());
                         control.box = Box{right - 300.f, control_top + 2.f,
                                           right - 16.f, control_top + 28.f};
+                    } else if (spec.type == "string" || spec.type == "secret") {
+                        control.kind = PlugControl::Kind::String;
+                        control.box = Box{right - 300.f, control_top + 2.f,
+                                          right - 16.f, control_top + 28.f};
                     } else {
                         control_top += 30.f;
-                        continue;  // strings have no editor
+                        continue;
                     }
                     row.controls.push_back(control);
                     control_top += 30.f;
@@ -744,6 +754,12 @@ int HitTest(const AppState& s, float x, float y) {
             }
         }
     } else if (s.page == Page::Clipboard) {
+        if (s.layout.general_view.Contains(x, y)) {
+            for (const GeneralRow& row : s.layout.general_rows) {
+                if (!row.box.Contains(x, y)) continue;
+                return row.control.Contains(x, y) ? row.id : kNone;
+            }
+        }
         if (s.layout.clip_export.Contains(x, y)) return kClipExport;
         if (s.layout.clip_import.Contains(x, y)) return kClipImport;
         if (s.layout.clip_clear.Contains(x, y)) return kClipClear;
@@ -1095,12 +1111,12 @@ void DrawGeneralPage(AppState& s) {
         const wchar_t* description;
     };
     const Shortcut shortcuts[] = {
-        {L"Shift", L"轻按切换中英文"},
-        {L"Space", L"选择第一个候选"},
-        {L"数字键", L"选择对应候选"},
-        {L"↑ ↓ / PgUp PgDn", L"翻页"},
-        {L"v + 数字", L"符号与算式输入"},
-        {L"Esc", L"取消当前输入"},
+        {L"Shift / Ctrl+Space", L"切换中英文模式"},
+        {L"Space / 数字键", L"空格或 1–9 选词上屏"},
+        {L"← → / Home End", L"拼音串内移动光标"},
+        {L"↑ ↓", L"上下移动候选高亮"},
+        {L"- = / PgUp PgDn", L"候选前后翻页"},
+        {L"Enter / Esc", L"按设置回车处理 / 取消输入"},
     };
     const float column = (card3.W() - 40.f) / 2.f;
     for (int i = 0; i < 6; ++i) {
@@ -1236,21 +1252,92 @@ void DrawClipboardPage(AppState& s) {
     const Palette p = Pal(s.system_dark);
     const float x0 = kSidebar + kMargin;
     const float x1 = s.width - kMargin;
+    const float row_right = x1 - 20.f;
 
-    const Box card1{x0, 96.f, x1, 156.f};
+    const Box card1{x0, 96.f, x1, 430.f};
     DrawCard(s, card1);
-    DrawText(s, s.f_section.Get(), L"剪贴板历史",
-             Box{card1.l + 20.f, card1.t + 12.f, card1.r - 20.f,
-                 card1.t + 34.f},
-             p.text);
-    DrawText(s, s.f_desc.Get(),
-             L"记录、保留策略、隐私与外观都在「常规」页由 pime-clipboard 声明；"
-             L"这里只管理备份与清理。",
-             Box{card1.l + 20.f, card1.t + 36.f, card1.r - 20.f,
-                 card1.t + 58.f},
-             p.secondary);
+    const Box& view = s.layout.general_view;
+    s.rt->PushAxisAlignedClip(
+        D2D1::RectF(view.l, view.t, view.r, view.b),
+        D2D1_ANTIALIAS_MODE_ALIASED);
+    for (const GeneralRow& row : s.layout.general_rows) {
+        const EditPlugin& entry = s.edit_plugins[row.plugin];
+        if (entry.meta < 0) continue;
+        const PluginMeta& meta = s.catalog[entry.meta];
+        if (row.spec >= static_cast<int>(meta.settings.size())) continue;
+        const PluginSettingSpec& spec = meta.settings[row.spec];
+        const ChainValue value = CurrentValue(entry, spec);
+        const Box& b = row.box;
+        if (Hover(s, b)) FillBox(s, b, 10.f, p.hover);
+        const std::wstring label =
+            spec.label.empty() ? SettingLabel(spec.key) : ToWide(spec.label);
+        DrawText(s, s.f_label.Get(), label,
+                 Box{b.l + 16.f, b.t + 6.f, row.control.l - 12.f, b.t + 28.f},
+                 p.text);
+        if (!spec.description.empty()) {
+            DrawTextEllipsis(
+                s, s.f_desc.Get(), ToWide(spec.description),
+                Box{b.l + 16.f, b.t + 28.f, row.control.l - 12.f, b.t + 48.f},
+                p.secondary);
+        }
+        if (row.kind == PlugControl::Kind::Bool) {
+            DrawMiniToggle(s, row.control, value.boolean);
+            FocusRing(s, row.control, row.id, row.control.H() / 2.f);
+        } else if (row.kind == PlugControl::Kind::Int) {
+            DrawSlider(s, row.control, spec, value);
+            DrawText(s, s.f_value.Get(), std::to_wstring(value.integer),
+                     Box{row.control.r + 8.f, row.control.t, row_right,
+                         row.control.b},
+                     p.text, DWRITE_TEXT_ALIGNMENT_TRAILING);
+            FocusRing(s, row.control, row.id, 6.f);
+        } else if (row.kind == PlugControl::Kind::String) {
+            FillBox(s, row.control, 8.f, p.track);
+            StrokeBox(s, row.control, 8.f, p.border, 1.f);
+            const std::wstring shown =
+                value.text.empty() ? L"未设置（点击编辑）" : ToWide(value.text);
+            DrawTextEllipsis(
+                s, s.f_desc.Get(), shown,
+                Box{row.control.l + 10.f, row.control.t,
+                    row.control.r - 10.f, row.control.b},
+                value.text.empty() ? p.secondary : p.text);
+            FocusRing(s, row.control, row.id, 8.f);
+        } else if (!spec.values.empty()) {
+            std::vector<std::wstring> wide;
+            std::vector<const wchar_t*> labels;
+            int selected = 0;
+            for (int i = 0; i < static_cast<int>(spec.values.size()); ++i) {
+                wide.push_back(EnumLabel(spec, static_cast<size_t>(i)));
+                if (spec.values[i] == value.text) selected = i;
+            }
+            for (const std::wstring& text : wide) labels.push_back(text.c_str());
+            DrawSegmented(s, row.control, labels.data(),
+                          static_cast<int>(labels.size()), selected, -1000);
+            FocusRing(s, row.control, row.id, 9.f);
+        }
+    }
+    s.rt->PopAxisAlignedClip();
+    if (s.layout.general_rows.empty()) {
+        DrawText(s, s.f_desc.Get(), L"当前方案包未启用 pime-clipboard 剪贴板插件。",
+                 Box{view.l + 16.f, view.t + 12.f, view.r - 16.f,
+                     view.t + 40.f},
+                 p.secondary);
+    }
+    if (s.layout.general_max_scroll > 0.f) {
+        const float track_top = view.t + 4.f;
+        const float track_h = view.H() - 8.f;
+        FillBox(s, Box{view.r - 6.f, track_top, view.r - 2.f,
+                       track_top + track_h},
+                2.f, p.track);
+        const float frac = view.H() / s.layout.general_content;
+        const float thumb_h = std::max(24.f, track_h * frac);
+        const float t = s.general_scroll / s.layout.general_max_scroll;
+        const float thumb_top = track_top + t * (track_h - thumb_h);
+        FillBox(s, Box{view.r - 6.f, thumb_top, view.r - 2.f,
+                       thumb_top + thumb_h},
+                2.f, p.secondary);
+    }
 
-    const Box card2{x0, 160.f, x1, 340.f};
+    const Box card2{x0, 442.f, x1, 570.f};
     DrawCard(s, card2);
     DrawButton(s, s.layout.clip_export, L"导出备份…", kClipExport,
                ButtonKind::Secondary);
@@ -1261,11 +1348,11 @@ void DrawClipboardPage(AppState& s) {
     DrawText(s, s.f_desc.Get(),
              L"备份包含 history.json 与 payloads/、images/、thumbs/ 缓存；"
              L"恢复到另一台机器时路径保持不变。",
-             Box{card2.l + 20.f, 226.f, card2.r - 20.f, 272.f},
+             Box{card2.l + 20.f, 504.f, card2.r - 20.f, 534.f},
              p.secondary);
     if (!s.clip_status.empty()) {
         DrawText(s, s.f_desc.Get(), s.clip_status,
-                 Box{card2.l + 20.f, 282.f, card2.r - 20.f, 330.f},
+                 Box{card2.l + 20.f, 534.f, card2.r - 20.f, 564.f},
                  s.clip_status_ok ? p.success : p.danger);
     }
 }

@@ -64,7 +64,7 @@ struct EngineConfig {
     std::string chain = "pinyin.cbor";
     // Reference count of two-character words in one row; the engine cuts the
     // visible page by length, so the actual candidate count varies.
-    uint32_t page_size = 9;
+    uint32_t page_size = 5;
     // Candidate ceiling handed to the chain (frame.context max_candidates).
     // While composing we only build/ship `prefetch_budget` candidates, which
     // makes each keystroke cheap regardless of how many the dictionary could
@@ -146,6 +146,12 @@ public:
     // Effective values of the active generation, owned by the plugins.
     uint32_t page_size() const;
     bool default_chinese() const;
+    bool remember_app_mode() const;
+    bool space_selects() const;
+    bool number_selects() const;
+    bool minus_equal_paging() const;
+    int mode_toggle_key() const;  // 0 both Shift, 1 LShift, 2 RShift, 3 none
+    int enter_action() const;     // 0 raw, 1 candidate, 2 clear
 
     // Reads one effective plugin setting from the active generation. The
     // clipboard host uses this for capture policy, retention and hotkeys.

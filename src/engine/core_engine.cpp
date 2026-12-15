@@ -172,8 +172,14 @@ struct CoreEngine::Impl {
     // edit from a no-op without rebuilding the generation.
     std::vector<uint8_t> active_chain_bytes;
     // Effective values owned by the plugins (read from the active generation).
-    uint32_t page_size = 9;
+    uint32_t page_size = 5;
     bool default_chinese = true;
+    bool remember_app_mode = true;
+    bool space_selects = true;
+    bool number_selects = true;
+    bool minus_equal_paging = true;
+    int mode_toggle_key = 0;
+    int enter_action = 0;
     SessionId next_session = 1;
     std::unordered_map<SessionId, std::unique_ptr<Session>> sessions;
     Session* active = nullptr;
@@ -337,6 +343,20 @@ struct CoreEngine::Impl {
     // page_size and default_mode are declared by the plugins, so the host asks
     // the active generation instead of keeping its own registry copies.
     void RefreshChainSettings() {
+        auto read_bool = [&](const char* owner, const char* key, bool fallback) {
+            pime_setting_value val{};
+            val.size = sizeof(val);
+            val.version = PIME_ABI_MAJOR;
+            int has = 0;
+            if (pime_core_setting_value_get(
+                    core, owner, static_cast<uint32_t>(std::strlen(owner)),
+                    key, static_cast<uint32_t>(std::strlen(key)), &val,
+                    &has) == PIME_OK &&
+                has && val.type == PIME_SETTING_BOOL) {
+                return val.boolean != 0;
+            }
+            return fallback;
+        };
         const char* format = "pime-candidates-format";
         const char* page_key = "page_size";
         uint64_t value = 0;
@@ -347,11 +367,24 @@ struct CoreEngine::Impl {
                 &found) == PIME_OK &&
             found && value > 0 && value <= 64) {
             page_size = static_cast<uint32_t>(value);
+        } else {
+            page_size = 5;
+        }
+        char text[32] = {};
+        uint32_t len = 0;
+        found = 0;
+        enter_action = 0;
+        if (pime_core_setting_text(
+                core, format, static_cast<uint32_t>(std::strlen(format)),
+                "enter_action", 12, text, sizeof(text), &len, &found) ==
+                PIME_OK &&
+            found) {
+            const std::string v(text, len);
+            if (v == "candidate") enter_action = 1;
+            else if (v == "clear") enter_action = 2;
         }
         const char* mode = "pime-app-mode";
         const char* mode_key = "default_mode";
-        char text[16] = {};
-        uint32_t len = 0;
         found = 0;
         if (pime_core_setting_text(
                 core, mode, static_cast<uint32_t>(std::strlen(mode)), mode_key,
@@ -359,6 +392,26 @@ struct CoreEngine::Impl {
                 sizeof(text), &len, &found) == PIME_OK &&
             found) {
             default_chinese = !(len == 2 && text[0] == 'e' && text[1] == 'n');
+        } else {
+            default_chinese = true;
+        }
+        remember_app_mode = read_bool(mode, "remember", true);
+
+        const char* keymap = "pime-keymap-default";
+        space_selects = read_bool(keymap, "space_selects_candidate", true);
+        number_selects = read_bool(keymap, "number_selects_candidate", true);
+        minus_equal_paging = read_bool(keymap, "minus_equal_paging", true);
+        mode_toggle_key = 0;
+        found = 0;
+        if (pime_core_setting_text(
+                core, keymap, static_cast<uint32_t>(std::strlen(keymap)),
+                "mode_toggle_key", 15, text, sizeof(text), &len, &found) ==
+                PIME_OK &&
+            found) {
+            const std::string v(text, len);
+            if (v == "left_shift") mode_toggle_key = 1;
+            else if (v == "right_shift") mode_toggle_key = 2;
+            else if (v == "none") mode_toggle_key = 3;
         }
     }
 
@@ -751,7 +804,10 @@ KeyResult CoreEngine::Key(SessionId id, const KeyEvent& event,
                                        &hint_after);
         }
         if (event.keycode == VK_UP || event.keycode == VK_DOWN ||
-            event.keycode == VK_PRIOR || event.keycode == VK_NEXT) {
+            event.keycode == VK_PRIOR || event.keycode == VK_NEXT ||
+            ((event.modifiers & 1) == 0 &&
+             (event.keycode == VK_OEM_MINUS || event.keycode == VK_OEM_PLUS ||
+              event.keycode == VK_SUBTRACT || event.keycode == VK_ADD))) {
             session->browsing = true;
         } else if (event.keycode == VK_BACK ||
                    event.keycode == VK_DELETE ||
@@ -1055,11 +1111,35 @@ void CoreEngine::ReloadActiveChain() {
 }
 
 uint32_t CoreEngine::page_size() const {
-    return impl_ ? impl_->page_size : 6;
+    return impl_ ? impl_->page_size : 5;
 }
 
 bool CoreEngine::default_chinese() const {
     return impl_ ? impl_->default_chinese : true;
+}
+
+bool CoreEngine::remember_app_mode() const {
+    return impl_ ? impl_->remember_app_mode : true;
+}
+
+bool CoreEngine::space_selects() const {
+    return impl_ ? impl_->space_selects : true;
+}
+
+bool CoreEngine::number_selects() const {
+    return impl_ ? impl_->number_selects : true;
+}
+
+bool CoreEngine::minus_equal_paging() const {
+    return impl_ ? impl_->minus_equal_paging : true;
+}
+
+int CoreEngine::mode_toggle_key() const {
+    return impl_ ? impl_->mode_toggle_key : 0;
+}
+
+int CoreEngine::enter_action() const {
+    return impl_ ? impl_->enter_action : 0;
 }
 
 bool CoreEngine::SettingUint(const std::string& owner, const std::string& key,

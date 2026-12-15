@@ -35,6 +35,9 @@ void ActivateById(AppState& s, HWND window, int id) {
         case kNavPlugins:
         case kNavDictionary:
         case kNavAbout:
+            if (s.page != static_cast<Page>(id - kNavGeneral)) {
+                s.general_scroll = 0.f;
+            }
             s.page = static_cast<Page>(id - kNavGeneral);
             s.menu = Menu::None;
             s.focus = kNone;
@@ -42,7 +45,8 @@ void ActivateById(AppState& s, HWND window, int id) {
                 LoadDict(s, window);
                 return;
             }
-            if ((s.page == Page::Plugins || s.page == Page::General) &&
+            if ((s.page == Page::Plugins || s.page == Page::General ||
+                 s.page == Page::Clipboard) &&
                 !s.plugins_loaded) {
                 LoadPluginsEditor(s);
             }
@@ -109,7 +113,7 @@ void ActivateById(AppState& s, HWND window, int id) {
             ApplySettings(s, window);
             return;
         case kClose:
-            DestroyWindow(window);
+            SendMessageW(window, WM_CLOSE, 0, 0);
             return;
         case kInstall:
             s.status = L"已请求安装，请在弹出的窗口中确认。";
@@ -185,7 +189,8 @@ void Click(AppState& s, HWND window, float x, float y) {
         Invalidate(s, window);
         return;
     }
-    if (s.page == Page::General && hit >= kPlugSetting) {
+    if ((s.page == Page::General || s.page == Page::Clipboard) &&
+        hit >= kPlugSetting) {
         const int plugin = (hit - kPlugSetting) / 32;
         const int spec_index = (hit - kPlugSetting) % 32;
         if (plugin < static_cast<int>(s.edit_plugins.size()) &&
@@ -251,13 +256,37 @@ void Click(AppState& s, HWND window, float x, float y) {
             if (plugin < static_cast<int>(s.edit_plugins.size()) &&
                 s.edit_plugins[plugin].meta >= 0) {
                 const PluginMeta& meta = s.catalog[s.edit_plugins[plugin].meta];
-                if (spec < static_cast<int>(meta.settings.size()) &&
-                    meta.settings[spec].type == "int") {
-                    DragPluginSetting(s, hit, x);
-                    s.plugin_drag = hit;
-                    SetCapture(window);
-                } else {
-                    StepPluginSetting(s, hit, 1);
+                if (spec < static_cast<int>(meta.settings.size())) {
+                    const PluginSettingSpec& pspec = meta.settings[spec];
+                    if (pspec.type == "int") {
+                        DragPluginSetting(s, hit, x);
+                        s.plugin_drag = hit;
+                        SetCapture(window);
+                    } else if (pspec.type == "string" ||
+                               pspec.type == "secret") {
+                        EditPluginString(s, plugin, spec, window);
+                    } else if (pspec.type == "enum" && !pspec.values.empty()) {
+                        for (const PlugRow& row : s.layout.plug_rows) {
+                            if (row.plugin != plugin) continue;
+                            for (const PlugControl& ctrl : row.controls) {
+                                if (ctrl.spec != spec || ctrl.segments <= 0)
+                                    continue;
+                                const float inner =
+                                    std::max(1.f, ctrl.box.W() - 6.f);
+                                const int seg = std::clamp(
+                                    static_cast<int>((x - ctrl.box.l - 3.f) /
+                                                     inner * ctrl.segments),
+                                    0, ctrl.segments - 1);
+                                ChainValue val;
+                                val.kind = ChainValue::Kind::Text;
+                                val.text = pspec.values[seg];
+                                SetPluginSetting(s, plugin, spec, val);
+                                break;
+                            }
+                        }
+                    } else {
+                        StepPluginSetting(s, hit, 1);
+                    }
                 }
             }
             s.focus = hit;
@@ -288,6 +317,9 @@ std::vector<int> FocusOrder(const AppState& s) {
         order.push_back(kSizeMid);
         order.push_back(kSizeLarge);
     } else if (s.page == Page::Clipboard) {
+        for (const GeneralRow& row : s.layout.general_rows) {
+            order.push_back(row.id);
+        }
         order.push_back(kClipExport);
         order.push_back(kClipImport);
         order.push_back(kClipClear);
@@ -506,7 +538,7 @@ LRESULT CALLBACK WndProc(HWND window, UINT message, WPARAM wparam,
         }
         case WM_MOUSEWHEEL: {
             if (!s) break;
-            if (s->page == Page::General) {
+            if (s->page == Page::General || s->page == Page::Clipboard) {
                 POINT point{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
                 ScreenToClient(window, &point);
                 const float px = point.x * 96.f / static_cast<float>(s->dpi);
@@ -592,7 +624,8 @@ LRESULT CALLBACK WndProc(HWND window, UINT message, WPARAM wparam,
                 InvalidateRect(window, nullptr, FALSE);
                 return 0;
             }
-            if ((s->page == Page::Plugins || s->page == Page::General) &&
+            if ((s->page == Page::Plugins || s->page == Page::General ||
+                 s->page == Page::Clipboard) &&
                 (wparam == VK_LEFT || wparam == VK_RIGHT) &&
                 s->focus >= kPlugSetting) {
                 StepPluginSetting(*s, s->focus,
@@ -644,6 +677,19 @@ LRESULT CALLBACK WndProc(HWND window, UINT message, WPARAM wparam,
             return 0;
         case WM_ERASEBKGND:
             return 1;
+        case WM_CLOSE:
+            if (s && Dirty(*s)) {
+                const int ans = MessageBoxW(
+                    window, L"当前设置尚未保存，是否在关闭前保存并应用？",
+                    L"未保存的更改", MB_ICONQUESTION | MB_YESNOCANCEL);
+                if (ans == IDCANCEL) return 0;
+                if (ans == IDYES) {
+                    ApplySettings(*s, window);
+                    if (Dirty(*s)) return 0;
+                }
+            }
+            DestroyWindow(window);
+            return 0;
         case WM_DESTROY:
             PostQuitMessage(0);
             return 0;

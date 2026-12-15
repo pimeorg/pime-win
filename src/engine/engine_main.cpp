@@ -92,24 +92,24 @@ bool DarkFor(uint32_t theme) {
 
 // The host used to compute the page itself; the engine does now, from the same
 // keys, because only it renders the page arrows.
-uint32_t PageAfter(uint32_t page, uint32_t vkey, bool vertical) {
+uint32_t PageAfter(uint32_t page, uint32_t vkey, bool minus_equal,
+                   bool shifted) {
     switch (vkey) {
         case VK_PRIOR:
-        case VK_OEM_MINUS:
-        case VK_SUBTRACT:
             return page > 0 ? page - 1 : 0;
         case VK_NEXT:
+            return page + 1;
+        case VK_OEM_MINUS:
+        case VK_SUBTRACT:
+            return (!shifted && minus_equal) ? (page > 0 ? page - 1 : 0) : 0;
         case VK_OEM_PLUS:
         case VK_ADD:
-            return page + 1;
-        case VK_UP:
-            return vertical ? page : (page > 0 ? page - 1 : 0);
-        case VK_DOWN:
-            return vertical ? page : page + 1;
+            return (!shifted && minus_equal) ? page + 1 : 0;
         case VK_LEFT:
-            return vertical ? (page > 0 ? page - 1 : 0) : page;
         case VK_RIGHT:
-            return vertical ? page + 1 : page;
+        case VK_HOME:
+        case VK_END:
+            return page;
         default:
             return 0;
     }
@@ -168,11 +168,11 @@ void SlicePage(SessionUi& ui) {
         ui.page = 0;
         return;
     }
-    constexpr uint32_t kMinCandidates = 4;
-    const uint32_t reference = ui.page_size ? ui.page_size : 9;
-    const uint32_t row_cells = reference * 4u;
-    const uint32_t cap =
-        reference < kMinCandidates ? kMinCandidates : reference;
+    const uint32_t reference = ui.page_size ? ui.page_size : 5;
+    const uint32_t min_cands = reference < 3u ? reference : 3u;
+    const uint32_t row_cells =
+        reference * 8u > 56u ? reference * 8u : 56u;
+    const uint32_t cap = reference;
     uint32_t start = 0;
     uint32_t page = 0;
     for (;;) {
@@ -181,7 +181,7 @@ void SlicePage(SessionUi& ui) {
         while (start + count < total && count < cap) {
             const uint32_t width =
                 DisplayCells(ui.all_items[start + count].text);
-            if (!ui.vertical && count >= kMinCandidates &&
+            if (!ui.vertical && count >= min_cands &&
                 cells + width > row_cells) {
                 break;
             }
@@ -293,6 +293,7 @@ InputState CurrentInputState(const SessionUi& ui) {
         // Idle Chinese: start a preedit or convert a mark. Space, digits and
         // Enter would only be handed back unchanged, so they stay with the app.
         state.claim = kKeyClassLetter | kKeyClassPrintable;
+        if (ui.candidates_up) state.claim |= kKeyClassEscape;
     }
     return state;
 }
@@ -601,7 +602,9 @@ std::vector<UiCommand> ChangeMode(SessionId session, bool chinese,
         }
         ui.chinese = chinese;
         if (badge_caret) ui.caret = *badge_caret;
-        SaveAppMode(ToWide(ui.app), chinese);
+        if (CoreEngine::Instance().remember_app_mode()) {
+            SaveAppMode(ToWide(ui.app), chinese);
+        }
     }
     if (!chinese) CoreEngine::Instance().Reset(session);
     PushModeChanged(session, chinese);
@@ -639,7 +642,7 @@ struct EngineUi final : CandidateWindow::Delegate {
             std::lock_guard<std::mutex> lock(g_state_mutex);
             SessionUi& ui = g_ui[session];
             ui.page = PageAfter(ui.page, direction < 0 ? VK_PRIOR : VK_NEXT,
-                                ui.vertical);
+                                true, false);
         }
         KeyEvent event;
         event.keycode = direction < 0 ? VK_PRIOR : VK_NEXT;
@@ -917,6 +920,56 @@ void DrainSessions() {
     }
 }
 
+void SyncCopyHook() {
+    const ClipboardPolicy policy = CurrentPolicy();
+    const bool want = policy.enabled && policy.double_copy == "pin";
+    if (want && !g_copy_hook) {
+        g_copy_hook = SetWindowsHookExW(WH_KEYBOARD_LL, CopyChordProc,
+                                        GetModuleHandleW(nullptr), 0);
+        if (!g_copy_hook) {
+            WriteLog(LogLevel::Warn, "engine",
+                     "double-copy hook failed err=" +
+                         std::to_string(GetLastError()));
+        }
+    } else if (!want && g_copy_hook) {
+        UnhookWindowsHookEx(g_copy_hook);
+        g_copy_hook = nullptr;
+    }
+}
+
+void ReloadAllEngineSettings() {
+    const Settings settings = LoadSettings();
+    const std::string active_chain = ToUtf8(settings.chain);
+    if (!active_chain.empty()) {
+        CoreEngine::Instance().SwitchChain(active_chain);
+    }
+    CoreEngine::Instance().ReloadActiveChain();
+    RefreshClipboardPolicy();
+    {
+        const ClipboardPolicy policy = CurrentPolicy();
+        CollectClipAssets(policy.max_items, policy.retention_days);
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        g_settings = settings;
+        const uint32_t page_size = CoreEngine::Instance().page_size();
+        for (auto& entry : g_ui) {
+            entry.second.page_size = page_size;
+            entry.second.vertical = settings.candidate_vertical != 0;
+            if (entry.second.candidates_up) SlicePage(entry.second);
+        }
+    }
+    PostUi([vertical = settings.candidate_vertical != 0,
+            font = settings.candidate_font] {
+        ApplyClipboardHotkey();
+        SyncCopyHook();
+        g_window.SetDark(DarkFor(CurrentSettings().theme));
+        g_window.SetStyle(vertical, font);
+        g_window.SetClipboardStyle(PanelStyle());
+        if (g_shown) Render(g_shown);
+    });
+}
+
 LRESULT CALLBACK WakeProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     if (msg == kEngineWakeMessage) {
         DrainSessions();
@@ -924,6 +977,10 @@ LRESULT CALLBACK WakeProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     }
     if (msg == kEngineUiMessage) {
         DrainUi();
+        return 0;
+    }
+    if (msg == ConfigChangedMessage() && msg != 0) {
+        ReloadAllEngineSettings();
         return 0;
     }
     if (msg == WM_HOTKEY && static_cast<int>(wparam) == kClipboardHotkeyId) {
@@ -973,8 +1030,11 @@ void HandleMessage(Client* client, const Message& request) {
             }
             const SessionId id = CoreEngine::Instance().OpenSession(
                 g_wake, ToWide(app), field_type, host_caps, page_size);
+            const bool default_zh = CoreEngine::Instance().default_chinese();
             const bool chinese =
-                LoadAppMode(ToWide(app), CoreEngine::Instance().default_chinese());
+                CoreEngine::Instance().remember_app_mode()
+                    ? LoadAppMode(ToWide(app), default_zh)
+                    : default_zh;
             WriteLog(LogLevel::Info, "ipc",
                      "open session " + std::to_string(id) + " page=" +
                          std::to_string(page_size) + " chinese=" +
@@ -1048,10 +1108,13 @@ void HandleMessage(Client* client, const Message& request) {
             uint32_t old_start = 0;
             bool toggle_mode = false;
             bool toggle_target = false;
-            bool shift_commit = false;
-            std::wstring shift_commit_text;
             bool literal = false;
-            std::vector<UiCommand> local_commands;
+            const bool space_selects = CoreEngine::Instance().space_selects();
+            const bool number_selects = CoreEngine::Instance().number_selects();
+            const bool minus_equal =
+                CoreEngine::Instance().minus_equal_paging();
+            const int toggle_key = CoreEngine::Instance().mode_toggle_key();
+            const int enter_action = CoreEngine::Instance().enter_action();
             {
                 std::lock_guard<std::mutex> lock(g_state_mutex);
                 g_active_session = request.session;
@@ -1067,7 +1130,8 @@ void HandleMessage(Client* client, const Message& request) {
                                          !v_mode;
                     old_start = ui.page_start;
                     int digit = 0;
-                    if (event.text.size() == 1 && event.text[0] >= '1' &&
+                    if ((event.modifiers & 1) == 0 &&
+                        event.text.size() == 1 && event.text[0] >= '1' &&
                         event.text[0] <= '9') {
                         digit = event.text[0] - '0';
                     } else if (event.keycode >= VK_NUMPAD1 &&
@@ -1081,7 +1145,14 @@ void HandleMessage(Client* client, const Message& request) {
                     if (event.keycode == VK_SHIFT &&
                         event.action == PIME_KEY_UP) {
                         const bool plain = (event.modifiers & ~1u) == 0;
+                        const bool right_shift =
+                            (request.flags & kKeyFlagRightShift) != 0;
+                        const bool key_allowed =
+                            toggle_key == 0 ||
+                            (toggle_key == 1 && !right_shift) ||
+                            (toggle_key == 2 && right_shift);
                         if (plain && !(request.flags & kKeyFlagShiftUsed) &&
+                            key_allowed &&
                             !ui.clipboard_mode && !ui.url_mode) {
                             toggle_mode = true;
                             toggle_target = !ui.chinese;
@@ -1089,17 +1160,10 @@ void HandleMessage(Client* client, const Message& request) {
                         handled_locally = true;
                     }
 
-                    // Shift+letter finishes the preedit as raw pinyin and
-                    // types the letter itself, so "Zhang" is never parsed as
-                    // the syllable "zhang". Skip in URL/clipboard modes so
-                    // uppercase characters like "GitHub" stay in the strip/query.
-                    if (!handled_locally && ui.chinese && !ui.url_mode &&
-                        !ui.clipboard_mode && (event.modifiers & 1) &&
-                        IsAsciiLetter(event.text)) {
-                        shift_commit_text =
-                            ToWide(ui.composition) + ToWide(event.text);
-                        shift_commit = true;
-                        ui.composition.clear();
+                    // Escape dismisses an idle prediction/calculator strip.
+                    if (!handled_locally && !composing && !ui.clipboard_mode &&
+                        !ui.url_mode && ui.candidates_up &&
+                        event.keycode == VK_ESCAPE) {
                         ClearCandidates(ui);
                         handled_locally = true;
                     }
@@ -1252,11 +1316,12 @@ void HandleMessage(Client* client, const Message& request) {
                         search_query = ui.clipboard_query;
                     }
                     if (!handled_locally) {
-                        const uint32_t prev_key = ui.vertical ? VK_UP : VK_LEFT;
-                        const uint32_t next_key = ui.vertical ? VK_DOWN : VK_RIGHT;
-                        if (list_up && (event.keycode == prev_key ||
-                                        event.keycode == next_key)) {
-                            const bool forward = event.keycode == next_key;
+                        // Up/Down move candidate highlight in both horizontal
+                        // and vertical layouts; Left/Right/Home/End edit the
+                        // pinyin caret inside the parse plugin.
+                        if (list_up && (event.keycode == VK_UP ||
+                                        event.keycode == VK_DOWN)) {
+                            const bool forward = event.keycode == VK_DOWN;
                             if (forward && ui.selected + 1 < ui.items.size()) {
                                 ++ui.selected;
                                 handled_locally = true;
@@ -1272,28 +1337,17 @@ void HandleMessage(Client* client, const Message& request) {
                             } else {
                                 handled_locally = true;  // first slot, first page
                             }
-                        } else if (list_up && ui.vertical &&
-                                   (event.keycode == VK_LEFT ||
-                                    event.keycode == VK_RIGHT)) {
-                            const bool forward = event.keycode == VK_RIGHT;
-                            if (forward || ui.page > 0) {
-                                page_step = forward ? 1 : -1;
-                                ui.page = static_cast<uint32_t>(
-                                    static_cast<int>(ui.page) + page_step);
-                            } else {
-                                handled_locally = true;
-                            }
                         } else if (event.keycode == VK_RETURN &&
-                                   ui.clipboard_mode && list_up) {
-                            // Enter picks the highlighted clipboard entry; the
-                            // shell forwards it here instead of committing an
-                            // empty composition.
+                                   list_up &&
+                                   (ui.clipboard_mode || enter_action == 1)) {
                             pick = true;
                             pick_index = ui.page_start + ui.selected;
-                        } else if (event.keycode == VK_SPACE && list_up) {
+                        } else if (event.keycode == VK_SPACE && list_up &&
+                                   (ui.clipboard_mode || space_selects)) {
                             pick = true;
                             pick_index = ui.page_start + ui.selected;
-                        } else if (list_up && digit > 0) {
+                        } else if (list_up && digit > 0 &&
+                                   (ui.clipboard_mode || number_selects)) {
                             const uint32_t slot = static_cast<uint32_t>(digit) - 1;
                             if (slot < ui.items.size()) {
                                 pick = true;
@@ -1314,8 +1368,10 @@ void HandleMessage(Client* client, const Message& request) {
                             } else {
                                 handled_locally = true;  // no such slot
                             }
-                        } else {
-                            ui.page = PageAfter(ui.page, event.keycode, ui.vertical);
+                        } else if (!v_mode) {
+                            ui.page = PageAfter(ui.page, event.keycode,
+                                                minus_equal,
+                                                (event.modifiers & 1) != 0);
                         }
                     }
                     // Keys go to the chain as-is; plugins decide what they
@@ -1329,17 +1385,6 @@ void HandleMessage(Client* client, const Message& request) {
                 const std::vector<UiCommand> commands =
                     ChangeMode(request.session, toggle_target, nullptr);
                 SendKeyReply(client, request.session, request, true, commands);
-                PostUi([session = request.session] { Render(session); });
-                return;
-            }
-            if (shift_commit) {
-                UiCommand commit;
-                commit.kind = UiKind::Commit;
-                commit.text = ToUtf8(shift_commit_text);
-                local_commands.push_back(std::move(commit));
-                CoreEngine::Instance().Reset(request.session);
-                SendKeyReply(client, request.session, request, true,
-                             local_commands);
                 PostUi([session = request.session] { Render(session); });
                 return;
             }
@@ -1527,14 +1572,23 @@ void HandleMessage(Client* client, const Message& request) {
                 std::lock_guard<std::mutex> lock(g_state_mutex);
                 const auto it = g_ui.find(request.session);
                 if (it != g_ui.end()) {
-                    it->second.selected = 0;
                     it->second.composition.clear();
+                    it->second.url_mode = false;
+                    it->second.url_text.clear();
+                    ClearCandidates(it->second);
                     it->second.clipboard_mode = false;
                     it->second.clipboard_query.clear();
                     it->second.clipboard_filter = 0;
+                    it->second.clipboard_multi.clear();
                 }
             }
             PushInputState(request.session);
+            PostUi([session = request.session] {
+                if (g_shown == session) {
+                    g_window.Hide();
+                    g_shown = 0;
+                }
+            });
             return;
         }
         case MsgKind::UpdateContext: {
@@ -1554,10 +1608,15 @@ void HandleMessage(Client* client, const Message& request) {
             std::string before, after;
             if (!reader.Str(&before) || !reader.Str(&after)) return;
             {
-                // An address owns the strip; prediction must not cover it.
+                // An active preedit, URL strip, or clipboard panel owns the
+                // candidate window; prediction must not overwrite it.
                 std::lock_guard<std::mutex> lock(g_state_mutex);
                 const auto it = g_ui.find(request.session);
-                if (it != g_ui.end() && it->second.url_mode) return;
+                if (it != g_ui.end() &&
+                    (it->second.url_mode || it->second.clipboard_mode ||
+                     !it->second.composition.empty())) {
+                    return;
+                }
             }
             const KeyResult result =
                 CoreEngine::Instance().Surrounding(request.session, before, after);
@@ -1586,6 +1645,7 @@ void HandleMessage(Client* client, const Message& request) {
             }
             PostUi([] {
                 ApplyClipboardHotkey();
+                SyncCopyHook();
                 g_window.SetClipboardStyle(PanelStyle());
                 if (g_shown) Render(g_shown);
             });
@@ -1853,7 +1913,11 @@ void RunServer() {
     wc.hInstance = GetModuleHandleW(nullptr);
     wc.lpszClassName = L"PimeEngineWake";
     RegisterClassExW(&wc);
-    g_wake = CreateWindowExW(0, L"PimeEngineWake", L"", 0, 0, 0, 0, 0, HWND_MESSAGE,
+    // Hidden top-level toolwindow (not HWND_MESSAGE) so BroadcastSystemMessage
+    // config notifications reach the engine even when no TSF host is focused.
+    g_wake = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                             L"PimeEngineWake", L"", WS_POPUP, 0, 0, 0, 0,
+                             nullptr,
                              nullptr, wc.hInstance, nullptr);
 
     // Clipboard: the engine owns the platform side (read text, watch changes,
@@ -1865,13 +1929,7 @@ void RunServer() {
                      std::to_string(GetLastError()));
     }
     ApplyClipboardHotkey();
-    g_copy_hook = SetWindowsHookExW(WH_KEYBOARD_LL, CopyChordProc,
-                                    GetModuleHandleW(nullptr), 0);
-    if (!g_copy_hook) {
-        WriteLog(LogLevel::Warn, "engine",
-                 "double-copy hook failed err=" +
-                     std::to_string(GetLastError()));
-    }
+    SyncCopyHook();
     g_clipboard_session = CoreEngine::Instance().OpenSession(
         g_wake, L"pime-clipboard", 0, 0, 0);
 

@@ -259,6 +259,57 @@ void TestCoreEngineEndToEnd() {
     CHECK(r.handled);
     CHECK(FindCommit(r) == "\xE4\xBD\xA0\xE5\xA5\xBD\xEF\xBC\x8C");
 
+    // 2b. Period precommit (nihao + '.') -> "你好。" (must NOT enter URL mode)
+    TypeAscii(engine, session, "nihao");
+    r = TypeAscii(engine, session, ".");
+    CHECK(r.handled);
+    CHECK(FindCommit(r) == "\xE4\xBD\xA0\xE5\xA5\xBD\xE3\x80\x82");
+
+    // 2c. Shifted punctuation precommit (nihao + Shift+'?') -> "你好？"
+    TypeAscii(engine, session, "nihao");
+    {
+        KeyEvent qev;
+        qev.keycode = VK_OEM_2;
+        qev.modifiers = 1;  // Shift
+        qev.action = PIME_KEY_DOWN;
+        qev.text = "?";
+        r = engine.Key(session, qev);
+        CHECK(r.handled);
+        CHECK(FindCommit(r) == "\xE4\xBD\xA0\xE5\xA5\xBD\xEF\xBC\x9F");
+    }
+
+    // 2d. Nested quotes + comma preserve quote alternation state
+    r = TypeAscii(engine, session, "\"");
+    CHECK(FindCommit(r) == "\xE2\x80\x9C");
+    r = TypeAscii(engine, session, "'");
+    CHECK(FindCommit(r) == "\xE2\x80\x98");
+    r = TypeAscii(engine, session, "'");
+    CHECK(FindCommit(r) == "\xE2\x80\x99");
+    r = TypeAscii(engine, session, "\"");
+    CHECK(FindCommit(r) == "\xE2\x80\x9D");
+    r = TypeAscii(engine, session, ",");
+    CHECK(FindCommit(r) == "\xEF\xBC\x8C");
+    r = TypeAscii(engine, session, "\"");
+    CHECK(FindCommit(r) == "\xE2\x80\x9C");
+    r = TypeAscii(engine, session, "\"");
+    CHECK(FindCommit(r) == "\xE2\x80\x9D");
+
+    // 2e. Capitalized & mixed-case input ("Zhang" -> "Zhang", "fanganA" -> "方案A")
+    TypeAscii(engine, session, "Zhang");
+    r = PressVKey(engine, session, VK_SPACE);
+    CHECK(FindCommit(r) == "Zhang");
+    TypeAscii(engine, session, "fanganA");
+    r = PressVKey(engine, session, VK_SPACE);
+    CHECK(FindCommit(r) == "\xE6\x96\xB9\xE6\xA1\x88" "A");
+
+    // 2f. Home/End caret editing inside pinyin composition
+    TypeAscii(engine, session, "ihao");
+    r = PressVKey(engine, session, VK_HOME);
+    CHECK(r.handled);
+    TypeAscii(engine, session, "n");
+    r = PressVKey(engine, session, VK_SPACE);
+    CHECK(FindCommit(r) == "\xE4\xBD\xA0\xE5\xA5\xBD");
+
     // 3. Enter raw commit (nihao + Enter) -> "nihao"
     TypeAscii(engine, session, "nihao");
     r = PressVKey(engine, session, VK_RETURN);
@@ -287,6 +338,12 @@ void TestCoreEngineEndToEnd() {
     CHECK(strip_ok);
     r = PressVKey(engine, session, VK_SPACE);
     CHECK(FindCommit(r) == "https://github.com/MyRepo?a=1-2");
+
+    // 4b2. Explicit URL prefix www. still enters URL mode
+    r = TypeAscii(engine, session, "www.example.com");
+    CHECK(r.handled);
+    r = PressVKey(engine, session, VK_SPACE);
+    CHECK(FindCommit(r) == "www.example.com");
 
     // 4c. Apostrophe syllable separation (xi'an -> 西安, not 先)
     r = TypeAscii(engine, session, "xi'an");

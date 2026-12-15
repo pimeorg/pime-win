@@ -418,14 +418,16 @@ public:
         VariantInit(&value);
         value.vt = VT_I4;
         value.lVal = open ? 1 : 0;
+        updating_open_close_ = true;
         open_close_->SetValue(client_id_, &value);
+        updating_open_close_ = false;
     }
 
     STDMETHODIMP OnChange(REFGUID guid) override {
         // Ctrl+Space, the touch keyboard and IME-aware apps toggle the mode
         // through this compartment; follow them instead of keeping a private
         // idea of 中/英. SetValue must not be called from here.
-        if (!open_close_ ||
+        if (updating_open_close_ || !open_close_ ||
             !IsEqualGUID(guid, GUID_COMPARTMENT_KEYBOARD_OPENCLOSE)) {
             return S_OK;
         }
@@ -519,7 +521,7 @@ public:
 
     // ---- ITfThreadFocusSink ---------------------------------------------
     STDMETHODIMP OnSetThreadFocus() override {
-        shift_down_ = shift_used_ = false;
+        shift_down_ = shift_used_ = shift_right_ = false;
         shift_down_tick_ = 0;
         thread_focused_ = true;
         // The engine may have finished starting while this service was idle.
@@ -530,7 +532,7 @@ public:
         return S_OK;
     }
     STDMETHODIMP OnKillThreadFocus() override {
-        shift_down_ = shift_used_ = false;
+        shift_down_ = shift_used_ = shift_right_ = false;
         shift_down_tick_ = 0;
         thread_focused_ = false;
         if (composition_) CancelComposition();
@@ -547,32 +549,51 @@ public:
     STDMETHODIMP OnTestKeyDown(ITfContext*, WPARAM vkey, LPARAM lparam,
                                BOOL* eaten) override {
         if (!eaten) return E_INVALIDARG;
-        // Runs for every key, including ones we do not claim: Shift + letter
-        // must type an uppercase letter, not toggle the input mode.
-        if (vkey != VK_SHIFT && shift_down_) shift_used_ = true;
+        if (vkey == VK_SHIFT) {
+            if (!shift_down_ && (lparam & 0x40000000) == 0) {
+                shift_down_ = true;
+                const UINT scan = static_cast<UINT>((lparam >> 16) & 0xFF);
+                shift_right_ =
+                    MapVirtualKeyW(scan, MAPVK_VSC_TO_VK_EX) == VK_RSHIFT;
+                shift_used_ = OtherInputDown();
+                shift_down_tick_ = GetTickCount64();
+            }
+            *eaten = FALSE;
+            return S_OK;
+        }
+        if (shift_down_) shift_used_ = true;
         *eaten = ShouldClaim(vkey, lparam) ? TRUE : FALSE;
         return S_OK;
     }
     STDMETHODIMP OnTestKeyUp(ITfContext*, WPARAM vkey, LPARAM,
                              BOOL* eaten) override {
         if (!eaten) return E_INVALIDARG;
-        // Key-up events only reach OnKeyUp when claimed here; the Shift tap
-        // toggle lives in OnKeyUp, so claim the Shift release we saw pressed.
-        *eaten = (vkey == VK_SHIFT && shift_down_) ? TRUE : FALSE;
+        if (vkey != VK_SHIFT) {
+            if (shift_down_) shift_used_ = true;
+            *eaten = FALSE;
+            return S_OK;
+        }
+        if (!shift_down_) {
+            *eaten = FALSE;
+            return S_OK;
+        }
+        const bool held_long =
+            shift_down_tick_ != 0 && GetTickCount64() - shift_down_tick_ > 500;
+        if (shift_used_ || held_long || OtherInputDown() ||
+            !engine_ready_ || !session_) {
+            shift_down_ = shift_used_ = shift_right_ = false;
+            shift_down_tick_ = 0;
+            *eaten = FALSE;
+            return S_OK;
+        }
+        *eaten = TRUE;
         return S_OK;
     }
     STDMETHODIMP OnKeyDown(ITfContext*, WPARAM vkey, LPARAM lparam,
                            BOOL* eaten) override {
         if (!eaten) return E_INVALIDARG;
         *eaten = FALSE;
-        if (vkey == VK_SHIFT) {
-            if (!shift_down_ && (lparam & 0x40000000) == 0) {
-                shift_down_ = true;
-                shift_used_ = false;
-                shift_down_tick_ = GetTickCount64();
-            }
-            return S_OK;
-        }
+        if (vkey == VK_SHIFT) return S_OK;
         if (shift_down_) shift_used_ = true;
         if (!ShouldClaim(vkey, lparam) || !session_) return S_OK;
 
@@ -610,9 +631,23 @@ public:
             return S_OK;
         }
         if (commit_command) {
-            // The engine decided the text and whether the key itself also
-            // reaches the app (a URL terminator commits and passes through).
-            *eaten = result.handled ? TRUE : FALSE;
+            if (result.handled) {
+                *eaten = TRUE;
+                return S_OK;
+            }
+            // If a precommit flushed the preedit and the trailing printable key
+            // was left half-width, insert it directly so hosts like Scintilla
+            // do not drop a key that OnTestKeyDown claimed.
+            if (text.size() == 1 &&
+                static_cast<unsigned char>(text[0]) >= 0x20 &&
+                static_cast<unsigned char>(text[0]) != 0x7F && context_ &&
+                SUCCEEDED(RequestEdit([&](TfEditCookie ec) {
+                    CommitInContext(ec, ToWide(text));
+                }))) {
+                *eaten = TRUE;
+            } else {
+                *eaten = FALSE;
+            }
             return S_OK;
         }
         if (result.handled) {
@@ -633,25 +668,22 @@ public:
         if (!eaten) return E_INVALIDARG;
         *eaten = FALSE;
         if (vkey != VK_SHIFT) return S_OK;
-        // The shell reports the gesture mechanically; the engine decides
-        // whether it is a tap and whether 中/英 changes.
         const bool held_long =
             shift_down_tick_ != 0 && GetTickCount64() - shift_down_tick_ > 500;
-        const bool used = shift_used_ || held_long;
+        const bool used = shift_used_ || held_long || OtherInputDown();
+        const bool right_shift = shift_right_;
         shift_down_ = false;
         shift_used_ = false;
+        shift_right_ = false;
         shift_down_tick_ = 0;
-        if (!engine_ready_ || !session_) return S_OK;
+        if (used || !engine_ready_ || !session_) return S_OK;
         KeyEvent event;
         event.keycode = VK_SHIFT;
         event.modifiers = 0;
-        if (ModifierDown(VK_CONTROL)) event.modifiers |= 2;
-        if (ModifierDown(VK_MENU)) event.modifiers |= 4;
-        if (ModifierDown(VK_LWIN) || ModifierDown(VK_RWIN)) event.modifiers |= 8;
         event.action = PIME_KEY_UP;
+        const uint32_t flags = right_shift ? kKeyFlagRightShift : 0;
         const KeyResult result = IpcClient::Instance().Key(
-            session_, event, std::string(), std::string(),
-            used ? kKeyFlagShiftUsed : 0);
+            session_, event, std::string(), std::string(), flags);
         ApplyCommands(result.commands);
         return S_OK;
     }
@@ -743,8 +775,16 @@ private:
     // Claim a key only when the engine's published state says it wants that
     // class of key. The shell computes the class from the key and the character
     // the layout produced; it applies no IME rule of its own.
+    static bool OtherInputDown() {
+        return ModifierDown(VK_CONTROL) || ModifierDown(VK_MENU) ||
+               ModifierDown(VK_LWIN) || ModifierDown(VK_RWIN) ||
+               (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0 ||
+               (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0 ||
+               (GetAsyncKeyState(VK_MBUTTON) & 0x8000) != 0;
+    }
+
     bool ShouldClaim(WPARAM vkey, LPARAM lparam) {
-        if (vkey == VK_SHIFT) return true;
+        if (vkey == VK_SHIFT) return false;
         if (!engine_ready_ || !session_) return false;
         uint32_t modifiers = 0;
         if (ModifierDown(VK_SHIFT)) modifiers |= 1;
@@ -772,11 +812,21 @@ private:
             return false;
         }
         const uint32_t cls = KeyClassOf(vkey, KeyText(vkey, lparam));
-        // CapsLock ON while idle passes uppercase English directly to the app.
-        if (cls == kKeyClassLetter && (GetKeyState(VK_CAPITAL) & 1) != 0 &&
+        const bool idle =
             (state.flags & (kInputComposing | kInputClipboard | kInputStrip)) ==
-                0) {
-            return false;
+            0;
+        if (idle) {
+            // CapsLock ON while idle passes pure ASCII letters AND punctuation
+            // straight to the app, matching standard Windows IME behavior.
+            if ((cls == kKeyClassLetter || cls == kKeyClassPrintable) &&
+                (GetKeyState(VK_CAPITAL) & 1) != 0) {
+                return false;
+            }
+            // Numeric keypad keys (0-9, ., +, -, *, /) always type raw ASCII
+            // numbers/math when idle instead of full-width Chinese punctuation.
+            if (vkey >= VK_NUMPAD0 && vkey <= VK_DIVIDE) {
+                return false;
+            }
         }
         return (state.claim & cls) != 0;
     }
@@ -1395,6 +1445,8 @@ private:
     // place the badge. Leaving Chinese, the commit of buffered text and the
     // per-app persistence are all the engine's.
     void RequestMode(bool chinese) {
+        chinese_ = chinese;
+        UpdateLangBar();
         if (!engine_ready_ || !session_) return;
         RECT caret{};
         bool have_caret = false;
@@ -1492,8 +1544,10 @@ private:
     std::wstring app_;
     Settings settings_;
     bool chinese_ = true;
+    bool updating_open_close_ = false;
     bool shift_down_ = false;
     bool shift_used_ = false;
+    bool shift_right_ = false;
     ULONGLONG shift_down_tick_ = 0;
 
     HWND notify_hwnd_ = nullptr;

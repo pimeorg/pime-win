@@ -318,6 +318,8 @@ bool RunElevated(const std::wstring& command_line) {
 }
 
 std::wstring ProcessImageName() {
+    const std::wstring self = PathFileName(ModulePath(nullptr));
+    if (!self.empty()) return self;
     const HWND foreground = GetForegroundWindow();
     DWORD process_id = 0;
     if (foreground) {
