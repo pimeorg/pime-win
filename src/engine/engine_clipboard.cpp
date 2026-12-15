@@ -118,6 +118,48 @@ LRESULT CALLBACK ClipboardMouseHookProc(int code, WPARAM wparam,
 int g_deferred_paste_attempts = 0;
 bool g_deferred_paste_need_settle = false;
 
+DWORD ProcessIntegrityRid(HANDLE process) {
+    if (!process) return 0;
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(process, TOKEN_QUERY, &token)) return 0;
+    DWORD len = 0;
+    GetTokenInformation(token, TokenIntegrityLevel, nullptr, 0, &len);
+    DWORD rid = 0;
+    if (len > 0) {
+        std::vector<uint8_t> buf(len);
+        if (GetTokenInformation(token, TokenIntegrityLevel, buf.data(), len,
+                                &len)) {
+            const auto* label =
+                reinterpret_cast<const TOKEN_MANDATORY_LABEL*>(buf.data());
+            if (label->Label.Sid) {
+                const UCHAR count = *GetSidSubAuthorityCount(label->Label.Sid);
+                if (count > 0) {
+                    rid = *GetSidSubAuthority(label->Label.Sid, count - 1);
+                }
+            }
+        }
+    }
+    CloseHandle(token);
+    return rid;
+}
+
+bool IsTargetHigherIntegrity(HWND target) {
+    if (!target || !IsWindow(target)) return false;
+    DWORD pid = 0;
+    GetWindowThreadProcessId(target, &pid);
+    if (!pid || pid == GetCurrentProcessId()) return false;
+    static const DWORD self_rid = ProcessIntegrityRid(GetCurrentProcess());
+    if (!self_rid) return false;
+    HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!proc) {
+        // Access denied opening target process token usually means higher IL.
+        return GetLastError() == ERROR_ACCESS_DENIED;
+    }
+    const DWORD target_rid = ProcessIntegrityRid(proc);
+    CloseHandle(proc);
+    return target_rid > self_rid;
+}
+
 void ForceTargetForeground(HWND target) {
     if (!target || !IsWindow(target)) return;
     const HWND fg = GetForegroundWindow();
@@ -797,10 +839,13 @@ void OnDeferredPasteTick() {
         }
         fg_match = (GetForegroundWindow() == g_paste_target_hwnd);
     }
+    const bool uipi_higher = IsTargetHigherIntegrity(g_paste_target_hwnd);
     const bool sent = SendPasteKey();
-    WriteLog(sent ? LogLevel::Info : LogLevel::Warn, "clipboard",
+    WriteLog((sent && !uipi_higher) ? LogLevel::Info : LogLevel::Warn,
+             "clipboard",
              "send_paste ok=" + std::to_string(sent ? 1 : 0) +
-                 " fg_match=" + std::to_string(fg_match ? 1 : 0));
+                 " fg_match=" + std::to_string(fg_match ? 1 : 0) +
+                 " uipi_blocked=" + std::to_string(uipi_higher ? 1 : 0));
 }
 
 // ---- summon / dismiss ------------------------------------------------------
@@ -1081,16 +1126,45 @@ void PasteClipboardEntry(SessionId session, const ClipMeta& meta, bool plain) {
         const auto it = g_ui.find(session);
         if (it != g_ui.end()) was_standalone = it->second.clipboard_standalone;
     }
+    const bool uipi_higher = IsTargetHigherIntegrity(g_paste_target_hwnd);
+    // In TSF mode, commit text directly into the host edit context via IPC so
+    // pasting text never depends on SendInput or gets silently dropped by UIPI
+    // when the target app (e.g. elevated Chrome/Terminal) has higher integrity.
+    std::wstring direct_commit;
+    if (!was_standalone) {
+        if (meta.kind == L"text" ||
+            (plain && meta.kind != L"image") ||
+            (meta.kind == L"rich" && uipi_higher)) {
+            ReadClipText(meta, &direct_commit);
+        } else if (plain && meta.kind == L"image") {
+            if (!meta.ocr.empty()) {
+                direct_commit = meta.ocr;
+            } else {
+                ExtractClipImageOcr(meta, &direct_commit);
+            }
+        }
+    }
+    const bool use_tsf_commit =
+        !direct_commit.empty() && direct_commit.size() <= 65536;
     WriteLog(LogLevel::Info, "clipboard",
              "paste kind=[" + ToUtf8(meta.kind) + "] plain=" +
                  std::to_string(plain ? 1 : 0) +
-                 " standalone=" + std::to_string(was_standalone ? 1 : 0));
+                 " standalone=" + std::to_string(was_standalone ? 1 : 0) +
+                 " via=" + (use_tsf_commit ? "tsf_commit" : "ctrl_v") +
+                 " uipi=" + std::to_string(uipi_higher ? 1 : 0));
     ClipFields used;
     used["op"] = "used";
     used["id"] = ClipEscape(meta.id);
     SendClipboardCommand(session, used);
     CloseClipboardList(session);
-    PostUi([was_standalone] { ScheduleDeferredPaste(was_standalone); });
+    if (use_tsf_commit) {
+        UiCommand cmd;
+        cmd.kind = UiKind::Commit;
+        cmd.text = ToUtf8(direct_commit);
+        PushHostCommands(session, {std::move(cmd)});
+    } else {
+        PostUi([was_standalone] { ScheduleDeferredPaste(was_standalone); });
+    }
 }
 
 void ExtractAndCopyImageOcr(SessionId session, const ClipMeta& meta) {
