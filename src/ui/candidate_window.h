@@ -8,6 +8,7 @@
 #include <deque>
 #include <map>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include <d2d1.h>
@@ -171,10 +172,24 @@ private:
                    text == o.text;
         }
     };
+    struct LayoutCacheKeyHash {
+        size_t operator()(const LayoutCacheKey& k) const noexcept {
+            size_t h = reinterpret_cast<uintptr_t>(k.format) * 0x9e3779b97f4a7c15ull;
+            h ^= (static_cast<size_t>(k.w_q) << 32) |
+                 static_cast<uint32_t>(k.h_q);
+            h *= 0xbf58476d1ce4e5b9ull;
+            for (wchar_t c : k.text) {
+                h ^= static_cast<size_t>(c);
+                h *= 0x100000001b3ull;
+            }
+            return h ^ (h >> 32);
+        }
+    };
     struct LayoutCacheEntry {
         Microsoft::WRL::ComPtr<IDWriteTextLayout> layout;
         float width = 0.0f;
     };
+    void EnsureIconGeometries();
     Microsoft::WRL::ComPtr<IDWriteTextLayout> CachedLayout(
         IDWriteTextFormat* format, const std::wstring& text, float max_w,
         float max_h, float* out_width = nullptr);
@@ -264,7 +279,34 @@ private:
     Microsoft::WRL::ComPtr<IDWriteTextLayout> digit_label_layouts_h_[9];
     Microsoft::WRL::ComPtr<IDWriteTextLayout> digit_label_layouts_v_[9];
     float digit_label_widths_[9] = {};
-    std::vector<std::pair<LayoutCacheKey, LayoutCacheEntry>> layout_cache_;
+    std::unordered_map<LayoutCacheKey, LayoutCacheEntry, LayoutCacheKeyHash>
+        layout_cache_;
+    std::unordered_map<LayoutCacheKey, Microsoft::WRL::ComPtr<IDWriteTextLayout>,
+                       LayoutCacheKeyHash>
+        clip_hl_cache_;
+
+    // Cached unit icon geometries (centered at origin) to avoid per-frame COM
+    // PathGeometry creation & tessellation in Direct2D software rendering.
+    Microsoft::WRL::ComPtr<ID2D1PathGeometry> star_filled_geo_;
+    Microsoft::WRL::ComPtr<ID2D1PathGeometry> star_hollow_geo_;
+    Microsoft::WRL::ComPtr<ID2D1PathGeometry> eye_geo_;
+    Microsoft::WRL::ComPtr<ID2D1PathGeometry> play_tri_geo_;
+
+    bool caret_cache_valid_ = false;
+    RECT last_caret_{};
+    RECT last_work_area_{};
+
+    // Cached card+shadow backdrop bitmaps (4-slot LRU, target-bound) to skip
+    // re-rasterizing the 3-layer elevation shadow and card fill on every frame.
+    struct CardBackdrop {
+        UINT w = 0;
+        UINT h = 0;
+        UINT dpi = 0;
+        bool dark = false;
+        Microsoft::WRL::ComPtr<ID2D1Bitmap> bitmap;
+    };
+    CardBackdrop backdrops_[4];
+    int backdrop_next_ = 0;
 
     // CPU-decoded WIC bitmaps (LRU capped) + target-bound D2D bitmaps cleared
     // whenever `target_` is recreated so EndDraw never fails across domains.

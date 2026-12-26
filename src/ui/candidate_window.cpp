@@ -167,17 +167,22 @@ D2D1_COLOR_F ParseHexColor(const std::wstring& hex) {
     return D2D1::ColorF(0xFFFFFF);
 }
 
-std::wstring FormatRelativeTime(uint64_t ms) {
-    if (!ms) return {};
-    const uint64_t then_ticks = ms * 10000ull + 116444736000000000ull;
+uint64_t CurrentFileTimeTicks() {
     FILETIME now_ft{};
     GetSystemTimeAsFileTime(&now_ft);
     ULARGE_INTEGER now_u{};
     now_u.LowPart = now_ft.dwLowDateTime;
     now_u.HighPart = now_ft.dwHighDateTime;
+    return now_u.QuadPart;
+}
+
+std::wstring FormatRelativeTime(uint64_t ms, uint64_t now_ticks = 0) {
+    if (!ms) return {};
+    const uint64_t then_ticks = ms * 10000ull + 116444736000000000ull;
+    if (!now_ticks) now_ticks = CurrentFileTimeTicks();
     const int64_t seconds =
-        now_u.QuadPart > then_ticks
-            ? static_cast<int64_t>((now_u.QuadPart - then_ticks) / 10000000ull)
+        now_ticks > then_ticks
+            ? static_cast<int64_t>((now_ticks - then_ticks) / 10000000ull)
             : 0;
     if (seconds < 60) return L"刚刚";
     if (seconds < 3600) return std::to_wstring(seconds / 60) + L" 分钟前";
@@ -227,20 +232,18 @@ void DrawIconCross(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* brush,
                  brush, width, stroke);
 }
 
-void DrawIconStar(ID2D1Factory* d2d, ID2D1RenderTarget* rt,
-                  ID2D1SolidColorBrush* brush, ID2D1StrokeStyle* stroke,
-                  float cx, float cy, float outer_r, bool filled,
-                  const D2D1_COLOR_F& color) {
+ComPtr<ID2D1PathGeometry> MakeStarGeo(ID2D1Factory* d2d, float outer_r,
+                                      bool filled) {
     ComPtr<ID2D1PathGeometry> path;
-    if (FAILED(d2d->CreatePathGeometry(&path))) return;
+    if (!d2d || FAILED(d2d->CreatePathGeometry(&path))) return nullptr;
     ComPtr<ID2D1GeometrySink> sink;
-    if (FAILED(path->Open(&sink))) return;
+    if (FAILED(path->Open(&sink))) return nullptr;
     const float inner_r = outer_r * 0.44f;
     for (int i = 0; i < 10; ++i) {
         const float angle = -kPi / 2.0f + i * (kPi / 5.0f);
         const float rad = (i % 2 == 0) ? outer_r : inner_r;
         const D2D1_POINT_2F pt =
-            D2D1::Point2F(cx + std::cos(angle) * rad, cy + std::sin(angle) * rad);
+            D2D1::Point2F(std::cos(angle) * rad, std::sin(angle) * rad);
         if (i == 0) {
             sink->BeginFigure(pt, filled ? D2D1_FIGURE_BEGIN_FILLED
                                          : D2D1_FIGURE_BEGIN_HOLLOW);
@@ -250,33 +253,62 @@ void DrawIconStar(ID2D1Factory* d2d, ID2D1RenderTarget* rt,
     }
     sink->EndFigure(D2D1_FIGURE_END_CLOSED);
     sink->Close();
-    brush->SetColor(color);
-    if (filled) {
-        rt->FillGeometry(path.Get(), brush);
-    } else {
-        rt->DrawGeometry(path.Get(), brush, 1.35f, stroke);
-    }
+    return path;
 }
 
-void DrawIconEye(ID2D1Factory* d2d, ID2D1RenderTarget* rt,
-                 ID2D1SolidColorBrush* brush, ID2D1StrokeStyle* stroke,
-                 float cx, float cy, float rx, const D2D1_COLOR_F& color) {
+ComPtr<ID2D1PathGeometry> MakeEyeGeo(ID2D1Factory* d2d, float rx) {
     ComPtr<ID2D1PathGeometry> path;
-    if (FAILED(d2d->CreatePathGeometry(&path))) return;
+    if (!d2d || FAILED(d2d->CreatePathGeometry(&path))) return nullptr;
     ComPtr<ID2D1GeometrySink> sink;
-    if (FAILED(path->Open(&sink))) return;
+    if (FAILED(path->Open(&sink))) return nullptr;
     const float ry = rx * 0.62f;
-    sink->BeginFigure(D2D1::Point2F(cx - rx, cy), D2D1_FIGURE_BEGIN_HOLLOW);
+    sink->BeginFigure(D2D1::Point2F(-rx, 0.0f), D2D1_FIGURE_BEGIN_HOLLOW);
     sink->AddQuadraticBezier(
-        D2D1::QuadraticBezierSegment(D2D1::Point2F(cx, cy - ry * 1.6f),
-                                     D2D1::Point2F(cx + rx, cy)));
+        D2D1::QuadraticBezierSegment(D2D1::Point2F(0.0f, -ry * 1.6f),
+                                     D2D1::Point2F(rx, 0.0f)));
     sink->AddQuadraticBezier(
-        D2D1::QuadraticBezierSegment(D2D1::Point2F(cx, cy + ry * 1.6f),
-                                     D2D1::Point2F(cx - rx, cy)));
+        D2D1::QuadraticBezierSegment(D2D1::Point2F(0.0f, ry * 1.6f),
+                                     D2D1::Point2F(-rx, 0.0f)));
     sink->EndFigure(D2D1_FIGURE_END_CLOSED);
     sink->Close();
+    return path;
+}
+
+ComPtr<ID2D1PathGeometry> MakePlayTriGeo(ID2D1Factory* d2d) {
+    ComPtr<ID2D1PathGeometry> tri;
+    if (!d2d || FAILED(d2d->CreatePathGeometry(&tri))) return nullptr;
+    ComPtr<ID2D1GeometrySink> sink;
+    if (FAILED(tri->Open(&sink))) return nullptr;
+    sink->BeginFigure(D2D1::Point2F(-2.8f, -4.2f), D2D1_FIGURE_BEGIN_FILLED);
+    sink->AddLine(D2D1::Point2F(4.0f, 0.0f));
+    sink->AddLine(D2D1::Point2F(-2.8f, 4.2f));
+    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+    sink->Close();
+    return tri;
+}
+
+void DrawIconStar(ID2D1PathGeometry* geo, ID2D1RenderTarget* rt,
+                  ID2D1SolidColorBrush* brush, ID2D1StrokeStyle* stroke,
+                  float cx, float cy, bool filled, const D2D1_COLOR_F& color) {
+    if (!geo) return;
     brush->SetColor(color);
-    rt->DrawGeometry(path.Get(), brush, 1.3f, stroke);
+    rt->SetTransform(D2D1::Matrix3x2F::Translation(cx, cy));
+    if (filled) {
+        rt->FillGeometry(geo, brush);
+    } else {
+        rt->DrawGeometry(geo, brush, 1.35f, stroke);
+    }
+    rt->SetTransform(D2D1::Matrix3x2F::Identity());
+}
+
+void DrawIconEye(ID2D1PathGeometry* geo, ID2D1RenderTarget* rt,
+                 ID2D1SolidColorBrush* brush, ID2D1StrokeStyle* stroke,
+                 float cx, float cy, const D2D1_COLOR_F& color) {
+    if (!geo) return;
+    brush->SetColor(color);
+    rt->SetTransform(D2D1::Matrix3x2F::Translation(cx, cy));
+    rt->DrawGeometry(geo, brush, 1.3f, stroke);
+    rt->SetTransform(D2D1::Matrix3x2F::Identity());
     rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 1.9f, 1.9f), brush);
 }
 
@@ -298,7 +330,7 @@ void DrawIconTrash(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* brush,
                  D2D1::Point2F(cx + 1.2f, cy + 2.4f), brush, 1.1f, stroke);
 }
 
-void DrawIconPausePlay(ID2D1Factory* d2d, ID2D1RenderTarget* rt,
+void DrawIconPausePlay(ID2D1PathGeometry* play_geo, ID2D1RenderTarget* rt,
                        ID2D1SolidColorBrush* brush, float cx, float cy,
                        bool paused, const D2D1_COLOR_F& color) {
     brush->SetColor(color);
@@ -313,18 +345,10 @@ void DrawIconPausePlay(ID2D1Factory* d2d, ID2D1RenderTarget* rt,
                 D2D1::RectF(cx + 1.2f, cy - 4.0f, cx + 3.4f, cy + 4.0f), 0.9f,
                 0.9f),
             brush);
-    } else {
-        ComPtr<ID2D1PathGeometry> tri;
-        if (FAILED(d2d->CreatePathGeometry(&tri))) return;
-        ComPtr<ID2D1GeometrySink> sink;
-        if (FAILED(tri->Open(&sink))) return;
-        sink->BeginFigure(D2D1::Point2F(cx - 2.8f, cy - 4.2f),
-                          D2D1_FIGURE_BEGIN_FILLED);
-        sink->AddLine(D2D1::Point2F(cx + 4.0f, cy));
-        sink->AddLine(D2D1::Point2F(cx - 2.8f, cy + 4.2f));
-        sink->EndFigure(D2D1_FIGURE_END_CLOSED);
-        sink->Close();
-        rt->FillGeometry(tri.Get(), brush);
+    } else if (play_geo) {
+        rt->SetTransform(D2D1::Matrix3x2F::Translation(cx, cy));
+        rt->FillGeometry(play_geo, brush);
+        rt->SetTransform(D2D1::Matrix3x2F::Identity());
     }
 }
 
@@ -452,16 +476,6 @@ ComPtr<IDWriteTextFormat> MakeFormat(IDWriteFactory* factory,
     return format;
 }
 
-UINT DpiForRect(const RECT& rect) {
-    const HMONITOR monitor = MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST);
-    UINT x = 96, y = 96;
-    if (monitor &&
-        SUCCEEDED(GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &x, &y))) {
-        return x;
-    }
-    return 96;
-}
-
 float MeasureText(IDWriteFactory* factory, IDWriteTextFormat* format,
                   const std::wstring& text) {
     if (text.empty() || !format) return 0.0f;
@@ -549,6 +563,16 @@ void CandidateWindow::Destroy() {
     }
     items_.clear();
     layout_cache_.clear();
+    clip_hl_cache_.clear();
+    star_filled_geo_.Reset();
+    star_hollow_geo_.Reset();
+    eye_geo_.Reset();
+    play_tri_geo_.Reset();
+    for (auto& b : backdrops_) {
+        b.w = b.h = b.dpi = 0;
+        b.bitmap.Reset();
+    }
+    caret_cache_valid_ = false;
     for (int i = 0; i < 9; ++i) {
         digit_label_layouts_h_[i].Reset();
         digit_label_layouts_v_[i].Reset();
@@ -673,6 +697,14 @@ void CandidateWindow::SetStyle(bool vertical, uint32_t font_dip) {
     }
 }
 
+void CandidateWindow::EnsureIconGeometries() {
+    if (!d2d_) return;
+    if (!star_filled_geo_) star_filled_geo_ = MakeStarGeo(d2d_.Get(), 4.8f, true);
+    if (!star_hollow_geo_) star_hollow_geo_ = MakeStarGeo(d2d_.Get(), 4.8f, false);
+    if (!eye_geo_) eye_geo_ = MakeEyeGeo(d2d_.Get(), 5.2f);
+    if (!play_tri_geo_) play_tri_geo_ = MakePlayTriGeo(d2d_.Get());
+}
+
 ComPtr<IDWriteTextLayout> CandidateWindow::CachedLayout(
     IDWriteTextFormat* format, const std::wstring& text, float max_w,
     float max_h, float* out_width) {
@@ -685,11 +717,10 @@ ComPtr<IDWriteTextLayout> CandidateWindow::CachedLayout(
     key.w_q = static_cast<int32_t>(std::lround(max_w * 4.0f));
     key.h_q = static_cast<int32_t>(std::lround(max_h * 4.0f));
     key.text = text;
-    for (size_t i = 0; i < layout_cache_.size(); ++i) {
-        if (layout_cache_[i].first == key) {
-            if (out_width) *out_width = layout_cache_[i].second.width;
-            return layout_cache_[i].second.layout;
-        }
+    const auto it = layout_cache_.find(key);
+    if (it != layout_cache_.end()) {
+        if (out_width) *out_width = it->second.width;
+        return it->second.layout;
     }
     ComPtr<IDWriteTextLayout> layout;
     const float q_w = static_cast<float>(key.w_q) * 0.25f;
@@ -705,14 +736,13 @@ ComPtr<IDWriteTextLayout> CandidateWindow::CachedLayout(
     if (SUCCEEDED(layout->GetMetrics(&m))) {
         width = m.widthIncludingTrailingWhitespace;
     }
-    if (layout_cache_.size() >= 256) {
-        layout_cache_.erase(layout_cache_.begin(),
-                            layout_cache_.begin() + 64);
+    if (layout_cache_.size() >= 512) {
+        layout_cache_.clear();
     }
     LayoutCacheEntry entry;
     entry.layout = layout;
     entry.width = width;
-    layout_cache_.emplace_back(std::move(key), std::move(entry));
+    layout_cache_.emplace(std::move(key), std::move(entry));
     if (out_width) *out_width = width;
     return layout;
 }
@@ -720,6 +750,7 @@ ComPtr<IDWriteTextLayout> CandidateWindow::CachedLayout(
 void CandidateWindow::CreateFormats() {
     if (!dwrite_) return;
     layout_cache_.clear();
+    clip_hl_cache_.clear();
     for (int i = 0; i < 9; ++i) {
         digit_label_layouts_h_[i].Reset();
         digit_label_layouts_v_[i].Reset();
@@ -1345,30 +1376,46 @@ void CandidateWindow::ShowModeBadge(bool chinese, const RECT& caret) {
 }
 
 void CandidateWindow::ShowAt(const RECT& caret) {
-    const UINT new_dpi = DpiForRect(caret);
-    if (new_dpi != dpi_) {
-        dpi_ = new_dpi;
-        thumbnails_.clear();
+    RECT work_area{};
+    if (caret_cache_valid_ && caret.left == last_caret_.left &&
+        caret.top == last_caret_.top && caret.right == last_caret_.right &&
+        caret.bottom == last_caret_.bottom) {
+        work_area = last_work_area_;
+    } else {
+        const HMONITOR mon = MonitorFromRect(&caret, MONITOR_DEFAULTTONEAREST);
+        UINT x_dpi = 96, y_dpi = 96;
+        const UINT new_dpi =
+            (mon && SUCCEEDED(GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &x_dpi,
+                                               &y_dpi)))
+                ? x_dpi
+                : 96;
+        if (new_dpi != dpi_) {
+            dpi_ = new_dpi;
+            thumbnails_.clear();
+        }
+        MONITORINFO monitor{};
+        monitor.cbSize = sizeof(monitor);
+        GetMonitorInfoW(mon, &monitor);
+        work_area = monitor.rcWork;
+        last_caret_ = caret;
+        last_work_area_ = work_area;
+        caret_cache_valid_ = true;
     }
     const float scale = Scale();
     const UINT width = static_cast<UINT>(std::ceil(window_width_ * scale));
     const UINT height = static_cast<UINT>(std::ceil(window_height_ * scale));
 
-    MONITORINFO monitor{};
-    monitor.cbSize = sizeof(monitor);
-    GetMonitorInfoW(MonitorFromRect(&caret, MONITOR_DEFAULTTONEAREST), &monitor);
-
     const float gap = 6.0f * scale;
     float x = static_cast<float>(caret.left);
     float y = static_cast<float>(caret.bottom) + gap;
-    if (y + height > monitor.rcWork.bottom) {
+    if (y + height > work_area.bottom) {
         y = static_cast<float>(caret.top) - static_cast<float>(height) - gap;
     }
-    if (x + width > monitor.rcWork.right) {
-        x = static_cast<float>(monitor.rcWork.right - width);
+    if (x + width > work_area.right) {
+        x = static_cast<float>(work_area.right - width);
     }
-    if (x < monitor.rcWork.left) x = static_cast<float>(monitor.rcWork.left);
-    if (y < monitor.rcWork.top) y = static_cast<float>(monitor.rcWork.top);
+    if (x < work_area.left) x = static_cast<float>(work_area.left);
+    if (y < work_area.top) y = static_cast<float>(work_area.top);
 
     origin_x_ = static_cast<int>(std::lround(x));
     origin_y_ = static_cast<int>(std::lround(y));
@@ -1426,7 +1473,12 @@ bool CandidateWindow::EnsureTargets(float width_dip, float height_dip) {
         target_->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         brush_.Reset();
         hi_brush_.Reset();
+        clip_hl_cache_.clear();
         thumbnails_.clear();
+        for (auto& b : backdrops_) {
+            b.w = b.h = b.dpi = 0;
+            b.bitmap.Reset();
+        }
         bound_dc_ = nullptr;
         bound_w_ = bound_h_ = 0;
         bound_dpi_ = dpi_;
@@ -1471,14 +1523,18 @@ bool CandidateWindow::EnsureTargets(float width_dip, float height_dip) {
         cap_height_ = alloc_h;
     }
 
-    RECT sub_rect{0, 0, static_cast<LONG>(req_w), static_cast<LONG>(req_h)};
-    if (FAILED(target_->BindDC(memory_dc_, &sub_rect))) {
-        bound_dc_ = nullptr;
-        return false;
+    if (bound_dc_ != memory_dc_ || bound_w_ != cap_width_ ||
+        bound_h_ != cap_height_) {
+        RECT full_rect{0, 0, static_cast<LONG>(cap_width_),
+                       static_cast<LONG>(cap_height_)};
+        if (FAILED(target_->BindDC(memory_dc_, &full_rect))) {
+            bound_dc_ = nullptr;
+            return false;
+        }
+        bound_dc_ = memory_dc_;
+        bound_w_ = cap_width_;
+        bound_h_ = cap_height_;
     }
-    bound_dc_ = memory_dc_;
-    bound_w_ = req_w;
-    bound_h_ = req_h;
     return true;
 }
 
@@ -1838,13 +1894,16 @@ void CandidateWindow::PaintClipboard(ID2D1SolidColorBrush* brush) {
 
     const Palette palette = PaletteFor(dark_);
     if (!round_stroke_) round_stroke_ = MakeRoundStroke(d2d_.Get());
+    EnsureIconGeometries();
     const ComPtr<ID2D1StrokeStyle>& round_stroke = round_stroke_;
     if (!hi_brush_) {
         target_->CreateSolidColorBrush(palette.accent, &hi_brush_);
+        clip_hl_cache_.clear();
     } else {
         hi_brush_->SetColor(palette.accent);
     }
     const ComPtr<ID2D1SolidColorBrush>& hi_brush = hi_brush_;
+    const uint64_t frame_now_ticks = CurrentFileTimeTicks();
 
     const float top = kShadowMargin;
     const float left = kShadowMargin + 8.0f;
@@ -1976,7 +2035,7 @@ void CandidateWindow::PaintClipboard(ID2D1SolidColorBrush* brush) {
             D2D1::RectF(pause_l, btn_top, pause_l + btn_sz, btn_bottom);
         draw_tool_bg(kHitTogglePause, pause_r, style_.paused, palette.gold);
         DrawIconPausePlay(
-            d2d_.Get(), target_.Get(), brush,
+            play_tri_geo_.Get(), target_.Get(), brush,
             (pause_r.left + pause_r.right) / 2.0f,
             (pause_r.top + pause_r.bottom) / 2.0f, style_.paused,
             style_.paused ? palette.gold
@@ -2267,16 +2326,35 @@ void CandidateWindow::PaintClipboard(ID2D1SolidColorBrush* brush) {
             if (entry && query_.empty()) {
                 layout = CachedLayout(clip_format_.Get(), shown_text, avail_w,
                                       text_h);
+            } else if (entry && hi_brush) {
+                LayoutCacheKey hkey;
+                hkey.format = clip_format_.Get();
+                hkey.w_q = static_cast<int32_t>(std::lround(avail_w * 4.0f));
+                hkey.h_q = static_cast<int32_t>(std::lround(text_h * 4.0f));
+                hkey.text.reserve(shown_text.size() + 1 + query_.size());
+                hkey.text.append(shown_text);
+                hkey.text.push_back(L'\x01');
+                hkey.text.append(query_);
+                const auto hit = clip_hl_cache_.find(hkey);
+                if (hit != clip_hl_cache_.end()) {
+                    layout = hit->second;
+                } else if (SUCCEEDED(dwrite_->CreateTextLayout(
+                               shown_text.c_str(),
+                               static_cast<UINT32>(shown_text.size()),
+                               clip_format_.Get(),
+                               static_cast<float>(hkey.w_q) * 0.25f,
+                               static_cast<float>(hkey.h_q) * 0.25f,
+                               &layout))) {
+                    ApplyQueryHighlights(layout.Get(), shown_text, query_,
+                                         hi_brush.Get());
+                    if (clip_hl_cache_.size() >= 128) clip_hl_cache_.clear();
+                    clip_hl_cache_.emplace(std::move(hkey), layout);
+                }
             } else if (SUCCEEDED(dwrite_->CreateTextLayout(
                            shown_text.c_str(),
                            static_cast<UINT32>(shown_text.size()),
                            clip_format_.Get(), avail_w, text_h, &layout))) {
-                if (!entry) {
-                    layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-                } else if (!query_.empty() && hi_brush) {
-                    ApplyQueryHighlights(layout.Get(), shown_text, query_,
-                                         hi_brush.Get());
-                }
+                layout->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
             }
             if (layout) {
                 brush->SetColor(entry ? (box.item.clip.missing ? palette.danger
@@ -2290,33 +2368,30 @@ void CandidateWindow::PaintClipboard(ID2D1SolidColorBrush* brush) {
 
         // Metadata line (hidden in compact single-line mode so text stays clean).
         if (entry && style_.density != 0) {
-            std::vector<std::wstring> bits;
-            if (box.item.clip.missing) bits.push_back(L"缓存已缺失");
+            std::wstring meta;
+            meta.reserve(64);
+            auto add_bit = [&](const std::wstring& s) {
+                if (s.empty()) return;
+                if (!meta.empty()) meta += L" · ";
+                meta += s;
+            };
+            if (box.item.clip.missing) add_bit(L"缓存已缺失");
             if (style_.show_source && !box.item.clip.app.empty()) {
-                bits.push_back(box.item.clip.app);
+                add_bit(box.item.clip.app);
             }
-            const std::wstring age = FormatRelativeTime(box.item.clip.time_ms);
-            if (!age.empty()) bits.push_back(age);
+            add_bit(FormatRelativeTime(box.item.clip.time_ms, frame_now_ticks));
             if (box.item.clip.kind == L"files" && box.item.clip.file_count) {
-                bits.push_back(std::to_wstring(box.item.clip.file_count) +
-                               L" 个文件");
+                add_bit(std::to_wstring(box.item.clip.file_count) + L" 个文件");
             } else {
-                const std::wstring sz = FormatByteCount(box.item.clip.bytes);
-                if (!sz.empty()) bits.push_back(sz);
+                add_bit(FormatByteCount(box.item.clip.bytes));
             }
             if (box.item.clip.use > 1) {
-                bits.push_back(L"复用 " + std::to_wstring(box.item.clip.use) +
-                               L" 次");
+                add_bit(L"复用 " + std::to_wstring(box.item.clip.use) + L" 次");
             }
             if (!box.item.clip.note.empty()) {
-                bits.push_back(L"备注：" + box.item.clip.note);
+                add_bit(L"备注：" + box.item.clip.note);
             } else if (!box.item.clip.url_title.empty()) {
-                bits.push_back(box.item.clip.url_title);
-            }
-            std::wstring meta;
-            for (size_t b = 0; b < bits.size(); ++b) {
-                if (b) meta += L" · ";
-                meta += bits[b];
+                add_bit(box.item.clip.url_title);
             }
             if (!meta.empty()) {
                 draw_ellipsis(meta, meta_format_.Get(),
@@ -2346,8 +2421,8 @@ void CandidateWindow::PaintClipboard(ID2D1SolidColorBrush* brush) {
                     target_->FillRoundedRectangle(
                         D2D1::RoundedRect(prev_r, 4.5f, 4.5f), brush);
                 }
-                DrawIconEye(d2d_.Get(), target_.Get(), brush, round_stroke.Get(),
-                            (prev_r.left + prev_r.right) / 2.0f, row_cy, 5.2f,
+                DrawIconEye(eye_geo_.Get(), target_.Get(), brush, round_stroke.Get(),
+                            (prev_r.left + prev_r.right) / 2.0f, row_cy,
                             prev_hot ? palette.accent : palette.secondary);
 
                 if (del_hot) {
@@ -2372,8 +2447,10 @@ void CandidateWindow::PaintClipboard(ID2D1SolidColorBrush* brush) {
                         D2D1::RoundedRect(pin_r, 4.5f, 4.5f), brush);
                 }
                 DrawIconStar(
-                    d2d_.Get(), target_.Get(), brush, round_stroke.Get(),
-                    (pin_r.left + pin_r.right) / 2.0f, row_cy, 4.8f,
+                    box.item.clip.pinned ? star_filled_geo_.Get()
+                                         : star_hollow_geo_.Get(),
+                    target_.Get(), brush, round_stroke.Get(),
+                    (pin_r.left + pin_r.right) / 2.0f, row_cy,
                     box.item.clip.pinned,
                     box.item.clip.pinned
                         ? palette.gold
@@ -2486,8 +2563,21 @@ void CandidateWindow::Paint() {
         D2D1::RectF(kShadowMargin, top, kShadowMargin + card_width_, bottom),
         kCardRadius, kCardRadius);
 
+    int cached_bg = -1;
+    for (int bi = 0; bi < 4; ++bi) {
+        if (backdrops_[bi].bitmap && backdrops_[bi].w == active_width_ &&
+            backdrops_[bi].h == active_height_ &&
+            backdrops_[bi].dpi == dpi_ && backdrops_[bi].dark == dark_) {
+            cached_bg = bi;
+            break;
+        }
+    }
+
     target_->BeginDraw();
     target_->SetTransform(D2D1::Matrix3x2F::Identity());
+    const D2D1_RECT_F active_clip =
+        D2D1::RectF(0.0f, 0.0f, window_width_, window_height_);
+    target_->PushAxisAlignedClip(active_clip, D2D1_ANTIALIAS_MODE_ALIASED);
     target_->Clear(D2D1::ColorF(0, 0.0f));
 
     if (!brush_) {
@@ -2495,35 +2585,68 @@ void CandidateWindow::Paint() {
     }
     ID2D1SolidColorBrush* brush = brush_.Get();
     if (!brush) {
+        target_->PopAxisAlignedClip();
         target_->EndDraw();
         return;
     }
     if (!round_stroke_) round_stroke_ = MakeRoundStroke(d2d_.Get());
 
-    // Three-layer directional elevation shadow: soft ambient halo + downward drop.
-    for (int i = 3; i >= 1; --i) {
-        const float spread = static_cast<float>(i) * 2.9f;
-        const float dy = static_cast<float>(i) * 1.7f;
-        brush->SetColor(D2D1::ColorF(0x000000, dark_ ? 0.070f : 0.043f));
-        D2D1_ROUNDED_RECT shadow = card;
-        shadow.rect.left -= spread;
-        shadow.rect.right += spread;
-        shadow.rect.top -= spread * 0.45f - dy * 0.5f;
-        shadow.rect.bottom += spread * 0.85f + dy;
-        shadow.radiusX += spread * 0.45f;
-        shadow.radiusY += spread * 0.45f;
-        target_->FillRoundedRectangle(shadow, brush);
-    }
+    if (cached_bg >= 0) {
+        const D2D1_RECT_F bmp_dst =
+            D2D1::RectF(0.0f, 0.0f,
+                        static_cast<float>(active_width_) / Scale(),
+                        static_cast<float>(active_height_) / Scale());
+        target_->DrawBitmap(backdrops_[cached_bg].bitmap.Get(), bmp_dst, 1.0f,
+                            D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+    } else {
+        // Three-layer directional elevation shadow: soft ambient halo + downward drop.
+        for (int i = 3; i >= 1; --i) {
+            const float spread = static_cast<float>(i) * 2.9f;
+            const float dy = static_cast<float>(i) * 1.7f;
+            brush->SetColor(D2D1::ColorF(0x000000, dark_ ? 0.070f : 0.043f));
+            D2D1_ROUNDED_RECT shadow = card;
+            shadow.rect.left -= spread;
+            shadow.rect.right += spread;
+            shadow.rect.top -= spread * 0.45f - dy * 0.5f;
+            shadow.rect.bottom += spread * 0.85f + dy;
+            shadow.radiusX += spread * 0.45f;
+            shadow.radiusY += spread * 0.45f;
+            target_->FillRoundedRectangle(shadow, brush);
+        }
 
-    brush->SetColor(palette.card);
-    target_->FillRoundedRectangle(card, brush);
-    D2D1_ROUNDED_RECT card_border = card;
-    card_border.rect.left += 0.5f;
-    card_border.rect.top += 0.5f;
-    card_border.rect.right -= 0.5f;
-    card_border.rect.bottom -= 0.5f;
-    brush->SetColor(palette.border);
-    target_->DrawRoundedRectangle(card_border, brush, 1.0f);
+        brush->SetColor(palette.card);
+        target_->FillRoundedRectangle(card, brush);
+        D2D1_ROUNDED_RECT card_border = card;
+        card_border.rect.left += 0.5f;
+        card_border.rect.top += 0.5f;
+        card_border.rect.right -= 0.5f;
+        card_border.rect.bottom -= 0.5f;
+        brush->SetColor(palette.border);
+        target_->DrawRoundedRectangle(card_border, brush, 1.0f);
+
+        // Snapshot rendered card+shadow into target-bound ID2D1Bitmap LRU.
+        ComPtr<ID2D1Bitmap> snap;
+        const D2D1_BITMAP_PROPERTIES bprops = D2D1::BitmapProperties(
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
+                              D2D1_ALPHA_MODE_PREMULTIPLIED),
+            static_cast<float>(dpi_), static_cast<float>(dpi_));
+        if (SUCCEEDED(target_->CreateBitmap(
+                D2D1::SizeU(active_width_, active_height_), bprops, &snap))) {
+            const D2D1_RECT_U src_rect =
+                D2D1::RectU(0, 0, active_width_, active_height_);
+            const D2D1_POINT_2U dst_pt = D2D1::Point2U(0, 0);
+            if (SUCCEEDED(
+                    snap->CopyFromRenderTarget(&dst_pt, target_.Get(), &src_rect))) {
+                CardBackdrop& slot = backdrops_[backdrop_next_];
+                backdrop_next_ = (backdrop_next_ + 1) & 3;
+                slot.w = active_width_;
+                slot.h = active_height_;
+                slot.dpi = dpi_;
+                slot.dark = dark_;
+                slot.bitmap = std::move(snap);
+            }
+        }
+    }
 
     if (clipboard_) {
         PaintClipboard(brush);
@@ -2661,9 +2784,15 @@ void CandidateWindow::Paint() {
         }
     }
 
+    target_->PopAxisAlignedClip();
     const HRESULT hr = target_->EndDraw();
     if (FAILED(hr)) {
         thumbnails_.clear();
+        clip_hl_cache_.clear();
+        for (auto& b : backdrops_) {
+            b.w = b.h = b.dpi = 0;
+            b.bitmap.Reset();
+        }
         brush_.Reset();
         hi_brush_.Reset();
         target_.Reset();
@@ -3086,6 +3215,7 @@ LRESULT CandidateWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wparam,
             return 0;
         case WM_DPICHANGED: {
             dpi_ = HIWORD(wparam);
+            caret_cache_valid_ = false;
             thumbnails_.clear();
             if (!visible_) return 0;
             if (clipboard_) {

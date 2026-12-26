@@ -22,7 +22,8 @@ execute_process(
     COMMAND "${CLANG_CL}" ${args}
         ${extra_list}
         /clang:-O3
-        /clang:-march=x86-64-v2
+        /clang:-march=x86-64-v3
+        /clang:-fomit-frame-pointer
         /clang:-fno-math-errno
         -Wno-everything
     RESULT_VARIABLE rc
