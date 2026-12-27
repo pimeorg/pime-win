@@ -223,11 +223,34 @@ KeyResult TypeAscii(CoreEngine& engine, SessionId session, const char* keys) {
     return last;
 }
 
+KeyResult TypeAsciiWithCtx(CoreEngine& engine, SessionId session,
+                           const char* keys, const std::string& before,
+                           const std::string& after) {
+    KeyResult last;
+    for (const char* p = keys; *p; ++p) {
+        KeyEvent ev;
+        ev.keycode = static_cast<uint32_t>(static_cast<unsigned char>(*p));
+        ev.action = PIME_KEY_DOWN;
+        ev.text.assign(1, *p);
+        last = engine.Key(session, ev, before, after);
+    }
+    return last;
+}
+
 KeyResult PressVKey(CoreEngine& engine, SessionId session, uint32_t vkey) {
     KeyEvent ev;
     ev.keycode = vkey;
     ev.action = PIME_KEY_DOWN;
     return engine.Key(session, ev);
+}
+
+KeyResult PressVKeyWithCtx(CoreEngine& engine, SessionId session, uint32_t vkey,
+                           const std::string& before,
+                           const std::string& after) {
+    KeyEvent ev;
+    ev.keycode = vkey;
+    ev.action = PIME_KEY_DOWN;
+    return engine.Key(session, ev, before, after);
 }
 
 void TestCoreEngineEndToEnd() {
@@ -721,6 +744,234 @@ void TestCoreEngineEndToEnd() {
         }
         CHECK(has_cmwl);
         r = PressVKey(engine, session, VK_ESCAPE);
+    }
+
+    // 9. Neural Context Reranking + Cursor FIM + CN-EN Mixed + Dynamic Per-User Learning
+    {
+        const SessionId n_sess =
+            engine.OpenSession(nullptr, L"WeChat.exe", PIME_FIELD_TEXT, 0);
+        CHECK(n_sess != 0);
+
+        auto top1 = [&](const char* pinyin, const std::string& before,
+                        const std::string& after) -> std::string {
+            KeyResult kr = TypeAsciiWithCtx(engine, n_sess, pinyin, before, after);
+            const auto cs = FindCandidates(kr);
+            std::string t = cs.empty() ? std::string() : cs[0].text;
+            PressVKey(engine, n_sess, VK_ESCAPE);
+            return t;
+        };
+
+        // 9a. Left-context homophone disambiguation
+        // "双方达成" + gongshi -> 共识 ; "数学题的" + gongshi -> 公式 ; "我们" + gongsi -> 公司
+        CHECK(top1("gongshi", "\xE5\x8F\x8C\xE6\x96\xB9\xE8\xBE\xBE\xE6\x88\x90", "") ==
+              "\xE5\x85\xB1\xE8\xAF\x86");
+        CHECK(top1("gongshi", "\xE6\x95\xB0\xE5\xAD\xA6\xE9\xA2\x98\xE7\x9A\x84", "") ==
+              "\xE5\x85\xAC\xE5\xBC\x8F");
+        CHECK(top1("gongsi", "\xE6\x88\x91\xE4\xBB\xAC", "") ==
+              "\xE5\x85\xAC\xE5\x8F\xB8");
+        // "明天下雨记得带" + yusan -> 雨伞 ; "这季度的项目" + yusan -> 预算
+        CHECK(top1("yusan", "\xE6\x98\x8E\xE5\xA4\xA9\xE4\xB8\x8B\xE9\x9B\xA8\xE8\xAE\xB0\xE5\xBE\x97\xE5\xB8\xA6", "") ==
+              "\xE9\x9B\xA8\xE4\xBC\x9E");
+        CHECK(top1("yusan", "\xE8\xBF\x99\xE5\xAD\xA3\xE5\xBA\xA6\xE7\x9A\x84\xE9\xA1\xB9\xE7\x9B\xAE", "") ==
+              "\xE9\xA2\x84\xE7\xAE\x97");
+        // "明天上午十点参加" + huiyi -> 会议 ; "童年的" + huiyi -> 回忆
+        CHECK(top1("huiyi", "\xE6\x98\x8E\xE5\xA4\xA9\xE4\xB8\x8A\xE5\x8D\x88\xE5\x8D\x81\xE7\x82\xB9\xE5\x8F\x82\xE5\x8A\xA0", "") ==
+              "\xE4\xBC\x9A\xE8\xAE\xAE");
+        CHECK(top1("huiyi", "\xE7\xAB\xA5\xE5\xB9\xB4\xE7\x9A\x84", "") ==
+              "\xE5\x9B\x9E\xE5\xBF\x86");
+
+        // 9b. Cursor FIM (right-context decisive!)
+        // "这个[|]安排在明天下午三点" + huiyi -> 会议
+        CHECK(top1("huiyi", "\xE8\xBF\x99\xE4\xB8\xAA",
+                   "\xE5\xAE\x89\xE6\x8E\x92\xE5\x9C\xA8\xE6\x98\x8E\xE5\xA4\xA9\xE4\xB8\x8B\xE5\x8D\x88\xE4\xB8\x89\xE7\x82\xB9") ==
+              "\xE4\xBC\x9A\xE8\xAE\xAE");
+        // "那段[|]让我至今难忘" + huiyi -> 回忆
+        CHECK(top1("huiyi", "\xE9\x82\xA3\xE6\xAE\xB5",
+                   "\xE8\xAE\xA9\xE6\x88\x91\xE8\x87\xB3\xE4\xBB\x8A\xE9\x9A\xBE\xE5\xBF\x98") ==
+              "\xE5\x9B\x9E\xE5\xBF\x86");
+        // "这个[|]我怎么推导都推不出来" + gongshi -> 公式
+        CHECK(top1("gongshi", "\xE8\xBF\x99\xE4\xB8\xAA",
+                   "\xE6\x88\x91\xE6\x80\x8E\xE4\xB9\x88\xE6\x8E\xA8\xE5\xAF\xBC\xE9\x83\xBD\xE6\x8E\xA8\xE4\xB8\x8D\xE5\x87\xBA\xE6\x9D\xA5") ==
+              "\xE5\x85\xAC\xE5\xBC\x8F");
+        // "这个项目的[|]不能超过五十万" + yusan -> 预算
+        CHECK(top1("yusan", "\xE8\xBF\x99\xE4\xB8\xAA\xE9\xA1\xB9\xE7\x9B\xAE\xE7\x9A\x84",
+                   "\xE4\xB8\x8D\xE8\x83\xBD\xE8\xB6\x85\xE8\xBF\x87\xE4\xBA\x94\xE5\x8D\x81\xE4\xB8\x87") ==
+              "\xE9\xA2\x84\xE7\xAE\x97");
+
+        // 9c. CN-EN Mixed context reranking in code editor session
+        const SessionId code_sess =
+            engine.OpenSession(nullptr, L"Code.exe", PIME_FIELD_TEXT, 0);
+        CHECK(code_sess != 0);
+        {
+            // "排查一下线上的" + bug -> bug
+            KeyResult kr = TypeAsciiWithCtx(
+                engine, code_sess, "bug",
+                "\xE6\x8E\x92\xE6\x9F\xA5\xE4\xB8\x80\xE4\xB8\x8B\xE7\xBA\xBF\xE4\xB8\x8A\xE7\x9A\x84",
+                "");
+            const auto cs = FindCandidates(kr);
+            CHECK(!cs.empty() && cs[0].text == "bug");
+            PressVKey(engine, code_sess, VK_ESCAPE);
+
+            // "我准备用" + python -> python
+            kr = TypeAsciiWithCtx(
+                engine, code_sess, "python",
+                "\xE6\x88\x91\xE5\x87\x86\xE5\xA4\x87\xE7\x94\xA8", "");
+            const auto pcs = FindCandidates(kr);
+            CHECK(!pcs.empty() && (pcs[0].text == "python" || pcs[0].text == "Python"));
+            PressVKey(engine, code_sess, VK_ESCAPE);
+        }
+        engine.CloseSession(code_sess);
+
+        // 9d. Dynamic per-user habit learning + pime.store binary profile persistence + Backspace undo
+        // Commit 4 phrases so profile auto-flushes to pime.store (`ime_profile_v1`)
+        for (int k = 0; k < 4; ++k) {
+            TypeAsciiWithCtx(engine, n_sess, "huiyi",
+                             "\xE6\x98\x8E\xE5\xA4\xA9\xE4\xB8\x8A\xE5\x8D\x88\xE5\x8D\x81\xE7\x82\xB9\xE5\x8F\x82\xE5\x8A\xA0",
+                             "");
+            KeyResult cr = PressVKeyWithCtx(
+                engine, n_sess, VK_SPACE,
+                "\xE6\x98\x8E\xE5\xA4\xA9\xE4\xB8\x8A\xE5\x8D\x88\xE5\x8D\x81\xE7\x82\xB9\xE5\x8F\x82\xE5\x8A\xA0",
+                "");
+            CHECK(FindCommit(cr) == "\xE4\xBC\x9A\xE8\xAE\xAE");
+        }
+        // Test backspace undo right after a mistaken commit
+        TypeAsciiWithCtx(engine, n_sess, "yusan",
+                         "\xE6\x98\x8E\xE5\xA4\xA9\xE4\xB8\x8B\xE9\x9B\xA8\xE8\xAE\xB0\xE5\xBE\x97\xE5\xB8\xA6",
+                         "");
+        KeyResult ur = PressVKeyWithCtx(
+            engine, n_sess, VK_SPACE,
+            "\xE6\x98\x8E\xE5\xA4\xA9\xE4\xB8\x8B\xE9\x9B\xA8\xE8\xAE\xB0\xE5\xBE\x97\xE5\xB8\xA6",
+            "");
+        CHECK(FindCommit(ur) == "\xE9\x9B\xA8\xE4\xBC\x9E");
+        PressVKey(engine, n_sess, VK_BACK);
+
+        engine.FlushStore();
+        std::string prof_blob;
+        CHECK(engine.StoreGet("pime-neural-context", "ime_profile_v1", &prof_blob));
+        CHECK(prof_blob.size() >= 32 && prof_blob.compare(0, 8, "IMEP0001") == 0);
+
+        engine.CloseSession(n_sess);
+
+        // 9e. Exact live WindowsTerminal / ConPTY repro (no host surrounding,
+        //     empty Surrounding polls wiping host context between commits):
+        //     shuangfang -> Select(0) -> "" poll -> dacheng -> Select(0) -> "" poll -> gongshi => 共识
+        const SessionId wt_sess =
+            engine.OpenSession(nullptr, L"WindowsTerminal.exe", PIME_FIELD_TEXT, 0);
+        CHECK(wt_sess != 0);
+        {
+            TypeAscii(engine, wt_sess, "shuangfang");
+            KeyResult c1 = engine.Select(wt_sess, 0);
+            CHECK(FindCommit(c1) == "\xE5\x8F\x8C\xE6\x96\xB9");
+            // Simulate terminal TSF returning empty surrounding on 500 ms poll
+            engine.Surrounding(wt_sess, "", "");
+
+            TypeAscii(engine, wt_sess, "dacheng");
+            KeyResult c2 = engine.Select(wt_sess, 0);
+            CHECK(FindCommit(c2) == "\xE8\xBE\xBE\xE6\x88\x90");
+            engine.Surrounding(wt_sess, "", "");
+
+            KeyResult g = TypeAscii(engine, wt_sess, "gongshi");
+            const auto gcs = FindCandidates(g);
+            CHECK(!gcs.empty() && gcs[0].text == "\xE5\x85\xB1\xE8\xAF\x86");
+            // Actually COMMIT "共识" so both pime-pinyin-rank (pick/gongshi=共识)
+            // and pime-neural-context (observe "共识") record it!
+            KeyResult c3 = engine.Select(wt_sess, 0);
+            CHECK(FindCommit(c3) == "\xE5\x85\xB1\xE8\xAF\x86");
+
+            // Immediately switch to opposite context on line 2 (new session / focus):
+            // "数学题的" + gongshi MUST still rank "公式" #1, NOT stale "共识"!
+            engine.Focus(wt_sess, false);
+            engine.Focus(wt_sess, true);
+            TypeAscii(engine, wt_sess, "shuxueti");
+            CHECK(FindCommit(engine.Select(wt_sess, 0)) == "\xE6\x95\xB0\xE5\xAD\xA6\xE9\xA2\x98");
+            engine.Surrounding(wt_sess, "", "");
+            TypeAscii(engine, wt_sess, "de");
+            CHECK(FindCommit(engine.Select(wt_sess, 0)) == "\xE7\x9A\x84");
+            engine.Surrounding(wt_sess, "", "");
+            KeyResult g_math = TypeAscii(engine, wt_sess, "gongshi");
+            const auto gmcs = FindCandidates(g_math);
+            CHECK(!gmcs.empty() && gmcs[0].text == "\xE5\x85\xAC\xE5\xBC\x8F");
+            CHECK(FindCommit(engine.Select(wt_sess, 0)) == "\xE5\x85\xAC\xE5\xBC\x8F");
+
+            // And switch BACK to "双方达成" + gongshi -> MUST immediately return "共识"!
+            engine.Focus(wt_sess, false);
+            engine.Focus(wt_sess, true);
+            TypeAscii(engine, wt_sess, "shuangfang");
+            CHECK(FindCommit(engine.Select(wt_sess, 0)) == "\xE5\x8F\x8C\xE6\x96\xB9");
+            TypeAscii(engine, wt_sess, "dacheng");
+            CHECK(FindCommit(engine.Select(wt_sess, 0)) == "\xE8\xBE\xBE\xE6\x88\x90");
+            KeyResult g_back = TypeAscii(engine, wt_sess, "gongshi");
+            const auto gbcs = FindCandidates(g_back);
+            CHECK(!gbcs.empty() && gbcs[0].text == "\xE5\x85\xB1\xE8\xAF\x86");
+            PressVKey(engine, wt_sess, VK_ESCAPE);
+
+            // Multi-line surrounding ("双方达成共识\n数学题的") trims to current line -> "公式"
+            KeyResult g_nl = TypeAsciiWithCtx(
+                engine, wt_sess, "gongshi",
+                "\xE5\x8F\x8C\xE6\x96\xB9\xE8\xBE\xBE\xE6\x88\x90\xE5\x85\xB1\xE8\xAF\x86\n\xE6\x95\xB0\xE5\xAD\xA6\xE9\xA2\x98\xE7\x9A\x84",
+                "");
+            const auto gnlcs = FindCandidates(g_nl);
+            CHECK(!gnlcs.empty() && gnlcs[0].text == "\xE5\x85\xAC\xE5\xBC\x8F");
+            PressVKey(engine, wt_sess, VK_ESCAPE);
+
+            // SetSurroundingHint mid-composition updates context without clobbering preedit
+            engine.Focus(wt_sess, false);
+            engine.Focus(wt_sess, true);
+            TypeAscii(engine, wt_sess, "g");
+            engine.SetSurroundingHint(
+                wt_sess, "\xE5\x8F\x8C\xE6\x96\xB9\xE8\xBE\xBE\xE6\x88\x90", "");
+            KeyResult g3 = TypeAscii(engine, wt_sess, "ongshi");
+            const auto g3cs = FindCandidates(g3);
+            CHECK(!g3cs.empty() && g3cs[0].text == "\xE5\x85\xB1\xE8\xAF\x86");
+            PressVKey(engine, wt_sess, VK_ESCAPE);
+        }
+        engine.CloseSession(wt_sess);
+
+        // 9f. Exact 3-line Notepad4.exe single-session repro (pure TSF "\n" boundary on idle Enter, NO hooks):
+        //     Line 1: 数学题的gongshi -> 公式
+        //     Enter ("\n" boundary)
+        //     Line 2: 双方达成gongshi -> 共识
+        //     Enter ("\n" boundary)
+        //     Line 3: 物业费收支的gongshi -> 公示
+        const SessionId np_sess =
+            engine.OpenSession(nullptr, L"Notepad4.exe", PIME_FIELD_TEXT, 0);
+        CHECK(np_sess != 0);
+        {
+            TypeAscii(engine, np_sess, "shuxueti");
+            CHECK(FindCommit(engine.Select(np_sess, 0)) == "\xE6\x95\xB0\xE5\xAD\xA6\xE9\xA2\x98");
+            TypeAscii(engine, np_sess, "de");
+            CHECK(FindCommit(engine.Select(np_sess, 0)) == "\xE7\x9A\x84");
+            KeyResult r1 = TypeAscii(engine, np_sess, "gongshi");
+            auto c1 = FindCandidates(r1);
+            CHECK(!c1.empty() && c1[0].text == "\xE5\x85\xAC\xE5\xBC\x8F");
+            CHECK(FindCommit(engine.Select(np_sess, 0)) == "\xE5\x85\xAC\xE5\xBC\x8F");
+
+            // Pure TSF OnTestKeyDown(VK_RETURN) sends "\n" boundary marker (no hook!)
+            engine.Surrounding(np_sess, "\n", "");
+
+            TypeAscii(engine, np_sess, "shuangfang");
+            CHECK(FindCommit(engine.Select(np_sess, 0)) == "\xE5\x8F\x8C\xE6\x96\xB9");
+            TypeAscii(engine, np_sess, "dacheng");
+            CHECK(FindCommit(engine.Select(np_sess, 0)) == "\xE8\xBE\xBE\xE6\x88\x90");
+            KeyResult r2 = TypeAscii(engine, np_sess, "gongshi");
+            auto c2 = FindCandidates(r2);
+            CHECK(!c2.empty() && c2[0].text == "\xE5\x85\xB1\xE8\xAF\x86");
+            CHECK(FindCommit(engine.Select(np_sess, 0)) == "\xE5\x85\xB1\xE8\xAF\x86");
+
+            engine.Surrounding(np_sess, "\n", "");
+
+            TypeAscii(engine, np_sess, "wuyefei");
+            CHECK(FindCommit(engine.Select(np_sess, 0)) == "\xE7\x89\xA9\xE4\xB8\x9A\xE8\xB4\xB9");
+            TypeAscii(engine, np_sess, "shouzhi");
+            CHECK(FindCommit(engine.Select(np_sess, 0)) == "\xE6\x94\xB6\xE6\x94\xAF");
+            TypeAscii(engine, np_sess, "de");
+            CHECK(FindCommit(engine.Select(np_sess, 0)) == "\xE7\x9A\x84");
+            KeyResult r3 = TypeAscii(engine, np_sess, "gongshi");
+            auto c3 = FindCandidates(r3);
+            CHECK(!c3.empty() && c3[0].text == "\xE5\x85\xAC\xE7\xA4\xBA");
+            PressVKey(engine, np_sess, VK_ESCAPE);
+        }
+        engine.CloseSession(np_sess);
     }
 
     engine.CloseSession(session);

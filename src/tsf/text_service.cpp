@@ -493,21 +493,32 @@ public:
             last_caret_ = caret;
             IpcClient::Instance().SendCaret(session_, caret);
         }
-        // The same read keeps smart punctuation current when the caret moved
-        // or the app typed on its own without going through the IME.
-        context_before_ = before;
-        context_after_ = after;
+        // Update cached surrounding context only if the host actually supports
+        // TSF text reads (non-empty read or previously observed non-empty text).
+        // Hosts without a readable TSF document buffer (e.g. WindowsTerminal,
+        // ConPTY, games) always return empty strings; overwriting context_before_
+        // would wipe the commit history accumulated by CommitInContext.
+        if (!before.empty() || !after.empty()) {
+            host_has_surrounding_ = true;
+            context_before_ = before;
+            context_after_ = after;
+        } else if (host_has_surrounding_) {
+            context_before_.clear();
+            context_after_.clear();
+        } else {
+            return;
+        }
         // Focusing a field must not pop a strip on its own: the first read is
         // only the baseline the next ones compare against.
         const bool baseline = !reported_valid_;
         reported_valid_ = true;
         // Only the text before the caret drives predictions; an edit after the
         // caret does not change what should follow it.
-        if (before == reported_before_) return;
-        reported_before_ = before;
+        if (context_before_ == reported_before_) return;
+        reported_before_ = context_before_;
         if (baseline) return;
-        IpcClient::Instance().Surrounding(session_, ToUtf8(before),
-                                          ToUtf8(after));
+        IpcClient::Instance().Surrounding(session_, ToUtf8(context_before_),
+                                          ToUtf8(context_after_));
     }
 
     // ---- ITfThreadMgrEventSink ------------------------------------------
@@ -574,7 +585,34 @@ public:
             return S_OK;
         }
         if (shift_down_) shift_used_ = true;
-        *eaten = ShouldClaim(vkey, lparam) ? TRUE : FALSE;
+        const bool claim = ShouldClaim(vkey, lparam);
+        // Pure TSF (no hook): when idle in hosts without readable TSF document
+        // buffers (e.g. Notepad4/Scintilla, WindowsTerminal), unclaimed Enter
+        // or caret navigation invalidates the previous line's context. Notify
+        // the engine with a "\n" boundary marker so neural rolling context resets.
+        if (!claim && !composition_ && !host_has_surrounding_ &&
+            (lparam & 0x80000000) == 0) {
+            if (vkey == VK_RETURN || vkey == VK_ESCAPE ||
+                vkey == VK_LEFT || vkey == VK_RIGHT ||
+                vkey == VK_UP || vkey == VK_DOWN ||
+                vkey == VK_HOME || vkey == VK_END) {
+                if (!context_before_.empty() || !reported_before_.empty()) {
+                    context_before_.clear();
+                    reported_before_.clear();
+                    if (session_) {
+                        IpcClient::Instance().Surrounding(session_, "\n", "");
+                    }
+                }
+            } else if (vkey == VK_BACK && !context_before_.empty()) {
+                context_before_.pop_back();
+                reported_before_ = context_before_;
+                if (session_) {
+                    IpcClient::Instance().Surrounding(
+                        session_, ToUtf8(context_before_), "");
+                }
+            }
+        }
+        *eaten = claim ? TRUE : FALSE;
         return S_OK;
     }
     STDMETHODIMP OnTestKeyUp(ITfContext*, WPARAM vkey, LPARAM,
@@ -610,14 +648,30 @@ public:
         if (!ShouldClaim(vkey, lparam) || !session_) return S_OK;
 
         const std::string text = KeyText(vkey, lparam);
-        // Smart punctuation decides from the caret's neighbourhood; a click or
-        // paste can move it between polls. Refresh for printable symbols so the
-        // plugin sees the real context. This is a mechanical read: no key
-        // semantics are inferred here.
-        if (!composition_ && IsSymbolCharacter(text) && context_) {
-            RequestEdit([&](TfEditCookie ec) {
-                ReadSurrounding(ec, &context_before_, &context_after_);
-            }, true);
+        // Smart punctuation and neural context reranking decide from the
+        // caret's neighbourhood; a click or paste can move it between polls.
+        // Refresh before the first symbol or letter of a new composition so
+        // plugins see the real left/right context on keystroke #1.
+        const bool is_ascii_letter =
+            text.size() == 1 &&
+            ((text[0] >= 'a' && text[0] <= 'z') ||
+             (text[0] >= 'A' && text[0] <= 'Z'));
+        if (!composition_ && (IsSymbolCharacter(text) || is_ascii_letter) &&
+            context_) {
+            std::wstring read_before;
+            std::wstring read_after;
+            if (SUCCEEDED(RequestEdit([&](TfEditCookie ec) {
+                    ReadSurrounding(ec, &read_before, &read_after);
+                }, true))) {
+                if (!read_before.empty() || !read_after.empty()) {
+                    host_has_surrounding_ = true;
+                    context_before_ = std::move(read_before);
+                    context_after_ = std::move(read_after);
+                } else if (host_has_surrounding_) {
+                    context_before_.clear();
+                    context_after_.clear();
+                }
+            }
         }
 
         KeyEvent event;
@@ -980,6 +1034,33 @@ private:
 
     void ReadFromEdge(TfEditCookie ec, ITfRange* anchor, bool before,
                       ULONG count, std::wstring* out) {
+        // First try shifting directly from `anchor` so long documents read the
+        // `count` chars immediately adjacent to the caret (not the document head).
+        ComPtr<ITfRange> range;
+        if (SUCCEEDED(anchor->Clone(&range)) && range &&
+            SUCCEEDED(range->Collapse(
+                ec, before ? TF_ANCHOR_START : TF_ANCHOR_END))) {
+            LONG shifted = 0;
+            const HRESULT moved =
+                before ? range->ShiftStart(ec, -static_cast<LONG>(count),
+                                           &shifted, nullptr)
+                       : range->ShiftEnd(ec, static_cast<LONG>(count),
+                                         &shifted, nullptr);
+            if (SUCCEEDED(moved) && shifted != 0) {
+                std::wstring text(count, L'\0');
+                ULONG got = 0;
+                if (SUCCEEDED(
+                        range->GetText(ec, 0, text.data(), count, &got))) {
+                    text.resize(got);
+                    *out = std::move(text);
+                    return;
+                }
+            }
+        }
+
+        // Fallback for RichEdit right after commit, where shifting the
+        // selection range itself yields shifted == 0: anchor to the document
+        // edge and read the tail (for `before`) or head (for `after`).
         ComPtr<ITfRange> edge;
         const HRESULT found =
             before ? context_->GetStart(ec, edge.GetAddressOf())
@@ -989,18 +1070,50 @@ private:
             before ? edge->ShiftEndToRange(ec, anchor, TF_ANCHOR_START)
                    : edge->ShiftStartToRange(ec, anchor, TF_ANCHOR_END);
         if (FAILED(pinned)) return;
-        const LONG request =
-            before ? -static_cast<LONG>(count) : static_cast<LONG>(count);
-        LONG shifted = 0;
-        const HRESULT moved =
-            before ? edge->ShiftStart(ec, request, &shifted, nullptr)
-                   : edge->ShiftEnd(ec, request, &shifted, nullptr);
-        if (FAILED(moved)) return;
-        std::wstring text(count, L'\0');
-        ULONG got = 0;
-        if (FAILED(edge->GetText(ec, 0, text.data(), count, &got))) return;
-        text.resize(got);
-        *out = std::move(text);
+        if (!before) {
+            std::wstring text(count, L'\0');
+            ULONG got = 0;
+            if (FAILED(edge->GetText(ec, 0, text.data(), count, &got))) return;
+            text.resize(got);
+            *out = std::move(text);
+            return;
+        }
+        // `edge` spans [doc_start, anchor_start]. Try collapsing to its end and
+        // shifting start back by `count`; if the host blocks that, scan forward
+        // in bounded chunks keeping the last `count` code units.
+        ComPtr<ITfRange> tail;
+        if (SUCCEEDED(edge->Clone(&tail)) && tail &&
+            SUCCEEDED(tail->Collapse(ec, TF_ANCHOR_END))) {
+            LONG shifted = 0;
+            if (SUCCEEDED(tail->ShiftStart(ec, -static_cast<LONG>(count),
+                                           &shifted, nullptr)) &&
+                shifted != 0) {
+                std::wstring text(count, L'\0');
+                ULONG got = 0;
+                if (SUCCEEDED(tail->GetText(ec, 0, text.data(), count, &got))) {
+                    text.resize(got);
+                    *out = std::move(text);
+                    return;
+                }
+            }
+        }
+        std::wstring rolling;
+        wchar_t chunk[256];
+        for (int iter = 0; iter < 128; ++iter) {
+            ULONG got = 0;
+            if (FAILED(edge->GetText(ec, TF_TF_MOVESTART, chunk, 256, &got)) ||
+                got == 0) {
+                break;
+            }
+            rolling.append(chunk, got);
+            if (rolling.size() > count * 2) {
+                rolling.erase(0, rolling.size() - count);
+            }
+        }
+        if (rolling.size() > count) {
+            rolling.erase(0, rolling.size() - count);
+        }
+        *out = std::move(rolling);
     }
 
     // The engine pipe is up: adopt its settings and, if a document already has
@@ -1054,6 +1167,7 @@ private:
                          ToUtf8(app_));
             reported_before_.clear();
             reported_valid_ = false;
+            host_has_surrounding_ = false;
             last_caret_ = RECT{};
             if (notify_hwnd_) {
                 SetTimer(notify_hwnd_, kSurroundingTimer, kSurroundingPollMs,
@@ -1081,6 +1195,7 @@ private:
         context_after_.clear();
         reported_before_.clear();
         reported_valid_ = false;
+        host_has_surrounding_ = false;
         last_caret_ = RECT{};
         context_.Reset();
         document_.Reset();
@@ -1161,13 +1276,23 @@ private:
                 return;
             }
             // Read the text around the caret now, while the composition is
-            // still empty. It is reported after the commit with the committed
-            // word appended.
-            ReadSurrounding(ec, &context_before_, &context_after_);
+            // still empty. Preserve CommitInContext's accumulated prefix when
+            // the host has no readable TSF document buffer (e.g. terminals).
+            std::wstring read_before;
+            std::wstring read_after;
+            ReadSurrounding(ec, &read_before, &read_after);
+            if (!read_before.empty() || !read_after.empty()) {
+                host_has_surrounding_ = true;
+                context_before_ = std::move(read_before);
+                context_after_ = std::move(read_after);
+            } else if (host_has_surrounding_) {
+                context_before_.clear();
+                context_after_.clear();
+            }
             // Push it to the engine now, too: an idle poll skips while a
             // composition is up, so without this the pinyin rank plugins would
             // see a stale (or empty) prefix for the whole composition and the
-            // context n-gram LM could not use the text before the caret.
+            // context LM could not use the text before the caret.
             if (session_) {
                 reported_before_ = context_before_;
                 reported_valid_ = true;
@@ -1267,8 +1392,18 @@ private:
             remember(text);
         } else if (context_ && !text.empty()) {
             // No composition to anchor the read: the selection is the app's
-            // caret here, so the surrounding text can be read directly.
-            ReadSurrounding(ec, &context_before_, &context_after_);
+            // caret here, so read surrounding text when the host supports it.
+            std::wstring read_before;
+            std::wstring read_after;
+            ReadSurrounding(ec, &read_before, &read_after);
+            if (!read_before.empty() || !read_after.empty()) {
+                host_has_surrounding_ = true;
+                context_before_ = std::move(read_before);
+                context_after_ = std::move(read_after);
+            } else if (host_has_surrounding_) {
+                context_before_.clear();
+                context_after_.clear();
+            }
             // RichEdit rejects a null output range even with TF_IAS_NOQUERY,
             // so ask for the range; it also leaves the selection where it was,
             // which would put the next character before this one.
@@ -1556,6 +1691,7 @@ private:
     // the first read after a session starts: that read is only the baseline.
     std::wstring reported_before_;
     bool reported_valid_ = false;
+    bool host_has_surrounding_ = false;
     RECT last_caret_{};
     bool thread_focused_ = false;
     TfGuidAtom attr_atom_ = 0;

@@ -1617,16 +1617,27 @@ void HandleMessage(Client* client, const Message& request) {
             // the strip here.
             std::string before, after;
             if (!reader.Str(&before) || !reader.Str(&after)) return;
+            bool blocked_ui = false;
+            bool composing = false;
             {
                 // An active preedit, URL strip, or clipboard panel owns the
                 // candidate window; prediction must not overwrite it.
                 std::lock_guard<std::mutex> lock(g_state_mutex);
                 const auto it = g_ui.find(request.session);
-                if (it != g_ui.end() &&
-                    (it->second.url_mode || it->second.clipboard_mode ||
-                     !it->second.composition.empty())) {
-                    return;
+                if (it != g_ui.end()) {
+                    blocked_ui = it->second.url_mode || it->second.clipboard_mode;
+                    composing = !it->second.composition.empty();
                 }
+            }
+            if (blocked_ui) return;
+            if (composing) {
+                // Keep frame.context up to date for rank plugins without
+                // running a predict pass that would clobber the active list.
+                if (!before.empty() || !after.empty()) {
+                    CoreEngine::Instance().SetSurroundingHint(
+                        request.session, before, after);
+                }
+                return;
             }
             const KeyResult result =
                 CoreEngine::Instance().Surrounding(request.session, before, after);

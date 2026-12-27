@@ -160,6 +160,27 @@ set_target_properties(pime_tsf PROPERTIES
 )
 
 # ---------------------------------------------------------------------------
+# Native ml.infer backend: pime_ml_ime.dll (IME-5.5M-Nano / IME-32.5M-Pro)
+# ---------------------------------------------------------------------------
+add_library(pime_ml_ime SHARED
+    src/backends/ime/ime_engine.c
+    src/backends/ime/pime_ml_ime.c
+)
+target_include_directories(pime_ml_ime PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/backends/ime"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../pime-core/include"
+)
+target_compile_definitions(pime_ml_ime PRIVATE
+    PIME_SHARED PIME_CORE_BUILD _CRT_SECURE_NO_WARNINGS
+)
+target_compile_options(pime_ml_ime PRIVATE /utf-8 /W3)
+set_target_properties(pime_ml_ime PROPERTIES
+    C_STANDARD 11
+    OUTPUT_NAME "pime_ml_ime"
+    PREFIX ""
+)
+
+# ---------------------------------------------------------------------------
 # Engine process: owns pime-core for every host, hot-updatable on its own.
 # ---------------------------------------------------------------------------
 add_executable(pime_engine WIN32
@@ -261,7 +282,12 @@ add_custom_target(pime_dist ALL
             "-DSOURCE=$<TARGET_FILE:pime_engine>"
             "-DDEST_DIR=${PIME_DIST_DIR}"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/StageBinary.cmake"
-    DEPENDS pime_tsf pime pime_engine
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${PIME_DIST_DIR}/backends"
+    COMMAND "${CMAKE_COMMAND}"
+            "-DSOURCE=$<TARGET_FILE:pime_ml_ime>"
+            "-DDEST_DIR=${PIME_DIST_DIR}/backends"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/StageBinary.cmake"
+    DEPENDS pime_tsf pime pime_engine pime_ml_ime
     COMMENT "Staging PIME into ${PIME_DIST_DIR}"
 )
 

@@ -429,10 +429,13 @@ struct CoreEngine::Impl {
         core_config.version = PIME_ABI_MAJOR;
         const std::string data_dir = CorePath(config.data_dir);
         const std::string plugin_dir = CorePath(PathJoin(config.data_dir, L"plugins"));
+        const std::string backend_dir = CorePath(PathJoin(config.resources_dir, L"backends"));
         core_config.data_dir = data_dir.c_str();
         core_config.data_dir_len = static_cast<uint32_t>(data_dir.size());
         core_config.plugin_dir = plugin_dir.c_str();
         core_config.plugin_dir_len = static_cast<uint32_t>(plugin_dir.size());
+        core_config.backend_dir = backend_dir.c_str();
+        core_config.backend_dir_len = static_cast<uint32_t>(backend_dir.size());
         core_config.log_level = PIME_LOG_INFO;
         core_config.flags = PIME_FLAG_ALLOW_INSECURE;
         core_config.memory_budget_mb = 256;
@@ -477,9 +480,9 @@ struct CoreEngine::Impl {
         static const char* const kCapabilities[] = {
             "input.read",   "workspace",     "output.emit", "asset.read",
             "store.kv",     "time",          "context.read", "surrounding.read",
-            "audio.capture", "audio.pcm",    "log",         "thread",
-            "random",       "net.ws",        "net.wss",     "compress.gzip",
-            "crypto.*",
+            "ml.infer",     "audio.capture", "audio.pcm",    "log",
+            "thread",       "random",        "net.ws",       "net.wss",
+            "compress.gzip", "crypto.*",
         };
         for (const char* capability : kCapabilities) {
             pime_core_permission(core, capability,
@@ -991,6 +994,26 @@ KeyResult CoreEngine::Surrounding(SessionId id, const std::string& before,
         }
     });
     return result;
+}
+
+void CoreEngine::SetSurroundingHint(SessionId id, const std::string& before,
+                                    const std::string& after) {
+    if (!impl_ || !impl_->ready) return;
+    impl_->Run([&] {
+        Session* session = impl_->Find(id);
+        if (!session) return;
+        pime_text before_text{};
+        before_text.size = sizeof(before_text);
+        before_text.version = PIME_ABI_MAJOR;
+        before_text.text = before.empty() ? nullptr : before.data();
+        before_text.text_len = static_cast<uint32_t>(before.size());
+        pime_text after_text{};
+        after_text.size = sizeof(after_text);
+        after_text.version = PIME_ABI_MAJOR;
+        after_text.text = after.empty() ? nullptr : after.data();
+        after_text.text_len = static_cast<uint32_t>(after.size());
+        pime_core_surrounding_hint(session->session, &before_text, &after_text);
+    });
 }
 
 KeyResult CoreEngine::Focus(SessionId id, bool focused) {

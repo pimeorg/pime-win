@@ -128,6 +128,10 @@ public:
     // strip the returned commands hide the prediction-only one.
     KeyResult Surrounding(SessionId session, const std::string& before,
                           const std::string& after);
+    // Updates frame.context surrounding text without dispatching a prediction
+    // pass (used when surrounding arrives while a composition is already up).
+    void SetSurroundingHint(SessionId session, const std::string& before,
+                            const std::string& after);
     // Focus events reach the plugins too: losing focus can flush a URL the
     // chain owns, so the commands it emits are returned.
     KeyResult Focus(SessionId session, bool focused);

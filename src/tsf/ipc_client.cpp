@@ -485,7 +485,8 @@ void IpcClient::Focus(SessionId session, bool focused,
         return;
     }
     ByteReader reader(reply.payload.data(), reply.payload.size());
-    if (commands) DecodeCommands(reader, commands);
+    std::vector<UiCommand> discarded;
+    DecodeCommands(reader, commands ? commands : &discarded);
     InputState state;
     if (DecodeInputState(reader, &state)) {
         std::lock_guard<std::mutex> lock(sessions_mutex_);
@@ -508,7 +509,8 @@ void IpcClient::SetMode(SessionId session, const RECT& caret, bool chinese,
         return;
     }
     ByteReader reader(reply.payload.data(), reply.payload.size());
-    if (commands) DecodeCommands(reader, commands);
+    std::vector<UiCommand> discarded;
+    DecodeCommands(reader, commands ? commands : &discarded);
     InputState state;
     if (DecodeInputState(reader, &state)) {
         std::lock_guard<std::mutex> lock(sessions_mutex_);

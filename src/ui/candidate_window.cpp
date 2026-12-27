@@ -970,6 +970,9 @@ void CandidateWindow::ShowClipboard(const std::vector<CandidateItem>& items,
     if (anchored) {
         ClampOriginToMonitor();
         Paint();
+        SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE |
+                         (standalone_focus_ ? 0u : SWP_NOACTIVATE));
     } else {
         user_dragged_ = false;
         clipboard_opened_tick_ = GetTickCount64();
@@ -1420,8 +1423,22 @@ void CandidateWindow::ShowAt(const RECT& caret) {
     origin_x_ = static_cast<int>(std::lround(x));
     origin_y_ = static_cast<int>(std::lround(y));
     Paint();
-    if (!visible_ || standalone_focus_) {
-        ShowWindow(hwnd_, standalone_focus_ ? SW_SHOW : SW_SHOWNOACTIVATE);
+    // Always assert HWND_TOPMOST via SetWindowPos instead of relying solely on
+    // ShowWindow: ShowWindow honors STARTUPINFO.wShowWindow on the first call
+    // and never re-promotes a hidden WS_EX_TOPMOST window back above normal
+    // desktop windows if DWM/fullscreen/remote-desktop reordered Z-order.
+    const UINT swp_flags = SWP_NOMOVE | SWP_NOSIZE |
+                           (standalone_focus_ ? 0u : SWP_NOACTIVATE) |
+                           (!visible_ || standalone_focus_ ? SWP_SHOWWINDOW : 0u);
+    SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0, swp_flags);
+    // Guard against Win32 ghost-topmost state (WS_EX_TOPMOST set while Z-ordered
+    // below non-topmost windows): bounce NOTOPMOST -> TOPMOST to force promotion.
+    if (const HWND prev = GetWindow(hwnd_, GW_HWNDPREV);
+        prev && (GetWindowLongPtrW(prev, GWL_EXSTYLE) & WS_EX_TOPMOST) == 0) {
+        SetWindowPos(hwnd_, HWND_NOTOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        SetWindowPos(hwnd_, HWND_TOPMOST, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
     visible_ = true;
 }
