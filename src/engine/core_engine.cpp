@@ -715,9 +715,15 @@ pime_status SinkHideCandidates(void* ud) {
 // A single key may produce several commits (the core replays Space before a
 // mark); the shell applies one textual commit per edit, so fold them in order.
 void CollapseCommits(std::vector<UiCommand>* commands) {
+    size_t last_comp = static_cast<size_t>(-1);
+    for (size_t i = 0; i < commands->size(); ++i) {
+        if ((*commands)[i].kind == UiKind::Composition) last_comp = i;
+    }
     std::vector<UiCommand> out;
     size_t at = static_cast<size_t>(-1);
-    for (UiCommand& command : *commands) {
+    for (size_t i = 0; i < commands->size(); ++i) {
+        UiCommand& command = (*commands)[i];
+        if (command.kind == UiKind::Composition && i != last_comp) continue;
         if (command.kind == UiKind::Commit) {
             if (at == static_cast<size_t>(-1)) {
                 at = out.size();

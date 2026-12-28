@@ -753,7 +753,9 @@ static pime_status backend_run_v4(
         if (beam_width > 12) beam_width = 12;
         ime_v4_cand_t out_c[192];
         int nc = ime_v4_decode_stream(ctx, keys ? keys : "", beam_width, top_k, temperature, out_c);
-        cw_head(&w, 5, 2);
+        const char *preedit = ime_v4_ctx_last_preedit(ctx);
+        cw_head(&w, 5, 3);
+        cw_str(&w, "preedit"); cw_str(&w, preedit ? preedit : (keys ? keys : ""));
         cw_str(&w, "items"); cw_head(&w, 4, (uint64_t)nc);
         for (int i = 0; i < nc; i++) {
             cw_head(&w, 5, 7);

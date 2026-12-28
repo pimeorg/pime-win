@@ -131,6 +131,7 @@ IME_V4_API int ime_v4_ctx_sync_prefix(ime_v4_ctx_t *ctx, const char *utf8_text, 
 IME_V4_API int ime_v4_ctx_set_fim(ime_v4_ctx_t *ctx, const char *left_utf8, const char *right_utf8, int domain_tok_id);
 IME_V4_API int ime_v4_ctx_rollback(ime_v4_ctx_t *ctx, int n_tokens);
 IME_V4_API const float *ime_v4_ctx_last_logits(const ime_v4_ctx_t *ctx);
+IME_V4_API const char *ime_v4_ctx_last_preedit(const ime_v4_ctx_t *ctx);
 
 /* Arbitrary-position Cursor Next-Token Association (end-of-sentence OR mid-sentence FIM) */
 IME_V4_API int ime_v4_predict_next(ime_v4_ctx_t *ctx, int top_k, float temperature, ime_v4_pred_t *out_preds);

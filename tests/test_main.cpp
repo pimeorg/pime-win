@@ -287,7 +287,7 @@ void TestCoreEngineEndToEnd() {
     // 1. Pinyin composition + Space commit
     KeyResult r = TypeAscii(engine, session, "nihao");
     CHECK(r.handled);
-    CHECK(FindComposition(r) == "ni hao");
+    CHECK(FindComposition(r) == "ni'hao");
     const auto cands = FindCandidates(r);
     CHECK(!cands.empty() && cands[0].text == "\xE4\xBD\xA0\xE5\xA5\xBD");
     r = PressVKey(engine, session, VK_SPACE);
@@ -361,7 +361,7 @@ void TestCoreEngineEndToEnd() {
     TypeAscii(engine, session, "nihao");
     r = PressVKey(engine, session, VK_BACK);
     CHECK(r.handled);
-    CHECK(FindComposition(r) == "ni ha");
+    CHECK(FindComposition(r) == "ni'ha");
     r = PressVKey(engine, session, VK_ESCAPE);
     CHECK(r.handled);
     CHECK(FindCommit(r).empty());
@@ -1155,7 +1155,7 @@ void TestCoreEngineEndToEnd() {
                     // Partial select must NOT commit yet; it locks "人工智能" in preedit and decodes "damoxing"
                     CHECK(FindCommit(after_part).empty());
                     CHECK(FindComposition(after_part) ==
-                          "\xE4\xBA\xBA\xE5\xB7\xA5\xE6\x99\xBA\xE8\x83\xBD da mo xing");
+                          "\xE4\xBA\xBA\xE5\xB7\xA5\xE6\x99\xBA\xE8\x83\xBD" "da'mo'xing");
                     const auto rem_cs = FindCandidates(after_part);
                     CHECK(!rem_cs.empty() &&
                           rem_cs[0].text == "\xE5\xA4\xA7\xE6\xA8\xA1\xE5\x9E\x8B"); // 大模型
@@ -1199,10 +1199,12 @@ void TestCoreEngineEndToEnd() {
 
                 KeyResult vuer = TypeAsciiWithCtx(engine, ux_sess, "vue", "", "");
                 CHECK(!FindCandidates(vuer).empty());
+                CHECK(FindComposition(vuer) == "vue");
                 PressVKey(engine, ux_sess, VK_ESCAPE);
 
                 KeyResult vscr = TypeAsciiWithCtx(engine, ux_sess, "vscode", "", "");
                 CHECK(!FindCandidates(vscr).empty());
+                CHECK(FindComposition(vscr) == "vscode");
                 PressVKey(engine, ux_sess, VK_ESCAPE);
 
                 // Real v-mode number/math still works ("v123")
@@ -1242,6 +1244,32 @@ void TestCoreEngineEndToEnd() {
                 }
                 CHECK(has_laugh_emoji);
                 PressVKey(engine, ux_sess, VK_ESCAPE);
+
+                // (7) Decoder-aligned "'" syllable & Jianpin initial segmentation (matching #1 neural candidate!)
+                engine.Focus(ux_sess, false);
+                engine.Focus(ux_sess, true);
+                KeyResult seg1 = TypeAsciiWithCtx(engine, ux_sess, "zheswxsrfwqzuobddxiaog", "", "");
+                CHECK(FindComposition(seg1) == "zhe's'w'x's'r'f'w'q'zuo'b'd'd'xiao'g");
+                const auto seg1cs = FindCandidates(seg1);
+                CHECK(!seg1cs.empty() &&
+                      seg1cs[0].text == "\xE8\xBF\x99\xE6\x98\xAF\xE5\xBE\xAE\xE4\xBF\xA1\xE8\xBE\x93\xE5\x85\xA5\xE6\xB3\x95\xE5\xAE\x8C\xE5\x85\xA8\xE5\x81\x9A\xE4\xB8\x8D\xE5\x88\xB0\xE7\x9A\x84\xE6\x95\x88\xE6\x9E\x9C");
+                PressVKey(engine, ux_sess, VK_ESCAPE);
+
+                KeyResult seg2 = TypeAsciiWithCtx(engine, ux_sess, "zheswxsrfwqzbddxiaog", "", "");
+                CHECK(FindComposition(seg2) == "zhe's'w'x's'r'f'w'q'z'b'd'd'xiao'g");
+                PressVKey(engine, ux_sess, VK_ESCAPE);
+
+                KeyResult seg3 = TypeAsciiWithCtx(engine, ux_sess, "fangan", "", "");
+                CHECK(FindComposition(seg3) == "fang'an");
+                PressVKey(engine, ux_sess, VK_ESCAPE);
+
+                KeyResult seg4 = TypeAsciiWithCtx(engine, ux_sess, "zhongwenheenglish", "", "");
+                CHECK(FindComposition(seg4) == "zhong'wen'he'english");
+                PressVKey(engine, ux_sess, VK_ESCAPE);
+
+                KeyResult seg5 = TypeAsciiWithCtx(engine, ux_sess, "woyongiPhone", "", "");
+                CHECK(FindComposition(seg5) == "wo'yong'iPhone");
+                PressVKey(engine, ux_sess, VK_ESCAPE);
             }
         }
         engine.CloseSession(ux_sess);
@@ -1256,9 +1284,9 @@ void TestCoreEngineEndToEnd() {
             KeyResult sp1 = TypeAscii(engine, sp_sess, "v");
             CHECK(FindComposition(sp1) == "zh");
             CHECK(!FindCandidates(sp1).empty());
-            // Complete "vsgo" -> "zhong guo" -> "中国"
+            // Complete "vsgo" -> "zhong'guo" -> "中国"
             KeyResult sp2 = TypeAscii(engine, sp_sess, "sgo");
-            CHECK(FindComposition(sp2) == "zhong guo");
+            CHECK(FindComposition(sp2) == "zhong'guo");
             const auto spcs = FindCandidates(sp2);
             CHECK(!spcs.empty() && spcs[0].text == "\xE4\xB8\xAD\xE5\x9B\xBD"); // 中国
             CHECK(FindCommit(PressVKey(engine, sp_sess, VK_SPACE)) == "\xE4\xB8\xAD\xE5\x9B\xBD");

@@ -49,10 +49,15 @@ bool IsVMode(const std::string& composition) {
         (composition[0] != 'v' && composition[0] != 'V')) {
         return false;
     }
-    const char c1 = composition[1];
-    const bool second_alpha =
-        (c1 >= 'a' && c1 <= 'z') || (c1 >= 'A' && c1 <= 'Z');
-    return !second_alpha;
+    size_t idx = 1;
+    while (idx < composition.size() &&
+           (composition[idx] == ' ' || composition[idx] == '\'')) {
+        ++idx;
+    }
+    if (idx >= composition.size()) return false;
+    const char c1 = composition[idx];
+    return (c1 >= '0' && c1 <= '9') || c1 == '+' || c1 == '-' ||
+           c1 == '.' || c1 == '(';
 }
 
 bool IsVLead(const std::string& composition) {
@@ -64,7 +69,7 @@ std::string StripPreeditSpaces(const std::string& comp) {
     std::string out;
     out.reserve(comp.size());
     for (char ch : comp) {
-        if (ch == ' ') continue;
+        if (ch == ' ' || ch == '\'') continue;
         out.push_back(ch);
     }
     return out;
