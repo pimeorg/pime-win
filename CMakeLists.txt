@@ -160,10 +160,11 @@ set_target_properties(pime_tsf PROPERTIES
 )
 
 # ---------------------------------------------------------------------------
-# Native ml.infer backend: pime_ml_ime.dll (IME-5.5M-Nano / IME-32.5M-Pro)
+# Native ml.infer backend: pime_ml_ime.dll (V3 IMEB0001 + V4 IMEB0002 AVX2)
 # ---------------------------------------------------------------------------
 add_library(pime_ml_ime SHARED
     src/backends/ime/ime_engine.c
+    src/backends/ime/ime_engine_v4.c
     src/backends/ime/pime_ml_ime.c
 )
 target_include_directories(pime_ml_ime PRIVATE

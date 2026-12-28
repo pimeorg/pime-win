@@ -1,0 +1,204 @@
+/*
+ * ime_engine_v4.h - Zero-dependency C11 Multi-Threaded SIMD Inference & Streaming
+ * Mixed-Pinyin / Mixed-English Lattice Runtime for IME V4 (.imebin v2 / IMEB0002).
+ *
+ * Supports:
+ *   - Dense V4 models (`IME-Mini-14M` ~10MB Q4, `IME-Mid-36M` ~26MB Q4)
+ *   - DeepSeek-style Aux-Loss-Free Sparse MoE (`IME-MoE-148M-A23M` ~93MB Q4, `IME-MoE-Proto-32M`)
+ *   - Multi-threaded AVX2+FMA / ARM64 NEON / WASM SIMD128 Q4_G32 & W8 GEMV
+ *   - V4 Pure Single-Char CJK + EN-BPE Embedded Tokenizer (exact match with tokenizer_v4.json)
+ *   - Embedded PYAX Pinyin table + Prefix-Tree KV-Cache Streaming Mixed-Pinyin & English Beam
+ *   - Exact Chain-Rule (lp=0.0) Candidate Rescoring & Arbitrary-Position Cursor FIM Association
+ */
+
+#ifndef IME_ENGINE_V4_H
+#define IME_ENGINE_V4_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#if defined(_WIN32) && defined(IME_V4_BUILD_DLL)
+#define IME_V4_API __declspec(dllexport)
+#elif defined(_WIN32) && defined(IME_V4_USE_DLL)
+#define IME_V4_API __declspec(dllimport)
+#else
+#define IME_V4_API
+#endif
+
+/* V4 Reserved Special Token IDs (identical to ime/config_v4.py) */
+#define IME_V4_TOK_PAD        0
+#define IME_V4_TOK_BOS        1
+#define IME_V4_TOK_EOS        2
+#define IME_V4_TOK_PRE        3
+#define IME_V4_TOK_SUF        4
+#define IME_V4_TOK_MID        5
+#define IME_V4_TOK_APP_IM     6
+#define IME_V4_TOK_APP_DOC    7
+#define IME_V4_TOK_APP_CODE   8
+#define IME_V4_TOK_APP_SEARCH 9
+#define IME_V4_TOK_APP_MAIL   10
+#define IME_V4_TOK_APP_TERM   11
+
+/* Typo correction & fuzzy pinyin option bitmask */
+#define IME_V4_OPT_TYPO_CORRECTION  (1u << 0)  /* QWERTY neighbor, transposition, omission, double-tap, cross-syllable swap */
+#define IME_V4_OPT_FUZZY_ZH_Z       (1u << 1)  /* zh<->z, ch<->c, sh<->s */
+#define IME_V4_OPT_FUZZY_N_L        (1u << 2)  /* n<->l */
+#define IME_V4_OPT_FUZZY_F_H        (1u << 3)  /* f<->h */
+#define IME_V4_OPT_FUZZY_NG_N       (1u << 4)  /* an<->ang, en<->eng, in<->ing, ian<->iang, uan<->uang */
+#define IME_V4_OPT_EN_TYPO          (1u << 5)  /* English 1-edit typo (pyhton->Python, deubg->debug, reveiw->review) */
+#define IME_V4_OPT_FUZZY_ALL        (IME_V4_OPT_FUZZY_ZH_Z | IME_V4_OPT_FUZZY_N_L | IME_V4_OPT_FUZZY_F_H | IME_V4_OPT_FUZZY_NG_N)
+#define IME_V4_OPT_DEFAULT          (IME_V4_OPT_TYPO_CORRECTION | IME_V4_OPT_EN_TYPO)
+
+typedef struct ime_v4_model ime_v4_model_t;
+typedef struct ime_v4_ctx ime_v4_ctx_t;
+typedef struct ime_v4_user_dict ime_v4_user_dict_t;
+
+typedef struct {
+    uint32_t version;
+    uint32_t quant_mode;     /* 1=W8, 2=Q4_G32 */
+    uint32_t vocab_size;
+    uint32_t emb_dim;
+    uint32_t hidden_dim;
+    uint32_t n_layers;
+    uint32_t n_heads;
+    uint32_t n_kv_heads;
+    uint32_t head_dim;
+    uint32_t ffn_dim;
+    uint32_t max_seq_len;
+    uint32_t mtp_heads;
+    uint32_t n_experts;      /* 0 = Dense, >0 = DeepSeek-style Sparse MoE */
+    uint32_t top_k;
+    uint32_t ffn_shared;
+    uint32_t ffn_expert;
+    uint32_t pyax_entries;   /* Number of CJK chars indexed in PYAX */
+} ime_v4_model_info_t;
+
+typedef struct {
+    char text[128];
+    float logp;
+    float prob;              /* Calibrated softmax probability over Top-K */
+    int is_english;
+    int n_tokens;
+    int is_typo;             /* 1 if typo-correction arc was used on this path */
+} ime_v4_cand_t;
+
+typedef struct {
+    uint16_t token_id;
+    float prob;
+    float logit;
+    char text[64];
+} ime_v4_pred_t;
+
+/* Model lifecycle (thread-safe read-only mmap model) */
+IME_V4_API ime_v4_model_t *ime_v4_model_load_file(const char *path);
+IME_V4_API ime_v4_model_t *ime_v4_model_load_memory(const uint8_t *data, size_t size);
+IME_V4_API void ime_v4_model_free(ime_v4_model_t *model);
+IME_V4_API void ime_v4_model_get_info(const ime_v4_model_t *model, ime_v4_model_info_t *out_info);
+
+/* Optional external English frequency lexicon (TSV or 1-word-per-line) for mixed CN-EN prefix completion */
+IME_V4_API int ime_v4_model_load_en_dict(ime_v4_model_t *model, const char *dict_path, int max_words);
+
+/* V4 Embedded Pure Single-Char CJK + EN-BPE Tokenizer */
+IME_V4_API int ime_v4_tokenize(const ime_v4_model_t *model, const char *utf8_text, uint16_t *out_ids, int max_ids);
+IME_V4_API int ime_v4_detokenize(const ime_v4_model_t *model, const uint16_t *ids, int n_ids, char *out_utf8, int out_cap);
+
+/* Context lifecycle (`n_threads <= 0` defaults to 4 on desktop, 1 on WASM) */
+IME_V4_API ime_v4_ctx_t *ime_v4_ctx_create(const ime_v4_model_t *model, int n_threads);
+IME_V4_API void ime_v4_ctx_free(ime_v4_ctx_t *ctx);
+IME_V4_API void ime_v4_ctx_reset(ime_v4_ctx_t *ctx);
+IME_V4_API int ime_v4_ctx_len(const ime_v4_ctx_t *ctx);
+IME_V4_API void ime_v4_ctx_set_options(ime_v4_ctx_t *ctx, uint32_t opt_flags);
+IME_V4_API uint32_t ime_v4_ctx_get_options(const ime_v4_ctx_t *ctx);
+
+/* Incremental prefix & Cursor FIM sync with exact LCP KV-cache reuse + 0ms Backspace rollback */
+IME_V4_API int ime_v4_ctx_feed_tokens(ime_v4_ctx_t *ctx, const uint16_t *ids, int n_ids);
+IME_V4_API int ime_v4_ctx_sync_prefix(ime_v4_ctx_t *ctx, const char *utf8_text, int domain_tok_id);
+IME_V4_API int ime_v4_ctx_set_fim(ime_v4_ctx_t *ctx, const char *left_utf8, const char *right_utf8, int domain_tok_id);
+IME_V4_API int ime_v4_ctx_rollback(ime_v4_ctx_t *ctx, int n_tokens);
+IME_V4_API const float *ime_v4_ctx_last_logits(const ime_v4_ctx_t *ctx);
+
+/* Arbitrary-position Cursor Next-Token Association (end-of-sentence OR mid-sentence FIM) */
+IME_V4_API int ime_v4_predict_next(ime_v4_ctx_t *ctx, int top_k, float temperature, ime_v4_pred_t *out_preds);
+
+/* Prefix-Tree Exact Chain-Rule (lp = 0.0) Candidate Rescoring (does NOT mutate base KV-cache!) */
+IME_V4_API int ime_v4_score_candidates(
+    ime_v4_ctx_t *ctx,
+    const char **cand_utf8s,
+    int n_cands,
+    float temperature,
+    float *out_logps,
+    float *out_probs /* optional, may be NULL */
+);
+
+/*
+ * Per-User Dynamic Dictionary & Real-Time Habit Learning (Multi-User Isolated!):
+ *   - Multiple users share one read-only mmap `ime_v4_model_t*`, while each user owns an
+ *     independent `ime_v4_user_dict_t*` (custom words, personal names, OOV English/tech terms,
+ *     Jianpin shortcuts, and online commit-learned contextual habits).
+ *   - Directly integrated into BOTH `ime_v4_decode_stream()` (as Bayes-fused lexicon span arcs
+ *     inside long whole sentences) AND `ime_v4_score_candidates()`.
+ */
+IME_V4_API ime_v4_user_dict_t *ime_v4_user_dict_create(void);
+IME_V4_API void ime_v4_user_dict_free(ime_v4_user_dict_t *ud);
+IME_V4_API void ime_v4_user_dict_clear(ime_v4_user_dict_t *ud);
+IME_V4_API int ime_v4_user_dict_size(const ime_v4_user_dict_t *ud);
+IME_V4_API void ime_v4_user_dict_set_params(
+    ime_v4_user_dict_t *ud,
+    float max_boost,   /* default 4.5f */
+    float freq_scale,  /* default 1.15f */
+    float ctx_boost    /* default 1.40f */
+);
+IME_V4_API int ime_v4_user_dict_upsert(
+    ime_v4_user_dict_t *ud,
+    const char *keys,
+    const char *text_utf8,
+    float base_boost,
+    uint32_t freq
+);
+IME_V4_API int ime_v4_user_dict_remove(
+    ime_v4_user_dict_t *ud,
+    const char *keys,
+    const char *text_utf8 /* NULL/empty removes all entries under `keys` */
+);
+IME_V4_API int ime_v4_user_dict_record_commit(
+    ime_v4_user_dict_t *ud,
+    const char *keys,
+    const char *text_utf8,
+    const char *prev_context_utf8 /* optional trailing context before cursor, may be NULL */
+);
+IME_V4_API int ime_v4_user_dict_undo_last(ime_v4_user_dict_t *ud);
+IME_V4_API void ime_v4_user_dict_decay(ime_v4_user_dict_t *ud, float factor);
+IME_V4_API int ime_v4_user_dict_save(const ime_v4_user_dict_t *ud, const char *path);
+IME_V4_API int ime_v4_user_dict_load(ime_v4_user_dict_t *ud, const char *path);
+IME_V4_API size_t ime_v4_user_dict_export_mem(const ime_v4_user_dict_t *ud, uint8_t *out_buf, size_t out_cap);
+IME_V4_API int ime_v4_user_dict_import_mem(ime_v4_user_dict_t *ud, const uint8_t *buf, size_t len);
+
+/* Attach/detach a user dictionary to a decoding context (NULL detaches; O(1) user switch) */
+IME_V4_API void ime_v4_ctx_set_user_dict(ime_v4_ctx_t *ctx, ime_v4_user_dict_t *ud);
+IME_V4_API ime_v4_user_dict_t *ime_v4_ctx_get_user_dict(const ime_v4_ctx_t *ctx);
+
+/*
+ * Per-Keystroke Streaming Mixed-Pinyin + Mixed-English Neural Beam Decoder:
+ *   - Supports Quanpin, Jianpin, apostrophe/partial (`pin'y`, `pin'yin`), simultaneous mixed
+ *     Pinyin + English (`pin'ydebug`, `woyongpyth`, `bangworeviewyixiazhegepr`), long whole sentences.
+ *   - Uses shared Prefix-Tree KV-cache without mutating the base context KV-cache.
+ *   - Returns calibrated Top-K candidates sorted by exact Bayes log-posterior (`lp = 0.0`).
+ */
+IME_V4_API int ime_v4_decode_stream(
+    ime_v4_ctx_t *ctx,
+    const char *raw_keys,
+    int beam_width,
+    int top_k,
+    float temperature,
+    ime_v4_cand_t *out_cands
+);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* IME_ENGINE_V4_H */

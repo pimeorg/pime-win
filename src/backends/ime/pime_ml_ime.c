@@ -12,6 +12,7 @@
 
 #include "pime/backend.h"
 #include "ime_engine.h"
+#include "ime_engine_v4.h"
 
 #include <math.h>
 #include <stdint.h>
@@ -186,24 +187,46 @@ static int parse_domain_str(const char *s, size_t n) {
     return IME_TOK_APP_IM;
 }
 
+static int parse_domain_str_v4(const char *s, size_t n) {
+    if (!s || n == 0) return IME_V4_TOK_APP_IM;
+    if (str_eq(s, n, "code")) return IME_V4_TOK_APP_CODE;
+    if (str_eq(s, n, "doc")) return IME_V4_TOK_APP_DOC;
+    if (str_eq(s, n, "search")) return IME_V4_TOK_APP_SEARCH;
+    return IME_V4_TOK_APP_IM;
+}
+
+static int file_is_imebin_v2(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    char magic[8] = {0};
+    size_t n = fread(magic, 1, 8, f);
+    fclose(f);
+    return (n == 8 && memcmp(magic, "IMEB0002", 8) == 0);
+}
+
 /* =========================================================================
- * Shared Read-Only Model Cache + Per-User Session Registry
+ * Shared Read-Only Model Cache + Per-User Session Registry (V3 + V4)
  * ========================================================================= */
 #define MAX_MODELS   8
 #define MAX_SESSIONS 64
 
 typedef struct {
     int used;
+    int is_v4;
     char path[512];
     ime_model_t *model;
+    ime_v4_model_t *model_v4;
     int refcount;
 } cached_model_t;
 
 typedef struct {
     int used;
+    int is_v4;
     uint64_t id;
     int model_idx;
     ime_ctx_t *ctx;
+    ime_v4_ctx_t *ctx_v4;
+    ime_v4_user_dict_t *ud_v4;
     char profile_path[512];
     /* Prefix KV-cache key: reuse hot KV cache across keystrokes when (before, after, dom) unchanged */
     char *cached_before;
@@ -221,8 +244,12 @@ static int ensure_session_ctx(backend_session_t *s, const char *before, const ch
         strcmp(s->cached_before, b) == 0 && strcmp(s->cached_after, a) == 0) {
         return is_fim;
     }
-    if (is_fim) ime_ctx_set_fim(s->ctx, b, a, dom);
-    else { ime_ctx_reset(s->ctx); ime_ctx_feed_text(s->ctx, b, dom); }
+    if (s->is_v4) {
+        ime_v4_ctx_set_fim(s->ctx_v4, b, a, dom);
+    } else {
+        if (is_fim) ime_ctx_set_fim(s->ctx, b, a, dom);
+        else { ime_ctx_reset(s->ctx); ime_ctx_feed_text(s->ctx, b, dom); }
+    }
     free(s->cached_before);
     free(s->cached_after);
     s->cached_before = dup_cstr(b, strlen(b));
@@ -303,27 +330,62 @@ static pime_status backend_load(const uint8_t *desc, uint32_t len, uint64_t *out
     if (midx < 0) {
         for (int i = 0; i < MAX_MODELS; i++) if (!g_models[i].used) { midx = i; break; }
         if (midx < 0) { lock_rel(&g_lock); return PIME_FULL; }
-        ime_model_t *m = ime_model_load_file(model_path);
-        if (!m) { lock_rel(&g_lock); return PIME_NOT_FOUND; }
-        g_models[midx].used = 1;
-        snprintf(g_models[midx].path, sizeof(g_models[midx].path), "%s", model_path);
-        g_models[midx].model = m;
-        g_models[midx].refcount = 0;
+        int is_v4 = file_is_imebin_v2(model_path);
+        if (is_v4) {
+            ime_v4_model_t *m4 = ime_v4_model_load_file(model_path);
+            if (!m4) { lock_rel(&g_lock); return PIME_NOT_FOUND; }
+            g_models[midx].used = 1;
+            g_models[midx].is_v4 = 1;
+            snprintf(g_models[midx].path, sizeof(g_models[midx].path), "%s", model_path);
+            g_models[midx].model = NULL;
+            g_models[midx].model_v4 = m4;
+            g_models[midx].refcount = 0;
+        } else {
+            ime_model_t *m = ime_model_load_file(model_path);
+            if (!m) { lock_rel(&g_lock); return PIME_NOT_FOUND; }
+            g_models[midx].used = 1;
+            g_models[midx].is_v4 = 0;
+            snprintf(g_models[midx].path, sizeof(g_models[midx].path), "%s", model_path);
+            g_models[midx].model = m;
+            g_models[midx].model_v4 = NULL;
+            g_models[midx].refcount = 0;
+        }
     }
 
     int sidx = -1;
     for (int i = 0; i < MAX_SESSIONS; i++) if (!g_sessions[i].used) { sidx = i; break; }
     if (sidx < 0) { lock_rel(&g_lock); return PIME_FULL; }
 
-    ime_ctx_t *ctx = ime_ctx_create(g_models[midx].model);
-    if (!ctx) { lock_rel(&g_lock); return PIME_NO_MEMORY; }
-    if (profile_path[0]) ime_user_profile_load_file(ctx, profile_path);
+    int is_v4 = g_models[midx].is_v4;
+    if (is_v4) {
+        ime_v4_ctx_t *ctx4 = ime_v4_ctx_create(g_models[midx].model_v4, 4);
+        ime_v4_user_dict_t *ud4 = ime_v4_user_dict_create();
+        if (!ctx4 || !ud4) {
+            if (ctx4) ime_v4_ctx_free(ctx4);
+            if (ud4) ime_v4_user_dict_free(ud4);
+            lock_rel(&g_lock);
+            return PIME_NO_MEMORY;
+        }
+        ime_v4_ctx_set_user_dict(ctx4, ud4);
+        if (profile_path[0]) ime_v4_user_dict_load(ud4, profile_path);
+        g_sessions[sidx].is_v4 = 1;
+        g_sessions[sidx].ctx = NULL;
+        g_sessions[sidx].ctx_v4 = ctx4;
+        g_sessions[sidx].ud_v4 = ud4;
+    } else {
+        ime_ctx_t *ctx = ime_ctx_create(g_models[midx].model);
+        if (!ctx) { lock_rel(&g_lock); return PIME_NO_MEMORY; }
+        if (profile_path[0]) ime_user_profile_load_file(ctx, profile_path);
+        g_sessions[sidx].is_v4 = 0;
+        g_sessions[sidx].ctx = ctx;
+        g_sessions[sidx].ctx_v4 = NULL;
+        g_sessions[sidx].ud_v4 = NULL;
+    }
 
     g_models[midx].refcount++;
     g_sessions[sidx].used = 1;
     g_sessions[sidx].id = g_next_sid++;
     g_sessions[sidx].model_idx = midx;
-    g_sessions[sidx].ctx = ctx;
     g_sessions[sidx].cached_before = NULL;
     g_sessions[sidx].cached_after = NULL;
     g_sessions[sidx].cached_dom = 0;
@@ -341,10 +403,21 @@ static pime_status backend_free(uint64_t sid) {
     for (int i = 0; i < MAX_SESSIONS; i++) if (g_sessions[i].used && g_sessions[i].id == sid) { sidx = i; break; }
     if (sidx < 0) { lock_rel(&g_lock); return PIME_NOT_FOUND; }
 
-    if (g_sessions[sidx].profile_path[0]) {
-        ime_user_profile_save_file(g_sessions[sidx].ctx, g_sessions[sidx].profile_path);
+    if (g_sessions[sidx].is_v4) {
+        if (g_sessions[sidx].profile_path[0] && g_sessions[sidx].ud_v4) {
+            ime_v4_user_dict_save(g_sessions[sidx].ud_v4, g_sessions[sidx].profile_path);
+        }
+        ime_v4_ctx_free(g_sessions[sidx].ctx_v4);
+        ime_v4_user_dict_free(g_sessions[sidx].ud_v4);
+        g_sessions[sidx].ctx_v4 = NULL;
+        g_sessions[sidx].ud_v4 = NULL;
+    } else {
+        if (g_sessions[sidx].profile_path[0]) {
+            ime_user_profile_save_file(g_sessions[sidx].ctx, g_sessions[sidx].profile_path);
+        }
+        ime_ctx_free(g_sessions[sidx].ctx);
+        g_sessions[sidx].ctx = NULL;
     }
-    ime_ctx_free(g_sessions[sidx].ctx);
     free(g_sessions[sidx].cached_before); g_sessions[sidx].cached_before = NULL;
     free(g_sessions[sidx].cached_after);  g_sessions[sidx].cached_after = NULL;
     g_sessions[sidx].cached_valid = 0;
@@ -353,7 +426,10 @@ static pime_status backend_free(uint64_t sid) {
     if (midx >= 0 && g_models[midx].used) {
         g_models[midx].refcount--;
         if (g_models[midx].refcount <= 0) {
-            ime_model_free(g_models[midx].model);
+            if (g_models[midx].is_v4) ime_v4_model_free(g_models[midx].model_v4);
+            else ime_model_free(g_models[midx].model);
+            g_models[midx].model = NULL;
+            g_models[midx].model_v4 = NULL;
             g_models[midx].used = 0;
         }
     }
@@ -362,6 +438,275 @@ static pime_status backend_free(uint64_t sid) {
 }
 
 static pime_status backend_cancel(uint64_t job) { (void)job; return PIME_OK; }
+
+static pime_status backend_run_v4(
+    backend_session_t *sess,
+    const uint8_t *in_data,
+    uint32_t in_len,
+    uint8_t *out_data,
+    uint32_t out_cap,
+    uint32_t *out_len
+) {
+    ime_v4_ctx_t *ctx = sess->ctx_v4;
+    ime_v4_user_dict_t *ud = sess->ud_v4;
+
+    cbor_r_t r = {in_data, in_len, 0};
+    uint8_t maj; uint64_t np;
+    if (!cr_head(&r, &maj, &np) || maj != 5) return PIME_INVALID;
+
+    char op[32] = {0};
+    char *keys = NULL, *before = NULL, *after = NULL, *committed = NULL, *text_arg = NULL;
+    const uint8_t *prof_in = NULL; size_t prof_in_len = 0;
+    int dom = IME_V4_TOK_APP_IM;
+    int beam_width = 4, top_k = 12, use_user = 1, clear_flag = 0;
+    int has_opt_flags = 0;
+    uint32_t opt_flags = IME_V4_OPT_DEFAULT;
+    float temperature = 1.15f, alpha_lm = 1.0f, alpha_base = 0.35f, base_boost = 0.0f;
+    uint32_t freq_arg = 1;
+
+    char *cands[64]; int n_cands = 0;
+    float base_scores[64]; int n_base = 0;
+
+    for (uint64_t i = 0; i < np; i++) {
+        const char *k; size_t kn;
+        if (!cr_read_str(&r, &k, &kn)) goto v4_bad;
+        if (str_eq(k, kn, "op")) {
+            const char *v; size_t vn;
+            if (!cr_read_str(&r, &v, &vn) || vn >= sizeof(op)) goto v4_bad;
+            memcpy(op, v, vn); op[vn] = '\0';
+        } else if (str_eq(k, kn, "keys") || str_eq(k, kn, "raw")) {
+            const char *v; size_t vn; if (!cr_read_str(&r, &v, &vn)) goto v4_bad;
+            free(keys); keys = dup_cstr(v, vn);
+        } else if (str_eq(k, kn, "before")) {
+            const char *v; size_t vn; if (!cr_read_str(&r, &v, &vn)) goto v4_bad;
+            free(before); before = dup_cstr(v, vn);
+        } else if (str_eq(k, kn, "after")) {
+            const char *v; size_t vn; if (!cr_read_str(&r, &v, &vn)) goto v4_bad;
+            free(after); after = dup_cstr(v, vn);
+        } else if (str_eq(k, kn, "committed")) {
+            const char *v; size_t vn; if (!cr_read_str(&r, &v, &vn)) goto v4_bad;
+            free(committed); committed = dup_cstr(v, vn);
+        } else if (str_eq(k, kn, "text") || str_eq(k, kn, "word")) {
+            const char *v; size_t vn; if (!cr_read_str(&r, &v, &vn)) goto v4_bad;
+            free(text_arg); text_arg = dup_cstr(v, vn);
+        } else if (str_eq(k, kn, "domain")) {
+            const char *v; size_t vn; if (!cr_read_str(&r, &v, &vn)) goto v4_bad;
+            dom = parse_domain_str_v4(v, vn);
+        } else if (str_eq(k, kn, "profile")) {
+            if (!cr_read_bytes(&r, &prof_in, &prof_in_len)) goto v4_bad;
+        } else if (str_eq(k, kn, "beam_width")) {
+            double d; if (!cr_read_num(&r, &d)) goto v4_bad; beam_width = (int)d;
+        } else if (str_eq(k, kn, "top_k")) {
+            double d; if (!cr_read_num(&r, &d)) goto v4_bad; top_k = (int)d;
+        } else if (str_eq(k, kn, "temperature")) {
+            double d; if (!cr_read_num(&r, &d)) goto v4_bad; temperature = (float)d;
+        } else if (str_eq(k, kn, "opt_flags")) {
+            double d; if (!cr_read_num(&r, &d)) goto v4_bad; opt_flags = (uint32_t)d; has_opt_flags = 1;
+        } else if (str_eq(k, kn, "use_user")) {
+            double d; if (!cr_read_num(&r, &d)) goto v4_bad; use_user = (d != 0.0);
+        } else if (str_eq(k, kn, "clear")) {
+            double d; if (!cr_read_num(&r, &d)) goto v4_bad; clear_flag = (d != 0.0);
+        } else if (str_eq(k, kn, "base_boost") || str_eq(k, kn, "boost")) {
+            double d; if (!cr_read_num(&r, &d)) goto v4_bad; base_boost = (float)d;
+        } else if (str_eq(k, kn, "freq") || str_eq(k, kn, "weight")) {
+            double d; if (!cr_read_num(&r, &d)) goto v4_bad; freq_arg = (d >= 1.0) ? (uint32_t)d : 1u;
+        } else if (str_eq(k, kn, "alpha_lm")) {
+            double d; if (!cr_read_num(&r, &d)) goto v4_bad; alpha_lm = (float)d;
+        } else if (str_eq(k, kn, "alpha_base")) {
+            double d; if (!cr_read_num(&r, &d)) goto v4_bad; alpha_base = (float)d;
+        } else if (str_eq(k, kn, "candidates")) {
+            uint8_t am; uint64_t ac;
+            if (!cr_head(&r, &am, &ac) || am != 4) goto v4_bad;
+            for (uint64_t j = 0; j < ac; j++) {
+                const char *v; size_t vn;
+                if (!cr_read_str(&r, &v, &vn)) goto v4_bad;
+                if (n_cands < 64) cands[n_cands++] = dup_cstr(v, vn);
+            }
+        } else if (str_eq(k, kn, "base_scores")) {
+            uint8_t am; uint64_t ac;
+            if (!cr_head(&r, &am, &ac) || am != 4) goto v4_bad;
+            for (uint64_t j = 0; j < ac; j++) {
+                double d; if (!cr_read_num(&r, &d)) goto v4_bad;
+                if (n_base < 64) base_scores[n_base++] = (float)d;
+            }
+        } else if (str_eq(k, kn, "entries")) {
+            uint8_t am; uint64_t ac;
+            if (!cr_head(&r, &am, &ac) || am != 4) goto v4_bad;
+            if (clear_flag && ud) ime_v4_user_dict_clear(ud);
+            for (uint64_t j = 0; j < ac; j++) {
+                uint8_t mm; uint64_t mc;
+                if (!cr_head(&r, &mm, &mc) || mm != 5) goto v4_bad;
+                char *ek = NULL, *et = NULL; float eb = 1.2f; uint32_t ef = 1;
+                for (uint64_t m = 0; m < mc; m++) {
+                    const char *mk; size_t mkn;
+                    if (!cr_read_str(&r, &mk, &mkn)) { free(ek); free(et); goto v4_bad; }
+                    if (str_eq(mk, mkn, "keys") || str_eq(mk, mkn, "code")) {
+                        const char *mv; size_t mvn;
+                        if (!cr_read_str(&r, &mv, &mvn)) { free(ek); free(et); goto v4_bad; }
+                        free(ek); ek = dup_cstr(mv, mvn);
+                    } else if (str_eq(mk, mkn, "text") || str_eq(mk, mkn, "word")) {
+                        const char *mv; size_t mvn;
+                        if (!cr_read_str(&r, &mv, &mvn)) { free(ek); free(et); goto v4_bad; }
+                        free(et); et = dup_cstr(mv, mvn);
+                    } else if (str_eq(mk, mkn, "boost") || str_eq(mk, mkn, "base_boost")) {
+                        double d; if (!cr_read_num(&r, &d)) { free(ek); free(et); goto v4_bad; }
+                        eb = (float)d;
+                    } else if (str_eq(mk, mkn, "freq") || str_eq(mk, mkn, "weight")) {
+                        double d; if (!cr_read_num(&r, &d)) { free(ek); free(et); goto v4_bad; }
+                        ef = (d >= 1.0) ? (uint32_t)d : 1u;
+                    } else {
+                        if (!cr_skip(&r)) { free(ek); free(et); goto v4_bad; }
+                    }
+                }
+                if (ud && ek && et) ime_v4_user_dict_upsert(ud, ek, et, eb, ef);
+                free(ek); free(et);
+            }
+        } else {
+            if (!cr_skip(&r)) goto v4_bad;
+        }
+    }
+
+    if (has_opt_flags) ime_v4_ctx_set_options(ctx, opt_flags);
+    ime_v4_ctx_set_user_dict(ctx, (use_user && ud) ? ud : NULL);
+
+    cbor_w_t w = {out_data, out_cap, 0, 0};
+
+    if (strcmp(op, "info") == 0) {
+        ime_v4_model_info_t info;
+        ime_v4_model_get_info(g_models[sess->model_idx].model_v4, &info);
+        cw_head(&w, 5, 5);
+        cw_str(&w, "is_v4"); cw_put(&w, 0xF5);
+        cw_str(&w, "version"); cw_head(&w, 0, info.version);
+        cw_str(&w, "n_layers"); cw_head(&w, 0, info.n_layers);
+        cw_str(&w, "n_experts"); cw_head(&w, 0, info.n_experts);
+        cw_str(&w, "lexicon_count"); cw_head(&w, 0, (uint64_t)ime_v4_user_dict_size(ud));
+    } else if (strcmp(op, "decode") == 0) {
+        int is_fim = ensure_session_ctx(sess, before, after, dom);
+        if (top_k < 1) top_k = 1;
+        if (top_k > 32) top_k = 32;
+        if (beam_width < 2) beam_width = 4;
+        if (beam_width > 12) beam_width = 12;
+        ime_v4_cand_t out_c[32];
+        int nc = ime_v4_decode_stream(ctx, keys ? keys : "", beam_width, top_k, temperature, out_c);
+        cw_head(&w, 5, 2);
+        cw_str(&w, "items"); cw_head(&w, 4, (uint64_t)nc);
+        for (int i = 0; i < nc; i++) {
+            cw_head(&w, 5, 5);
+            cw_str(&w, "text"); cw_str(&w, out_c[i].text);
+            cw_str(&w, "logp"); cw_f32(&w, out_c[i].logp);
+            cw_str(&w, "prob"); cw_f32(&w, out_c[i].prob);
+            cw_str(&w, "is_english"); cw_put(&w, out_c[i].is_english ? 0xF5 : 0xF4);
+            cw_str(&w, "is_typo"); cw_put(&w, out_c[i].is_typo ? 0xF5 : 0xF4);
+        }
+        cw_str(&w, "mode"); cw_str(&w, is_fim ? "fim" : "causal");
+    } else if (strcmp(op, "score") == 0) {
+        int is_fim = ensure_session_ctx(sess, before, after, dom);
+        float scores[64] = {0}, probs[64] = {0};
+        if (n_cands > 0) {
+            ime_v4_score_candidates(ctx, (const char **)cands, n_cands, temperature, scores, probs);
+            if (n_base == n_cands && alpha_base > 0.0f) {
+                float bmax = base_scores[0], bmin = base_scores[0], b2 = -1e30f;
+                for (int i = 1; i < n_cands; i++) {
+                    if (base_scores[i] > bmax) { b2 = bmax; bmax = base_scores[i]; }
+                    else if (base_scores[i] > b2) { b2 = base_scores[i]; }
+                    if (base_scores[i] < bmin) bmin = base_scores[i];
+                }
+                float bcap = bmax;
+                if (n_cands >= 3 && b2 > bmin && (bmax - b2) > 2500.0f) bcap = b2 + 2500.0f;
+                float span = (bcap - bmin) > 1e-5f ? (bcap - bmin) : 1.0f;
+                for (int i = 0; i < n_cands; i++) {
+                    float bv = base_scores[i] > bcap ? bcap : base_scores[i];
+                    float bn = (bv - bmin) / span;
+                    scores[i] = alpha_lm * scores[i] + alpha_base * (bn * 2.2f);
+                }
+            }
+        }
+        int order[64];
+        for (int i = 0; i < n_cands; i++) order[i] = i;
+        for (int i = 1; i < n_cands; i++) {
+            int cur = order[i], j = i;
+            while (j > 0 && scores[order[j - 1]] < scores[cur]) { order[j] = order[j - 1]; j--; }
+            order[j] = cur;
+        }
+        cw_head(&w, 5, 4);
+        cw_str(&w, "scores"); cw_head(&w, 4, (uint64_t)n_cands);
+        for (int i = 0; i < n_cands; i++) cw_f32(&w, scores[i]);
+        cw_str(&w, "order"); cw_head(&w, 4, (uint64_t)n_cands);
+        for (int i = 0; i < n_cands; i++) cw_head(&w, 0, (uint64_t)order[i]);
+        cw_str(&w, "mode"); cw_str(&w, is_fim ? "fim" : "causal");
+        cw_str(&w, "space_pref"); cw_f32(&w, 0.0f);
+    } else if (strcmp(op, "predict") == 0) {
+        int is_fim = ensure_session_ctx(sess, before, after, dom);
+        if (top_k < 1) top_k = 1;
+        if (top_k > 16) top_k = 16;
+        ime_v4_pred_t preds[16];
+        int np_out = ime_v4_predict_next(ctx, top_k, temperature, preds);
+        cw_head(&w, 5, 3);
+        cw_str(&w, "items"); cw_head(&w, 4, (uint64_t)np_out);
+        for (int i = 0; i < np_out; i++) {
+            cw_head(&w, 5, 3);
+            cw_str(&w, "text"); cw_str(&w, preds[i].text);
+            cw_str(&w, "score"); cw_f32(&w, preds[i].prob);
+            cw_str(&w, "source"); cw_str(&w, is_fim ? "fim" : "neural");
+        }
+        cw_str(&w, "ghost"); cw_str(&w, (np_out > 0) ? preds[0].text : "");
+        cw_str(&w, "mode"); cw_str(&w, is_fim ? "fim" : "causal");
+    } else if (strcmp(op, "observe") == 0) {
+        (void)ensure_session_ctx(sess, before, after, dom);
+        if (ud && committed && committed[0] && keys && keys[0]) {
+            ime_v4_user_dict_record_commit(ud, keys, committed, before);
+        }
+        cw_head(&w, 5, 3);
+        cw_str(&w, "lexicon_count"); cw_head(&w, 0, (uint64_t)ime_v4_user_dict_size(ud));
+        cw_str(&w, "knn_count"); cw_head(&w, 0, 0);
+        cw_str(&w, "space_pref"); cw_f32(&w, 0.0f);
+    } else if (strcmp(op, "undo") == 0) {
+        int rc = ud ? ime_v4_user_dict_undo_last(ud) : -1;
+        cw_head(&w, 5, 1);
+        cw_str(&w, "ok"); cw_put(&w, rc == 0 ? 0xF5 : 0xF4);
+    } else if (strcmp(op, "user_dict_upsert") == 0) {
+        int rc = (ud && keys && text_arg) ? ime_v4_user_dict_upsert(ud, keys, text_arg, base_boost, freq_arg) : -1;
+        cw_head(&w, 5, 2);
+        cw_str(&w, "ok"); cw_put(&w, rc == 0 ? 0xF5 : 0xF4);
+        cw_str(&w, "lexicon_count"); cw_head(&w, 0, (uint64_t)ime_v4_user_dict_size(ud));
+    } else if (strcmp(op, "user_dict_remove") == 0) {
+        int nrem = (ud && keys) ? ime_v4_user_dict_remove(ud, keys, text_arg) : 0;
+        cw_head(&w, 5, 2);
+        cw_str(&w, "removed"); cw_head(&w, 0, (uint64_t)nrem);
+        cw_str(&w, "lexicon_count"); cw_head(&w, 0, (uint64_t)ime_v4_user_dict_size(ud));
+    } else if (strcmp(op, "user_dict_sync") == 0 || strcmp(op, "lexicon_sync") == 0) {
+        cw_head(&w, 5, 2);
+        cw_str(&w, "ok"); cw_put(&w, 0xF5);
+        cw_str(&w, "lexicon_count"); cw_head(&w, 0, (uint64_t)ime_v4_user_dict_size(ud));
+    } else if (strcmp(op, "profile_export") == 0) {
+        size_t psz = ud ? ime_v4_user_dict_export_mem(ud, NULL, 0) : 0;
+        uint8_t *pbuf = (uint8_t *)malloc(psz ? psz : 1);
+        size_t written = (ud && pbuf) ? ime_v4_user_dict_export_mem(ud, pbuf, psz) : 0;
+        cw_head(&w, 5, 4);
+        cw_str(&w, "profile"); cw_bytes(&w, pbuf ? pbuf : (const uint8_t *)"", written);
+        cw_str(&w, "lexicon_count"); cw_head(&w, 0, (uint64_t)ime_v4_user_dict_size(ud));
+        cw_str(&w, "knn_count"); cw_head(&w, 0, 0);
+        cw_str(&w, "space_pref"); cw_f32(&w, 0.0f);
+        free(pbuf);
+    } else if (strcmp(op, "profile_import") == 0) {
+        int rc = (ud && prof_in && prof_in_len > 0) ? ime_v4_user_dict_import_mem(ud, prof_in, prof_in_len) : -1;
+        cw_head(&w, 5, 2);
+        cw_str(&w, "ok"); cw_put(&w, rc >= 0 ? 0xF5 : 0xF4);
+        cw_str(&w, "lexicon_count"); cw_head(&w, 0, (uint64_t)ime_v4_user_dict_size(ud));
+    } else {
+        goto v4_bad;
+    }
+
+    for (int i = 0; i < n_cands; i++) free(cands[i]);
+    free(keys); free(before); free(after); free(committed); free(text_arg);
+    *out_len = (uint32_t)w.pos;
+    return w.overflow ? PIME_BUFFER_TOO_SMALL : PIME_OK;
+
+v4_bad:
+    for (int i = 0; i < n_cands; i++) free(cands[i]);
+    free(keys); free(before); free(after); free(committed); free(text_arg);
+    return PIME_INVALID;
+}
 
 static pime_status backend_run(
     uint64_t sid,
@@ -380,6 +725,11 @@ static pime_status backend_run(
         if (g_sessions[i].used && g_sessions[i].id == sid) { sess = &g_sessions[i]; break; }
     }
     if (!sess) { lock_rel(&g_lock); return PIME_STALE; }
+    if (sess->is_v4) {
+        pime_status st = backend_run_v4(sess, in_data, in_len, out_data, out_cap, out_len);
+        lock_rel(&g_lock);
+        return st;
+    }
     ime_ctx_t *ctx = sess->ctx;
 
     cbor_r_t r = {in_data, in_len, 0};
@@ -508,7 +858,11 @@ static pime_status backend_run(
 
     cbor_w_t w = {out_data, out_cap, 0, 0};
 
-    if (strcmp(op, "score") == 0) {
+    if (strcmp(op, "info") == 0) {
+        cw_head(&w, 5, 2);
+        cw_str(&w, "is_v4"); cw_put(&w, 0xF4);
+        cw_str(&w, "version"); cw_head(&w, 0, 1);
+    } else if (strcmp(op, "score") == 0) {
         int is_fim = ensure_session_ctx(sess, before, after, dom);
 
         float scores[64] = {0};

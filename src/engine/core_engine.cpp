@@ -27,12 +27,43 @@ namespace {
 constexpr uint32_t kUserDictAliasLen = sizeof(kUserDictAlias) - 1;
 constexpr uint32_t kUserDictPrefixLen = sizeof(kUserDictPrefix) - 1;
 constexpr uint32_t kLearnDictAliasLen = sizeof(kLearnDictAlias) - 1;
+constexpr char kNeuralDictAlias[] = "pime-neural-context";
+constexpr uint32_t kNeuralDictAliasLen = sizeof(kNeuralDictAlias) - 1;
 
 void CollectStoreEntry(void* ud, const char* key, uint32_t key_len,
                        const char* value, uint32_t value_len) {
     auto* out =
         static_cast<std::vector<std::pair<std::string, std::string>>*>(ud);
     out->emplace_back(std::string(key, key_len), std::string(value, value_len));
+}
+
+void ResolveUserDictAlias(pime_core* core, const char** out_alias,
+                          uint32_t* out_len) {
+    std::vector<std::pair<std::string, std::string>> probe;
+    const pime_status st = pime_core_store_scan(
+        core, kNeuralDictAlias, kNeuralDictAliasLen, kUserDictPrefix,
+        kUserDictPrefixLen, 1, &CollectStoreEntry, &probe);
+    if (st == PIME_OK) {
+        *out_alias = kNeuralDictAlias;
+        *out_len = kNeuralDictAliasLen;
+        return;
+    }
+    *out_alias = kUserDictAlias;
+    *out_len = kUserDictAliasLen;
+}
+
+void BumpNeuralUserDictVersion(pime_core* core, const char* alias,
+                               uint32_t alias_len) {
+    if (alias_len != kNeuralDictAliasLen ||
+        std::memcmp(alias, kNeuralDictAlias, kNeuralDictAliasLen) != 0) {
+        return;
+    }
+    static std::atomic<uint64_t> g_ver{1};
+    const std::string ver = std::to_string(
+        g_ver.fetch_add(1, std::memory_order_relaxed) + GetTickCount64());
+    (void)pime_core_store_set(core, alias, alias_len, "usr_ver", 7,
+                              ver.data(), static_cast<uint32_t>(ver.size()));
+    (void)pime_core_store_flush(core, alias, alias_len);
 }
 
 // Deletes every entry under one (alias, prefix). A missing namespace is not an
@@ -319,6 +350,26 @@ struct CoreEngine::Impl {
         uint64_t built = 0;
         pime_status status = pime_generation_build(
             instance, bytes.data(), static_cast<uint32_t>(bytes.size()), &built);
+        if (status != PIME_OK) {
+            // If a user's stale custom.cbor references plugins removed in an
+            // upgraded scheme (e.g. V4 streamlined chain), fall back cleanly to
+            // the shipped scheme chain instead of refusing to start.
+            const std::wstring shipped = SchemeChainPath(
+                config.resources_dir, L"", ChainStem(chain));
+            std::vector<uint8_t> fallback_bytes;
+            if (!shipped.empty() && shipped != path &&
+                ReadFileBytes(shipped, &fallback_bytes)) {
+                WriteLog(LogLevel::Warn, "chain",
+                         "stale user chain for " + chain + " (" +
+                             pime_status_string(status) +
+                             "), falling back to shipped scheme");
+                bytes = std::move(fallback_bytes);
+                built = 0;
+                status = pime_generation_build(
+                    instance, bytes.data(),
+                    static_cast<uint32_t>(bytes.size()), &built);
+            }
+        }
         if (status != PIME_OK) {
             WriteLog(LogLevel::Error, "chain",
                      "build " + chain + ": " + pime_status_string(status));
@@ -1263,9 +1314,12 @@ void CoreEngine::UserDictList(uint32_t offset, uint32_t limit,
     out->status = PIME_CLOSED;
     if (!impl_ || !impl_->ready) return;
     impl_->Run([&] {
+        const char* alias = kUserDictAlias;
+        uint32_t alias_len = kUserDictAliasLen;
+        ResolveUserDictAlias(impl_->core, &alias, &alias_len);
         std::vector<std::pair<std::string, std::string>> entries;
         out->status = pime_core_store_scan(
-            impl_->core, kUserDictAlias, kUserDictAliasLen, kUserDictPrefix,
+            impl_->core, alias, alias_len, kUserDictPrefix,
             kUserDictPrefixLen, 0, &CollectStoreEntry, &entries);
         out->words.clear();
         if (out->status != PIME_OK) return;
@@ -1300,19 +1354,23 @@ void CoreEngine::UserDictSet(const std::vector<UserWord>& words,
     out->status = PIME_CLOSED;
     if (!impl_ || !impl_->ready) return;
     impl_->Run([&] {
+        const char* alias = kUserDictAlias;
+        uint32_t alias_len = kUserDictAliasLen;
+        ResolveUserDictAlias(impl_->core, &alias, &alias_len);
         pime_status first = PIME_OK;
         for (const UserWord& word : words) {
             const std::string key = MakeUserDictKey(word.code, word.word);
             const std::string value = EncodeUserDictValue(word.weight);
             const pime_status status = pime_core_store_set(
-                impl_->core, kUserDictAlias, kUserDictAliasLen, key.data(),
+                impl_->core, alias, alias_len, key.data(),
                 static_cast<uint32_t>(key.size()), value.data(),
                 static_cast<uint32_t>(value.size()));
             if (status != PIME_OK && first == PIME_OK) first = status;
             if (status == PIME_FULL) break;
         }
+        BumpNeuralUserDictVersion(impl_->core, alias, alias_len);
         const pime_status flushed = pime_core_store_flush(
-            impl_->core, kUserDictAlias, kUserDictAliasLen);
+            impl_->core, alias, alias_len);
         out->status = first != PIME_OK ? first : flushed;
     });
 }
@@ -1323,10 +1381,13 @@ void CoreEngine::UserDictDelete(const std::string& code,
     out->status = PIME_CLOSED;
     if (!impl_ || !impl_->ready) return;
     impl_->Run([&] {
+        const char* alias = kUserDictAlias;
+        uint32_t alias_len = kUserDictAliasLen;
+        ResolveUserDictAlias(impl_->core, &alias, &alias_len);
         const std::string key = MakeUserDictKey(code, word);
         int deleted = 0;
         pime_status status = pime_core_store_del(
-            impl_->core, kUserDictAlias, kUserDictAliasLen, key.data(),
+            impl_->core, alias, alias_len, key.data(),
             static_cast<uint32_t>(key.size()), &deleted);
         if (status != PIME_OK) {
             out->status = status;
@@ -1349,7 +1410,7 @@ void CoreEngine::UserDictDelete(const std::string& code,
         };
 
         note(DeleteStoreWhere(
-            impl_->core, kUserDictAlias, kUserDictAliasLen, kLearnedPickPrefix,
+            impl_->core, alias, alias_len, kLearnedPickPrefix,
             sizeof(kLearnedPickPrefix) - 1,
             [&](const std::string&, const std::string& value) {
                 return value == word;
@@ -1357,7 +1418,7 @@ void CoreEngine::UserDictDelete(const std::string& code,
 
         const std::string recency = std::string(kLearnedRecencyPrefix) + word;
         int removed = 0;
-        note(pime_core_store_del(impl_->core, kUserDictAlias, kUserDictAliasLen,
+        note(pime_core_store_del(impl_->core, alias, alias_len,
                                  recency.data(),
                                  static_cast<uint32_t>(recency.size()),
                                  &removed));
@@ -1388,8 +1449,8 @@ void CoreEngine::UserDictDelete(const std::string& code,
                 return first == word || second == word;
             }));
 
-        note(pime_core_store_flush(impl_->core, kUserDictAlias,
-                                   kUserDictAliasLen));
+        BumpNeuralUserDictVersion(impl_->core, alias, alias_len);
+        note(pime_core_store_flush(impl_->core, alias, alias_len));
         note(pime_core_store_flush(impl_->core, kLearnDictAlias,
                                    kLearnDictAliasLen));
         out->status = err;
@@ -1408,7 +1469,14 @@ void CoreEngine::UserDictClear(UserDictReply* out) {
             if (erased != PIME_OK && status == PIME_OK) status = erased;
         };
 
-        // Everything the two learning plugins derive from user input.
+        // Everything the neural & legacy learning plugins derive from user input.
+        wipe(kNeuralDictAlias, kNeuralDictAliasLen, kUserDictPrefix,
+             kUserDictPrefixLen);
+        int prof_del = 0;
+        (void)pime_core_store_del(impl_->core, kNeuralDictAlias, kNeuralDictAliasLen,
+                                  "ime_profile_v1", 14, &prof_del);
+        BumpNeuralUserDictVersion(impl_->core, kNeuralDictAlias, kNeuralDictAliasLen);
+
         wipe(kUserDictAlias, kUserDictAliasLen, kUserDictPrefix,
              kUserDictPrefixLen);
         wipe(kUserDictAlias, kUserDictAliasLen, kLearnedPickPrefix,
@@ -1424,10 +1492,16 @@ void CoreEngine::UserDictClear(UserDictReply* out) {
         wipe(kLearnDictAlias, kLearnDictAliasLen, kLearnLogPrefix,
              sizeof(kLearnLogPrefix) - 1);
 
+        const pime_status flushed_neural = pime_core_store_flush(
+            impl_->core, kNeuralDictAlias, kNeuralDictAliasLen);
         const pime_status flushed_user = pime_core_store_flush(
             impl_->core, kUserDictAlias, kUserDictAliasLen);
         const pime_status flushed_learn = pime_core_store_flush(
             impl_->core, kLearnDictAlias, kLearnDictAliasLen);
+        if (status == PIME_OK && flushed_neural != PIME_OK &&
+            flushed_neural != PIME_NOT_FOUND) {
+            status = flushed_neural;
+        }
         if (status == PIME_OK && flushed_user != PIME_OK &&
             flushed_user != PIME_NOT_FOUND) {
             status = flushed_user;
