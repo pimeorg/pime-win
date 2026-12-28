@@ -60,6 +60,8 @@ typedef volatile long atomic_int;
 #define V4_MAX_TREE_NODES 2048
 #define V4_MAX_EXPERTS    64
 #define V4_MAX_TOPK_EXP   8
+#define V4_MAX_PDICTS     16
+#define V4_PDICT_PAGE     4096u
 
 /* ---- Exact .imebin v2 (`IMEB0002`) Binary Header (112 bytes, matching quantize_v4.py) ---- */
 typedef struct {
@@ -184,6 +186,30 @@ typedef struct {
     uint32_t order;
 } jp_phrase_t;
 
+/* ---- Zero-Copy Mapped PDI1 (.pdict) Paged Binary Lexicon ---- */
+typedef struct {
+    int used;
+    int is_external;
+    int is_delta;
+    int32_t weight_bias;
+    char path[512];
+    uint64_t file_sig;
+    const uint8_t *base;
+    size_t file_size;
+#if defined(_WIN32)
+    HANDLE hFile;
+    HANDLE hMap;
+#endif
+    uint32_t entry_count;
+    uint32_t prim_blocks;
+    uint32_t prim_idx_off;
+    uint32_t prim_data_off;
+    uint32_t init_count;
+    uint32_t init_blocks;
+    uint32_t init_idx_off;
+    uint32_t init_data_off;
+} v4_pdict_t;
+
 /* ---- Thread Pool for Parallel GEMV ---- */
 typedef void (*pool_fn_t)(void *arg, int tid, int n_threads);
 
@@ -255,6 +281,11 @@ struct ime_v4_model {
     /* Pure-neural-scored Jianpin phrase proposer (sorted by initials, order) */
     jp_phrase_t *jp_phrases;
     uint32_t jp_n;
+
+    /* Zero-copy mmap PDI1 (.pdict) lexicons (base + user external .pdict files) */
+    v4_pdict_t pdicts[V4_MAX_PDICTS];
+    int n_pdicts;
+    uint64_t ext_dir_sig;
 };
 
 typedef struct {
@@ -361,7 +392,7 @@ struct ime_v4_ctx {
     int has_logits;
 };
 
-#define V4_TREE_LG_CAP 512
+#define V4_TREE_LG_CAP 1024
 
 /* =========================================================================
  * Lightweight Persistent Worker Pool (Zero Idle CPU, Fast Spin-Wake)
@@ -1051,6 +1082,571 @@ IME_V4_API int ime_v4_model_load_jp_phrases(ime_v4_model_t *m, const char *tsv_p
 }
 
 /* =========================================================================
+ * Zero-Copy Mapped PDI1 (.pdict) Binary Lexicon Subsystem
+ * ========================================================================= */
+static uint16_t pdict_rd_u16(const uint8_t *p) {
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static uint32_t pdict_rd_u32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static int32_t pdict_rd_i32(const uint8_t *p) {
+    return (int32_t)pdict_rd_u32(p);
+}
+
+static int pdict_cmp_bytes(const char *a, uint32_t alen, const char *b, uint32_t blen) {
+    uint32_t n = alen < blen ? alen : blen;
+    for (uint32_t i = 0; i < n; i++) {
+        uint8_t ca = (uint8_t)a[i];
+        uint8_t cb = (uint8_t)b[i];
+        if (ca != cb) return ca < cb ? -1 : 1;
+    }
+    if (alen == blen) return 0;
+    return alen < blen ? -1 : 1;
+}
+
+static int pdict_starts_with(const char *s, uint32_t slen, const char *pref, uint32_t plen) {
+    if (slen < plen) return 0;
+    return memcmp(s, pref, plen) == 0;
+}
+
+static void pdict_unmap_one(v4_pdict_t *d) {
+    if (!d || !d->used) return;
+    if (d->base) {
+#if defined(_WIN32)
+        UnmapViewOfFile(d->base);
+        if (d->hMap) CloseHandle(d->hMap);
+        if (d->hFile && d->hFile != INVALID_HANDLE_VALUE) CloseHandle(d->hFile);
+#elif !defined(__wasm__)
+        munmap((void *)d->base, d->file_size);
+#endif
+    }
+    memset(d, 0, sizeof(*d));
+}
+
+static int pdict_map_file(v4_pdict_t *d, const char *path_utf8, int is_external, uint64_t sig) {
+    memset(d, 0, sizeof(*d));
+#if defined(_WIN32)
+    wchar_t wpath[MAX_PATH * 2];
+    int wn = MultiByteToWideChar(CP_UTF8, 0, path_utf8, -1, wpath, MAX_PATH * 2);
+    HANDLE hFile = INVALID_HANDLE_VALUE;
+    if (wn > 0) {
+        hFile = CreateFileW(wpath, GENERIC_READ,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    }
+    if (hFile == INVALID_HANDLE_VALUE) {
+        hFile = CreateFileA(path_utf8, GENERIC_READ,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    }
+    if (hFile == INVALID_HANDLE_VALUE) return -1;
+    LARGE_INTEGER fsz;
+    if (!GetFileSizeEx(hFile, &fsz) || fsz.QuadPart < 64) {
+        CloseHandle(hFile);
+        return -1;
+    }
+    if (sig == 0) {
+        FILETIME ft;
+        if (GetFileTime(hFile, NULL, NULL, &ft)) {
+            sig = ((uint64_t)ft.dwHighDateTime << 32) | (uint64_t)ft.dwLowDateTime;
+            sig ^= (uint64_t)fsz.QuadPart * 11400714819323198485ull;
+        }
+    }
+    HANDLE hMap = CreateFileMappingW(hFile, NULL, PAGE_READONLY, 0, 0, NULL);
+    if (!hMap) { CloseHandle(hFile); return -1; }
+    const uint8_t *view = (const uint8_t *)MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, 0);
+    if (!view) { CloseHandle(hMap); CloseHandle(hFile); return -1; }
+    size_t file_size = (size_t)fsz.QuadPart;
+#elif !defined(__wasm__)
+    int fd = open(path_utf8, O_RDONLY);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < 64) { close(fd); return -1; }
+    if (sig == 0) sig = ((uint64_t)st.st_mtime << 20) ^ (uint64_t)st.st_size;
+    const uint8_t *view = (const uint8_t *)mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (view == MAP_FAILED) return -1;
+    size_t file_size = (size_t)st.st_size;
+#else
+    (void)path_utf8; (void)is_external; (void)sig;
+    return -1;
+#endif
+
+    if (memcmp(view, "PDI1", 4) != 0 ||
+        pdict_rd_u32(view + 4) != 1u ||
+        pdict_rd_u32(view + 16) != V4_PDICT_PAGE) {
+#if defined(_WIN32)
+        UnmapViewOfFile(view); CloseHandle(hMap); CloseHandle(hFile);
+#elif !defined(__wasm__)
+        munmap((void *)view, file_size);
+#endif
+        return -1;
+    }
+
+    uint32_t flags = pdict_rd_u32(view + 8);
+    uint32_t entry_count = pdict_rd_u32(view + 12);
+    uint32_t prim_blocks = pdict_rd_u32(view + 20);
+    uint32_t prim_idx_off = pdict_rd_u32(view + 24);
+    uint32_t prim_data_off = pdict_rd_u32(view + 28);
+    uint32_t init_count = pdict_rd_u32(view + 32);
+    uint32_t init_blocks = pdict_rd_u32(view + 36);
+    uint32_t init_idx_off = pdict_rd_u32(view + 40);
+    uint32_t init_data_off = pdict_rd_u32(view + 44);
+    int32_t weight_bias = pdict_rd_i32(view + 48);
+
+    if ((uint64_t)prim_idx_off + (uint64_t)prim_blocks * 64ull > file_size ||
+        (uint64_t)prim_data_off + (uint64_t)prim_blocks * V4_PDICT_PAGE > file_size ||
+        (uint64_t)init_idx_off + (uint64_t)init_blocks * 16ull > file_size ||
+        (uint64_t)init_data_off + (uint64_t)init_blocks * V4_PDICT_PAGE > file_size) {
+#if defined(_WIN32)
+        UnmapViewOfFile(view); CloseHandle(hMap); CloseHandle(hFile);
+#elif !defined(__wasm__)
+        munmap((void *)view, file_size);
+#endif
+        return -1;
+    }
+
+    d->used = 1;
+    d->is_external = is_external ? 1 : 0;
+    d->is_delta = (flags & 1u) ? 1 : 0;
+    d->weight_bias = weight_bias;
+    snprintf(d->path, sizeof(d->path), "%s", path_utf8);
+    d->file_sig = sig;
+    d->base = view;
+    d->file_size = file_size;
+#if defined(_WIN32)
+    d->hFile = hFile;
+    d->hMap = hMap;
+#endif
+    d->entry_count = entry_count;
+    d->prim_blocks = prim_blocks;
+    d->prim_idx_off = prim_idx_off;
+    d->prim_data_off = prim_data_off;
+    d->init_count = init_count;
+    d->init_blocks = init_blocks;
+    d->init_idx_off = init_idx_off;
+    d->init_data_off = init_data_off;
+    return (int)entry_count;
+}
+
+IME_V4_API int ime_v4_model_load_pdict(ime_v4_model_t *m, const char *pdict_path, int is_external) {
+    if (!m || !pdict_path || !pdict_path[0]) return -1;
+    for (int i = 0; i < m->n_pdicts; i++) {
+        if (m->pdicts[i].used && strcmp(m->pdicts[i].path, pdict_path) == 0) {
+            return (int)m->pdicts[i].entry_count;
+        }
+    }
+    int slot = -1;
+    if (!is_external) {
+        /* Base dictionary prefers slot 0 if free, or appends */
+        for (int i = 0; i < m->n_pdicts; i++) {
+            if (!m->pdicts[i].used) { slot = i; break; }
+        }
+    }
+    if (slot < 0) {
+        if (m->n_pdicts >= V4_MAX_PDICTS) return -1;
+        slot = m->n_pdicts;
+    }
+    int cnt = pdict_map_file(&m->pdicts[slot], pdict_path, is_external, 0);
+    if (cnt < 0) return -1;
+    if (slot == m->n_pdicts) m->n_pdicts++;
+    return cnt;
+}
+
+IME_V4_API void ime_v4_model_clear_external_pdicts(ime_v4_model_t *m) {
+    if (!m) return;
+    int dst = 0;
+    for (int i = 0; i < m->n_pdicts; i++) {
+        if (!m->pdicts[i].used) continue;
+        if (m->pdicts[i].is_external) {
+            pdict_unmap_one(&m->pdicts[i]);
+        } else {
+            if (dst != i) {
+                m->pdicts[dst] = m->pdicts[i];
+                memset(&m->pdicts[i], 0, sizeof(v4_pdict_t));
+            }
+            dst++;
+        }
+    }
+    m->n_pdicts = dst;
+    m->ext_dir_sig = 0;
+}
+
+IME_V4_API int ime_v4_model_pdict_count(const ime_v4_model_t *m) {
+    if (!m) return 0;
+    int c = 0;
+    for (int i = 0; i < m->n_pdicts; i++) if (m->pdicts[i].used) c++;
+    return c;
+}
+
+IME_V4_API int ime_v4_model_sync_pdict_dir(ime_v4_model_t *m, const char *dir_utf8) {
+    if (!m || !dir_utf8 || !dir_utf8[0]) return 0;
+#if defined(_WIN32)
+    wchar_t wdir[MAX_PATH * 2];
+    if (MultiByteToWideChar(CP_UTF8, 0, dir_utf8, -1, wdir, MAX_PATH * 2) <= 0) return 0;
+    size_t dlen = wcslen(wdir);
+    while (dlen > 0 && (wdir[dlen - 1] == L'\\' || wdir[dlen - 1] == L'/')) wdir[--dlen] = L'\0';
+    wchar_t pat[MAX_PATH * 2];
+    _snwprintf(pat, MAX_PATH * 2 - 1, L"%ls\\*.pdict", wdir);
+    pat[MAX_PATH * 2 - 1] = L'\0';
+
+    WIN32_FIND_DATAW fd;
+    HANDLE hFind = FindFirstFileW(pat, &fd);
+    uint64_t dir_sig = 14695981039346656037ull;
+    typedef struct { char path[512]; uint64_t sig; } found_pd_t;
+    found_pd_t found[V4_MAX_PDICTS];
+    int n_found = 0;
+
+    if (hFind != INVALID_HANDLE_VALUE) {
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            uint64_t fsz = ((uint64_t)fd.nFileSizeHigh << 32) | (uint64_t)fd.nFileSizeLow;
+            if (fsz < 64) continue;
+            uint64_t mt = ((uint64_t)fd.ftLastWriteTime.dwHighDateTime << 32) |
+                          (uint64_t)fd.ftLastWriteTime.dwLowDateTime;
+            uint64_t fsig = mt ^ (fsz * 11400714819323198485ull);
+            wchar_t fullw[MAX_PATH * 2];
+            _snwprintf(fullw, MAX_PATH * 2 - 1, L"%ls\\%ls", wdir, fd.cFileName);
+            fullw[MAX_PATH * 2 - 1] = L'\0';
+            char full8[512];
+            if (WideCharToMultiByte(CP_UTF8, 0, fullw, -1, full8, sizeof(full8), NULL, NULL) <= 0) continue;
+            for (const char *p = full8; *p; p++) { dir_sig ^= (uint8_t)*p; dir_sig *= 1099511628211ull; }
+            dir_sig ^= fsig; dir_sig *= 1099511628211ull;
+            if (n_found < V4_MAX_PDICTS - 1) {
+                snprintf(found[n_found].path, sizeof(found[n_found].path), "%s", full8);
+                found[n_found].sig = fsig;
+                n_found++;
+            }
+        } while (FindNextFileW(hFind, &fd));
+        FindClose(hFind);
+    }
+
+    if (dir_sig == m->ext_dir_sig) {
+        int ext_cnt = 0;
+        for (int i = 0; i < m->n_pdicts; i++) if (m->pdicts[i].used && m->pdicts[i].is_external) ext_cnt++;
+        return ext_cnt;
+    }
+
+    ime_v4_model_clear_external_pdicts(m);
+    int loaded = 0;
+    for (int i = 0; i < n_found && m->n_pdicts < V4_MAX_PDICTS; i++) {
+        if (pdict_map_file(&m->pdicts[m->n_pdicts], found[i].path, 1, found[i].sig) >= 0) {
+            m->n_pdicts++;
+            loaded++;
+        }
+    }
+    m->ext_dir_sig = dir_sig;
+    return loaded;
+#else
+    (void)m; (void)dir_utf8;
+    return 0;
+#endif
+}
+
+static uint32_t pdict_find_prim_block(const v4_pdict_t *d, const char *key, uint32_t key_len) {
+    uint32_t lo = 0, hi = d->prim_blocks;
+    const uint8_t *idx_base = d->base + d->prim_idx_off;
+    while (lo < hi) {
+        uint32_t mid = lo + ((hi - lo) >> 1);
+        const uint8_t *rec = idx_base + (size_t)mid * 64u;
+        uint8_t rlen = rec[0];
+        if (rlen > 63) rlen = 63;
+        if (pdict_cmp_bytes((const char *)(rec + 1), rlen, key, key_len) < 0) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo > 0 ? lo - 1 : 0;
+}
+
+static uint32_t pdict_find_init_block(const v4_pdict_t *d, const char *init, uint32_t init_len) {
+    uint32_t lo = 0, hi = d->init_blocks;
+    const uint8_t *idx_base = d->base + d->init_idx_off;
+    while (lo < hi) {
+        uint32_t mid = lo + ((hi - lo) >> 1);
+        const uint8_t *rec = idx_base + (size_t)mid * 16u;
+        uint8_t rlen = rec[0];
+        if (rlen > 15) rlen = 15;
+        if (pdict_cmp_bytes((const char *)(rec + 1), rlen, init, init_len) < 0) lo = mid + 1;
+        else hi = mid;
+    }
+    return lo > 0 ? lo - 1 : 0;
+}
+
+typedef struct {
+    char text[64];
+    int32_t freq;
+    uint8_t is_ext;
+} pdict_hit_t;
+
+static int pdict_is_delta_suppressed(
+    const ime_v4_model_t *m,
+    const char *key, uint32_t key_len,
+    const char *text, uint32_t text_len
+) {
+    for (int di = 0; di < m->n_pdicts; di++) {
+        const v4_pdict_t *d = &m->pdicts[di];
+        if (!d->used || !d->is_delta || d->prim_blocks == 0) continue;
+        uint32_t blk = pdict_find_prim_block(d, key, key_len);
+        while (blk < d->prim_blocks) {
+            const uint8_t *page = d->base + d->prim_data_off + (size_t)blk * V4_PDICT_PAGE;
+            uint16_t cnt = pdict_rd_u16(page);
+            uint32_t pos = 4;
+            int past = 0;
+            for (uint16_t i = 0; i < cnt; i++) {
+                if (pos + 6 > V4_PDICT_PAGE) break;
+                uint8_t kl = page[pos];
+                uint8_t tl = page[pos + 1];
+                int32_t fr = pdict_rd_i32(page + pos + 2);
+                pos += 6;
+                if (pos + kl + tl > V4_PDICT_PAGE) break;
+                const char *ek = (const char *)(page + pos);
+                const char *et = ek + kl;
+                pos += kl + tl;
+                int cmp = pdict_cmp_bytes(ek, kl, key, key_len);
+                if (cmp < 0) continue;
+                if (cmp > 0) { past = 1; break; }
+                if (fr < 0 && tl == text_len && memcmp(et, text, text_len) == 0) return 1;
+            }
+            if (past) break;
+            blk++;
+        }
+    }
+    return 0;
+}
+
+static void pdict_insert_hit(pdict_hit_t *out, int *n_out, int max_out,
+                             const char *text, uint32_t tlen, int32_t freq, uint8_t is_ext) {
+    if (tlen == 0 || tlen >= sizeof(out[0].text) || freq <= 0) return;
+    for (int i = 0; i < *n_out; i++) {
+        if (strlen(out[i].text) == tlen && memcmp(out[i].text, text, tlen) == 0) {
+            if (freq > out[i].freq) out[i].freq = freq;
+            if (is_ext) out[i].is_ext = 1;
+            return;
+        }
+    }
+    if (*n_out < max_out) {
+        int slot = (*n_out)++;
+        memcpy(out[slot].text, text, tlen);
+        out[slot].text[tlen] = '\0';
+        out[slot].freq = freq;
+        out[slot].is_ext = is_ext;
+    } else {
+        int wi = 0;
+        for (int i = 1; i < *n_out; i++) {
+            int64_t si = (int64_t)out[i].freq + (out[i].is_ext ? 10000000ll : 0);
+            int64_t sw = (int64_t)out[wi].freq + (out[wi].is_ext ? 10000000ll : 0);
+            if (si < sw) wi = i;
+        }
+        int64_t sn = (int64_t)freq + (is_ext ? 10000000ll : 0);
+        int64_t sw = (int64_t)out[wi].freq + (out[wi].is_ext ? 10000000ll : 0);
+        if (sn > sw) {
+            memcpy(out[wi].text, text, tlen);
+            out[wi].text[tlen] = '\0';
+            out[wi].freq = freq;
+            out[wi].is_ext = is_ext;
+        }
+    }
+}
+
+static void pdict_sort_hits(pdict_hit_t *out, int n) {
+    for (int i = 1; i < n; i++) {
+        pdict_hit_t cur = out[i];
+        int64_t sc = (int64_t)cur.freq + (cur.is_ext ? 10000000ll : 0);
+        int j = i;
+        while (j > 0) {
+            int64_t sj = (int64_t)out[j - 1].freq + (out[j - 1].is_ext ? 10000000ll : 0);
+            if (sj >= sc) break;
+            out[j] = out[j - 1];
+            j--;
+        }
+        out[j] = cur;
+    }
+}
+
+/* Single-pass exact lookup + child existence check ("key" + " " + ...) across all mounted PDI1 dicts */
+static int pdict_lookup_exact_and_child_all(
+    const ime_v4_model_t *m,
+    const char *key, uint32_t key_len,
+    int max_out, pdict_hit_t *out_hits, int *out_has_child
+) {
+    if (out_has_child) *out_has_child = 0;
+    if (!m || m->n_pdicts == 0 || key_len == 0 || key_len > 63) return 0;
+    int n_out = 0;
+    uint8_t k0 = (uint8_t)key[0];
+    for (int pass = 0; pass < 2; pass++) {
+        /* Pass 0: external user dicts first; Pass 1: bundled base dict */
+        int want_ext = (pass == 0) ? 1 : 0;
+        for (int di = 0; di < m->n_pdicts; di++) {
+            const v4_pdict_t *d = &m->pdicts[di];
+            if (!d->used || d->prim_blocks == 0 || d->is_external != want_ext) continue;
+            uint32_t blk = pdict_find_prim_block(d, key, key_len);
+            int dict_done = 0;
+            int dict_matches = 0;
+            int dict_cap = want_ext ? max_out : (max_out * 2);
+            while (blk < d->prim_blocks && !dict_done) {
+                const uint8_t *page = d->base + d->prim_data_off + (size_t)blk * V4_PDICT_PAGE;
+                uint16_t cnt = pdict_rd_u16(page);
+                uint32_t pos = 4;
+                for (uint16_t i = 0; i < cnt; i++) {
+                    if (pos + 6 > V4_PDICT_PAGE) break;
+                    uint8_t kl = page[pos];
+                    uint8_t tl = page[pos + 1];
+                    int32_t fr = pdict_rd_i32(page + pos + 2);
+                    pos += 6;
+                    if (pos + kl + tl > V4_PDICT_PAGE) break;
+                    const char *ek = (const char *)(page + pos);
+                    const char *et = ek + kl;
+                    pos += kl + tl;
+                    uint8_t ek0 = kl ? (uint8_t)ek[0] : 0;
+                    if (ek0 < k0) continue;
+                    if (ek0 > k0) { dict_done = 1; break; }
+                    int cmp = pdict_cmp_bytes(ek, kl, key, key_len);
+                    if (cmp < 0) continue;
+                    if (cmp > 0) {
+                        if (out_has_child && !*out_has_child &&
+                            kl > key_len && ek[key_len] == ' ' &&
+                            pdict_starts_with(ek, kl, key, key_len)) {
+                            *out_has_child = 1;
+                        }
+                        dict_done = 1;
+                        break;
+                    }
+                    if (fr > 0 && dict_matches < dict_cap) {
+                        if (!pdict_is_delta_suppressed(m, key, key_len, et, tl)) {
+                            int64_t adj = (int64_t)fr + (int64_t)d->weight_bias;
+                            if (adj < 1) adj = 1;
+                            if (adj > 100000000ll) adj = 100000000ll;
+                            pdict_insert_hit(out_hits, &n_out, max_out, et, tl, (int32_t)adj, (uint8_t)d->is_external);
+                            dict_matches++;
+                        }
+                    }
+                }
+                blk++;
+            }
+        }
+    }
+    if (n_out > 1) pdict_sort_hits(out_hits, n_out);
+    return n_out;
+}
+
+/* Prefix completion on the final syllable ONLY (no extra spaces after `prefix_len`) */
+static int pdict_lookup_same_syl_prefix_all(
+    const ime_v4_model_t *m,
+    const char *prefix, uint32_t prefix_len,
+    int max_out, pdict_hit_t *out_hits
+) {
+    if (!m || m->n_pdicts == 0 || prefix_len == 0 || prefix_len > 63) return 0;
+    int n_out = 0;
+    uint8_t p0 = (uint8_t)prefix[0];
+    for (int pass = 0; pass < 2; pass++) {
+        int want_ext = (pass == 0) ? 1 : 0;
+        for (int di = 0; di < m->n_pdicts; di++) {
+            const v4_pdict_t *d = &m->pdicts[di];
+            if (!d->used || d->prim_blocks == 0 || d->is_external != want_ext) continue;
+            uint32_t blk = pdict_find_prim_block(d, prefix, prefix_len);
+            int dict_done = 0;
+            int scanned = 0;
+            while (blk < d->prim_blocks && !dict_done && scanned < 96) {
+                const uint8_t *page = d->base + d->prim_data_off + (size_t)blk * V4_PDICT_PAGE;
+                uint16_t cnt = pdict_rd_u16(page);
+                uint32_t pos = 4;
+                for (uint16_t i = 0; i < cnt; i++) {
+                    if (pos + 6 > V4_PDICT_PAGE) break;
+                    uint8_t kl = page[pos];
+                    uint8_t tl = page[pos + 1];
+                    int32_t fr = pdict_rd_i32(page + pos + 2);
+                    pos += 6;
+                    if (pos + kl + tl > V4_PDICT_PAGE) break;
+                    const char *ek = (const char *)(page + pos);
+                    const char *et = ek + kl;
+                    pos += kl + tl;
+                    uint8_t ek0 = kl ? (uint8_t)ek[0] : 0;
+                    if (ek0 < p0) continue;
+                    if (ek0 > p0) { dict_done = 1; break; }
+                    if (pdict_starts_with(ek, kl, prefix, prefix_len)) {
+                        scanned++;
+                        /* Must complete the CURRENT syllable without adding extra syllables! */
+                        int has_more_syls = 0;
+                        for (uint32_t k = prefix_len; k < kl; k++) {
+                            if (ek[k] == ' ') { has_more_syls = 1; break; }
+                        }
+                        if (!has_more_syls && fr > 0 && !pdict_is_delta_suppressed(m, ek, kl, et, tl)) {
+                            int64_t adj = (int64_t)fr + (int64_t)d->weight_bias;
+                            if (adj < 1) adj = 1;
+                            if (adj > 100000000ll) adj = 100000000ll;
+                            pdict_insert_hit(out_hits, &n_out, max_out, et, tl, (int32_t)adj, (uint8_t)d->is_external);
+                        }
+                    } else if (pdict_cmp_bytes(ek, kl, prefix, prefix_len) > 0) {
+                        dict_done = 1;
+                        break;
+                    }
+                }
+                blk++;
+            }
+        }
+    }
+    if (n_out > 1) pdict_sort_hits(out_hits, n_out);
+    return n_out;
+}
+
+static int pdict_lookup_initials_all(
+    const ime_v4_model_t *m,
+    const char *init, uint32_t init_len,
+    int max_out, pdict_hit_t *out_hits
+) {
+    if (!m || m->n_pdicts == 0 || init_len < 2 || init_len > 15) return 0;
+    int n_out = 0;
+    uint8_t i0 = (uint8_t)init[0];
+    for (int pass = 0; pass < 2; pass++) {
+        int want_ext = (pass == 0) ? 1 : 0;
+        for (int di = 0; di < m->n_pdicts; di++) {
+            const v4_pdict_t *d = &m->pdicts[di];
+            if (!d->used || d->init_blocks == 0 || d->is_external != want_ext) continue;
+            uint32_t blk = pdict_find_init_block(d, init, init_len);
+            int dict_done = 0;
+            int hits = 0;
+            while (blk < d->init_blocks && !dict_done && hits < max_out * 2) {
+                const uint8_t *page = d->base + d->init_data_off + (size_t)blk * V4_PDICT_PAGE;
+                uint16_t cnt = pdict_rd_u16(page);
+                uint32_t pos = 4;
+                for (uint16_t i = 0; i < cnt; i++) {
+                    if (pos + 8 > V4_PDICT_PAGE) break;
+                    uint8_t il = page[pos];
+                    uint8_t kl = page[pos + 1];
+                    uint8_t tl = page[pos + 2];
+                    int32_t fr = pdict_rd_i32(page + pos + 4);
+                    pos += 8;
+                    if (pos + il + kl + tl > V4_PDICT_PAGE) break;
+                    const char *ei = (const char *)(page + pos);
+                    const char *ek = ei + il;
+                    const char *et = ek + kl;
+                    pos += il + kl + tl;
+                    uint8_t ei0 = il ? (uint8_t)ei[0] : 0;
+                    if (ei0 < i0) continue;
+                    if (ei0 > i0) { dict_done = 1; break; }
+                    int cmp = pdict_cmp_bytes(ei, il, init, init_len);
+                    if (cmp < 0) continue;
+                    if (cmp > 0) { dict_done = 1; break; }
+                    if (fr > 0 && !pdict_is_delta_suppressed(m, ek, kl, et, tl)) {
+                        int64_t adj = (int64_t)fr + (int64_t)d->weight_bias;
+                        if (adj < 1) adj = 1;
+                        if (adj > 100000000ll) adj = 100000000ll;
+                        pdict_insert_hit(out_hits, &n_out, max_out, et, tl, (int32_t)adj, (uint8_t)d->is_external);
+                        hits++;
+                    }
+                }
+                blk++;
+            }
+        }
+    }
+    if (n_out > 1) pdict_sort_hits(out_hits, n_out);
+    return n_out;
+}
+
+/* =========================================================================
  * Multi-Threaded AVX2+FMA / NEON / WASM SIMD Math Kernels
  * ========================================================================= */
 static void rms_norm(float *out, const float *x, const float *w, uint32_t dim, float eps) {
@@ -1531,11 +2127,20 @@ IME_V4_API ime_v4_model_t *ime_v4_model_load_memory(const uint8_t *data, size_t 
 
 IME_V4_API ime_v4_model_t *ime_v4_model_load_file(const char *path) {
 #if defined(_WIN32)
-    HANDLE hFile = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    wchar_t wpath[MAX_PATH * 2];
+    HANDLE hFile = INVALID_HANDLE_VALUE;
+    if (MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, MAX_PATH * 2) > 0) {
+        hFile = CreateFileW(wpath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    }
+    if (hFile == INVALID_HANDLE_VALUE) {
+        hFile = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                            NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    }
     if (hFile == INVALID_HANDLE_VALUE) return NULL;
     LARGE_INTEGER fsize;
     if (!GetFileSizeEx(hFile, &fsize) || fsize.QuadPart <= 0) { CloseHandle(hFile); return NULL; }
-    HANDLE hMap = CreateFileMappingA(hFile, NULL, PAGE_READONLY, 0, 0, NULL);
+    HANDLE hMap = CreateFileMappingW(hFile, NULL, PAGE_READONLY, 0, 0, NULL);
     if (!hMap) { CloseHandle(hFile); return NULL; }
     const uint8_t *view = (const uint8_t *)MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, 0);
     if (!view) { CloseHandle(hMap); CloseHandle(hFile); return NULL; }
@@ -1561,6 +2166,7 @@ IME_V4_API ime_v4_model_t *ime_v4_model_load_file(const char *path) {
 
 IME_V4_API void ime_v4_model_free(ime_v4_model_t *m) {
     if (!m) return;
+    for (int i = 0; i < m->n_pdicts; i++) pdict_unmap_one(&m->pdicts[i]);
     free(m->tok.pieces); free(m->tok.piece_ht); free(m->tok.merge_ht);
     free(m->layers); free(m->mtp_norms); free(m->mtp_projs);
     free(m->rope_cos); free(m->rope_sin);
@@ -2234,6 +2840,10 @@ static float ud_calc_ctx_bonus(const ime_v4_user_dict_t *ud, const char *prev_ut
     if (has2) {
         float f2 = ud_lookup_ctx_freq(ud, h2, text_hash, 1);
         if (f2 > 0.0f) b = 0.90f * logf(1.0f + f2);
+    }
+    if (b == 0.0f && has1) {
+        float f1 = ud_lookup_ctx_freq(ud, h1, text_hash, 0);
+        if (f1 > 0.0f) b = 0.65f * logf(1.0f + f1);
     }
     if (b > ud->ctx_boost) b = ud->ctx_boost;
     return b;
@@ -3098,9 +3708,229 @@ typedef struct {
     float score;
     int is_en;
     uint8_t n_typos;       /* Number of typo/fuzzy arcs used on this path */
+    uint8_t is_lex;        /* 1 if last step or phrase came from PDI1/user lexicon */
+    uint8_t prev_jianpin;  /* 1 if immediately preceding step was 1-letter unseparated Jianpin */
     char text[128];
     int n_toks;
 } beam_item_t;
+
+typedef struct {
+    int end_pos;
+    uint8_t n_syls;
+    uint8_t is_exact;
+    uint8_t is_init;
+    uint8_t is_ext;
+    int32_t freq;
+    char text[64];
+} v4_lex_arc_t;
+
+static int is_tok_byte_fallback(const ime_v4_model_t *m, uint16_t id) {
+    if (id >= m->tok.vocab_size || id < 32) return 0;
+    const char *p = m->tok.pieces[id].ptr;
+    uint16_t plen = m->tok.pieces[id].len;
+    return (plen == 6 && p[0] == '<' && p[1] == '0' && p[2] == 'x' && p[5] == '>');
+}
+
+static void add_lex_arc(
+    v4_lex_arc_t *arcs, int *n_arcs, int max_arcs,
+    int end_pos, uint8_t n_syls, uint8_t is_exact, uint8_t is_init, uint8_t is_ext,
+    int32_t freq, const char *text
+) {
+    if (!text || !text[0] || freq <= 0) return;
+    for (int i = 0; i < *n_arcs; i++) {
+        if (arcs[i].end_pos == end_pos && strcmp(arcs[i].text, text) == 0) {
+            if (is_exact > arcs[i].is_exact ||
+                (is_exact == arcs[i].is_exact && freq > arcs[i].freq)) {
+                arcs[i].n_syls = n_syls;
+                arcs[i].is_exact = is_exact;
+                arcs[i].is_init = is_init;
+                arcs[i].freq = freq;
+            }
+            if (is_ext) arcs[i].is_ext = 1;
+            return;
+        }
+    }
+    if (*n_arcs < max_arcs) {
+        v4_lex_arc_t *dst = &arcs[(*n_arcs)++];
+        dst->end_pos = end_pos;
+        dst->n_syls = n_syls;
+        dst->is_exact = is_exact;
+        dst->is_init = is_init;
+        dst->is_ext = is_ext;
+        dst->freq = freq;
+        snprintf(dst->text, sizeof(dst->text), "%s", text);
+    } else {
+        int wi = 0;
+        for (int i = 1; i < *n_arcs; i++) {
+            int64_t si = (int64_t)arcs[i].freq + (arcs[i].is_ext ? 10000000ll : 0) + (arcs[i].is_exact ? 500000ll : 0);
+            int64_t sw = (int64_t)arcs[wi].freq + (arcs[wi].is_ext ? 10000000ll : 0) + (arcs[wi].is_exact ? 500000ll : 0);
+            if (si < sw) wi = i;
+        }
+        int64_t sn = (int64_t)freq + (is_ext ? 10000000ll : 0) + (is_exact ? 500000ll : 0);
+        int64_t sw = (int64_t)arcs[wi].freq + (arcs[wi].is_ext ? 10000000ll : 0) + (arcs[wi].is_exact ? 500000ll : 0);
+        if (sn > sw) {
+            v4_lex_arc_t *dst = &arcs[wi];
+            dst->end_pos = end_pos;
+            dst->n_syls = n_syls;
+            dst->is_exact = is_exact;
+            dst->is_init = is_init;
+            dst->is_ext = is_ext;
+            dst->freq = freq;
+            snprintf(dst->text, sizeof(dst->text), "%s", text);
+        }
+    }
+}
+
+static void pdict_dfs_syls(
+    const ime_v4_model_t *m, const char *clean, int clen,
+    int cur_pos, int depth, const char *key_buf, uint32_t key_len,
+    v4_lex_arc_t *arcs, int *n_arcs, int max_arcs, int *dfs_steps
+) {
+    if (*dfs_steps >= 48) return;
+    if (depth > 0 && cur_pos < clen && clean[cur_pos] == '\'') cur_pos++;
+    if (cur_pos >= clen) return;
+
+    for (int sl = 6; sl >= 1; sl--) {
+        if (cur_pos + sl > clen) continue;
+        int has_ap = 0;
+        for (int k = 0; k < sl; k++) if (clean[cur_pos + k] == '\'') { has_ap = 1; break; }
+        if (has_ap) continue;
+        char sub[8];
+        memcpy(sub, clean + cur_pos, (size_t)sl);
+        sub[sl] = '\0';
+        if (!is_valid_syl(m, sub)) continue;
+        if (++(*dfs_steps) > 48) return;
+
+        char next_key[64];
+        uint32_t next_klen = 0;
+        if (depth == 0) {
+            memcpy(next_key, sub, (size_t)sl + 1);
+            next_klen = (uint32_t)sl;
+        } else {
+            if (key_len + 1u + (uint32_t)sl > 62u) continue;
+            memcpy(next_key, key_buf, key_len);
+            next_key[key_len] = ' ';
+            memcpy(next_key + key_len + 1, sub, (size_t)sl + 1);
+            next_klen = key_len + 1u + (uint32_t)sl;
+        }
+
+        int npos = cur_pos + sl;
+        int has_child = 1;
+        if (depth >= 1) {
+            pdict_hit_t hits[5];
+            int nh = pdict_lookup_exact_and_child_all(m, next_key, next_klen, 5, hits, &has_child);
+            for (int hi = 0; hi < nh; hi++) {
+                add_lex_arc(arcs, n_arcs, max_arcs, npos, (uint8_t)(depth + 1), 1, 0,
+                            hits[hi].is_ext, hits[hi].freq, hits[hi].text);
+            }
+        }
+
+        if (has_child && npos < clen && depth + 1 < 8) {
+            /* End-of-input trailing syllable prefix completion (e.g. "luo b" -> 萝卜, "luo bo kuai p" -> 萝卜快跑) */
+            int tpos = npos;
+            if (clean[tpos] == '\'') tpos++;
+            int tlen = clen - tpos;
+            if (tlen >= 1 && tlen <= 5) {
+                int tail_ap = 0;
+                for (int k = 0; k < tlen; k++) if (clean[tpos + k] == '\'') { tail_ap = 1; break; }
+                if (!tail_ap && next_klen + 1u + (uint32_t)tlen <= 62u) {
+                    char tail[8];
+                    memcpy(tail, clean + tpos, (size_t)tlen);
+                    tail[tlen] = '\0';
+                    if (!is_valid_syl(m, tail)) {
+                        char pkey[64];
+                        memcpy(pkey, next_key, next_klen);
+                        pkey[next_klen] = ' ';
+                        memcpy(pkey + next_klen + 1, tail, (size_t)tlen + 1);
+                        pdict_hit_t phits[3];
+                        int nph = pdict_lookup_same_syl_prefix_all(m, pkey, next_klen + 1u + (uint32_t)tlen, 3, phits);
+                        for (int hi = 0; hi < nph; hi++) {
+                            add_lex_arc(arcs, n_arcs, max_arcs, clen, (uint8_t)(depth + 2), 0, 0,
+                                        phits[hi].is_ext, phits[hi].freq, phits[hi].text);
+                        }
+                    }
+                }
+            }
+            pdict_dfs_syls(m, clean, clen, npos, depth + 1, next_key, next_klen,
+                           arcs, n_arcs, max_arcs, dfs_steps);
+        }
+    }
+}
+
+static int collect_pdict_spans_at(
+    const ime_v4_model_t *m, const char *clean, int clen,
+    int pos, int allow_init, v4_lex_arc_t *arcs, int max_arcs
+) {
+    if (!m || m->n_pdicts == 0 || pos >= clen || clean[pos] == '\'') return 0;
+    int n_arcs = 0;
+    int dfs_steps = 0;
+    pdict_dfs_syls(m, clean, clen, pos, 0, "", 0, arcs, &n_arcs, max_arcs, &dfs_steps);
+
+    if (allow_init) {
+        for (int pl = 2; pl <= 8 && pos + pl <= clen; pl++) {
+            if (clean[pos + pl - 1] == '\'') break;
+            char pref[16];
+            memcpy(pref, clean + pos, (size_t)pl);
+            pref[pl] = '\0';
+            if (pl <= 6 && is_valid_syl(m, pref)) continue;
+            if (pl >= 3 && can_split_two_valid_syls(m, pref, pl)) continue;
+            pdict_hit_t ihits[5];
+            int lim = (pl >= 4) ? 5 : 3;
+            int nih = pdict_lookup_initials_all(m, pref, (uint32_t)pl, lim, ihits);
+            for (int hi = 0; hi < nih; hi++) {
+                add_lex_arc(arcs, &n_arcs, max_arcs, pos + pl, (uint8_t)pl, 1, 1,
+                            ihits[hi].is_ext, ihits[hi].freq, ihits[hi].text);
+            }
+        }
+    }
+    return n_arcs;
+}
+
+static int count_min_pinyin_units(const ime_v4_model_t *m, const char *clean, int clen, int *first_syl_end) {
+    if (first_syl_end) *first_syl_end = 0;
+    int p = 0, units = 0;
+    while (p < clen) {
+        if (clean[p] == '\'') { p++; continue; }
+        int best_sl = 0;
+        for (int sl = 6; sl >= 1; sl--) {
+            if (p + sl > clen) continue;
+            int ap = 0;
+            for (int k = 0; k < sl; k++) if (clean[p + k] == '\'') { ap = 1; break; }
+            if (ap) continue;
+            char tmp[8];
+            memcpy(tmp, clean + p, (size_t)sl);
+            tmp[sl] = '\0';
+            if (is_valid_syl(m, tmp)) { best_sl = sl; break; }
+        }
+        if (best_sl == 0) {
+            /* Partial syllable prefix or single initial */
+            best_sl = 1;
+            for (int sl = 5; sl >= 2; sl--) {
+                if (p + sl > clen) continue;
+                int ap = 0;
+                for (int k = 0; k < sl; k++) if (clean[p + k] == '\'') { ap = 1; break; }
+                if (ap) continue;
+                char tmp[8];
+                memcpy(tmp, clean + p, (size_t)sl);
+                tmp[sl] = '\0';
+                uint32_t lo = 0, hi = m->n_valid_syls;
+                while (lo < hi) {
+                    uint32_t mid = (lo + hi) >> 1;
+                    if (strncmp(m->valid_syls[mid], tmp, (size_t)sl) < 0) lo = mid + 1;
+                    else hi = mid;
+                }
+                if (lo < m->n_valid_syls && strncmp(m->valid_syls[lo], tmp, (size_t)sl) == 0) {
+                    best_sl = sl;
+                    break;
+                }
+            }
+        }
+        if (units == 0 && first_syl_end) *first_syl_end = p + best_sl;
+        p += best_sl;
+        units++;
+    }
+    return units;
+}
 
 static int cmp_beam_desc(const void *a, const void *b) {
     float sa = ((const beam_item_t *)a)->score;
@@ -3133,10 +3963,30 @@ static void insert_beam(beam_item_t *dst, int *dc, int cap, const beam_item_t *i
         }
         if (wi < 0) wi = 0;
         if (item->score > dst[wi].score ||
-            (item->is_en && item->n_typos == 0 && best_en < 0 && item->score >= dst[wi].score - 4.0f)) {
+            (item->is_en && item->n_typos == 0 && best_en < 0 && item->score >= dst[wi].score - 11.5f)) {
             dst[wi] = *item;
         }
     }
+}
+
+static int append_unique_cand(
+    ime_v4_cand_t *out_cands, int *out_n, int top_k,
+    const char *text, float logp, int is_en, int n_toks, int is_typo, int consumed_bytes, int is_lex
+) {
+    if (*out_n >= top_k || !text || !text[0]) return 0;
+    for (int i = 0; i < *out_n; i++) {
+        if (strcmp(out_cands[i].text, text) == 0) return 0;
+    }
+    ime_v4_cand_t *dst = &out_cands[(*out_n)++];
+    snprintf(dst->text, sizeof(dst->text), "%s", text);
+    dst->logp = logp;
+    dst->prob = 0.0f;
+    dst->is_english = is_en;
+    dst->n_tokens = n_toks;
+    dst->is_typo = is_typo;
+    dst->consumed_bytes = consumed_bytes;
+    dst->is_lexicon = is_lex;
+    return 1;
 }
 
 IME_V4_API int ime_v4_decode_stream(
@@ -3162,20 +4012,28 @@ IME_V4_API int ime_v4_decode_stream(
             out_cands[i].prob = preds[i].prob;
             out_cands[i].is_english = (preds[i].text[0] && (unsigned char)preds[i].text[0] < 128) ? 1 : 0;
             out_cands[i].n_tokens = 1;
+            out_cands[i].is_typo = 0;
+            out_cands[i].consumed_bytes = 0;
+            out_cands[i].is_lexicon = 0;
         }
         return n;
     }
 
+    int raw_total_len = (int)strlen(raw_keys);
     char clean[96];
+    uint16_t raw_end_map[96];
+    raw_end_map[0] = 0;
     int clen = 0;
     for (int i = 0; raw_keys[i] && clen < 90; i++) {
         unsigned char ch = (unsigned char)raw_keys[i];
         if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '\'') {
             clean[clen++] = (char)tolower(ch);
+            raw_end_map[clen] = (uint16_t)(i + 1);
         }
     }
     clean[clen] = '\0';
     if (clen == 0) return 0;
+    raw_end_map[clen] = (uint16_t)raw_total_len;
 
     uint32_t V = c->m->hdr.vocab_size;
     uint32_t opts = c->opt_flags;
@@ -3183,13 +4041,13 @@ IME_V4_API int ime_v4_decode_stream(
     if (ud && ud->n > 0) ud_ensure_sorted(ud);
     /* Keep persistent Prefix-Tree across keystrokes (ONLY resets if base context changed or near cap!) */
     tree_sync_base(c);
-    if (c->tree_n > V4_TREE_LG_CAP - 192) {
+    if (c->tree_n > V4_TREE_LG_CAP - 256) {
         c->tree_n = 0;
         memset(c->tree_lg_ok, 0, V4_TREE_LG_CAP);
     }
     float root_lse = compute_log_partition(c->last_logits, V);
 
-    const int MAX_PER_POS = 20;
+    const int MAX_PER_POS = 28;
     beam_item_t *buckets = (beam_item_t *)calloc((size_t)(clen + 1) * MAX_PER_POS, sizeof(beam_item_t));
     int *bcounts = (int *)calloc((size_t)(clen + 1), sizeof(int));
 
@@ -3211,11 +4069,17 @@ IME_V4_API int ime_v4_decode_stream(
         }
     }
 
+    /* Cache pos=0 lexicon arcs so prefix partial-selection candidates can reuse them directly! */
+    v4_lex_arc_t pos0_lex_arcs[48];
+    int n_pos0_lex_arcs = 0;
+
     buckets[0].pos = 0;
     buckets[0].parent_node = -1;
     buckets[0].n_pending = 0;
     buckets[0].score = 0.0f;
     buckets[0].n_typos = 0;
+    buckets[0].is_lex = 0;
+    buckets[0].prev_jianpin = 0;
     buckets[0].text[0] = '\0';
     bcounts[0] = 1;
 
@@ -3228,7 +4092,7 @@ IME_V4_API int ime_v4_decode_stream(
         if (nb_all > 1) qsort(cur_b, (size_t)nb_all, sizeof(beam_item_t), cmp_beam_desc);
 
         /* Guaranteed Clean-Beam Reservation: transient mid-word typos NEVER evict zero-typo beams! */
-        int sel_idx[20];
+        int sel_idx[28];
         int nb = 0, n_clean_sel = 0, n_typo_sel = 0;
         float best_clean_sc = -1e30f;
         for (int i = 0; i < nb_all; i++) {
@@ -3251,9 +4115,9 @@ IME_V4_API int ime_v4_decode_stream(
         /* Mixed-EN Beam Reservation: keep top clean mixed-EN path alive across ambiguous CN-EN spans (e.g. w+like+ni)! */
         int has_en_sel = 0;
         for (int i = 0; i < nb; i++) if (cur_b[sel_idx[i]].is_en && cur_b[sel_idx[i]].n_typos == 0) { has_en_sel = 1; break; }
-        if (!has_en_sel && nb < 19) {
+        if (!has_en_sel && nb < MAX_PER_POS - 1) {
             for (int i = 0; i < nb_all; i++) {
-                if (cur_b[i].is_en && cur_b[i].n_typos == 0 && cur_b[i].score >= best_clean_sc - 7.5f) {
+                if (cur_b[i].is_en && cur_b[i].n_typos == 0 && cur_b[i].score >= best_clean_sc - 11.5f) {
                     sel_idx[nb++] = i;
                     break;
                 }
@@ -3265,9 +4129,19 @@ IME_V4_API int ime_v4_decode_stream(
             for (int bi = 0; bi < nb; bi++) {
                 beam_item_t cp = cur_b[sel_idx[bi]];
                 cp.pos = npos;
+                cp.prev_jianpin = 0;
                 insert_beam(buckets + npos * MAX_PER_POS, &bcounts[npos], MAX_PER_POS, &cp);
             }
             continue;
+        }
+
+        /* Precompute PDI1 multi-syllable lexicon arcs ONCE across all beams at `pos`! */
+        v4_lex_arc_t lex_arcs_local[48];
+        v4_lex_arc_t *lex_arcs = (pos == 0) ? pos0_lex_arcs : lex_arcs_local;
+        int n_lex_arcs = 0;
+        if (n_clean_sel > 0 && c->m->n_pdicts > 0) {
+            n_lex_arcs = collect_pdict_spans_at(c->m, clean, clen, pos, !has_full2_at[pos], lex_arcs, 48);
+            if (pos == 0) n_pos0_lex_arcs = n_lex_arcs;
         }
 
         /* Precompute (pos, sl) typo & fuzzy syllable matches ONCE across all beams at `pos`! */
@@ -3283,7 +4157,7 @@ IME_V4_API int ime_v4_decode_stream(
                 memcpy(sub, clean + pos, (size_t)sl); sub[sl] = '\0';
                 int sv = (sl <= 6) ? is_valid_syl(c->m, sub) : 0;
                 int is_en_exact = (!sv && sl >= 3) ? is_priority_en_word(c->m, sub) : 0;
-                /* Guard: never let trailing double-tap deletion swallow the first letter of an exact priority EN word (e.g. xiaa+pi -> xia+API, hee+nglish -> he+English!) */
+                /* Guard: never let trailing double-tap deletion swallow the first letter of an exact priority EN word */
                 if (!sv && !is_en_exact && sl >= 3 && sub[sl - 1] == sub[sl - 2] && pos + sl < clen) {
                     int rem_pos = pos + sl - 1;
                     for (int el = 3; el <= 14 && rem_pos + el <= clen; el++) {
@@ -3350,6 +4224,116 @@ IME_V4_API int ime_v4_decode_stream(
                 }
             }
 
+            /* (A0) Multi-Syllable PDI1 Lexicon Span Arcs (Neural Context + Lexicon Cohesion Fusion!) */
+            if (n_lex_arcs > 0 && st->n_typos == 0 && bi < 3) {
+                for (int li = 0; li < n_lex_arcs; li++) {
+                    const v4_lex_arc_t *la = &lex_arcs[li];
+                    if (bi >= 2 && !la->is_ext && la->freq < 2000) continue;
+
+                    uint16_t wtoks[16];
+                    int nwt = ime_v4_tokenize(c->m, la->text, wtoks, 16);
+                    if (nwt <= 0) continue;
+                    int has_byte_fb = 0;
+                    for (int t = 0; t < nwt; t++) {
+                        if (is_tok_byte_fallback(c->m, wtoks[t])) { has_byte_fb = 1; break; }
+                    }
+
+                    const int has_ctx = (pos > 0 || c->ctx_left_tail[0] != '\0' ||
+                                         (c->cur_len > 0 && c->history[c->cur_len - 1] == IME_V4_TOK_MID));
+                    float lex_bonus = 0.0f;
+                    if (la->is_ext) {
+                        lex_bonus = 0.16f * logf((float)la->freq + 10.0f) + 2.80f +
+                                    0.32f * (float)(la->n_syls - 1) -
+                                    (la->is_exact ? 0.0f : 0.65f);
+                    } else if (la->is_init) {
+                        /* Pure neural LM scoring for base Jianpin so "今天微信输入法真好用" & "这个PR" stay exact */
+                        lex_bonus = 0.0f;
+                    } else if (!has_ctx) {
+                        /* Cold-start (<BOS> only): calibrate bound-morpheme lexicon words (萝卜 vs 罗伯, 方案 vs 反感) */
+                        float raw_b = 0.26f * logf((float)la->freq + 10.0f) - 0.50f +
+                                      0.25f * (float)(la->n_syls > 2 ? (la->n_syls - 2) : 0);
+                        if (raw_b < 0.0f) raw_b = 0.0f;
+                        lex_bonus = raw_b - (la->is_exact ? 0.0f : 0.65f);
+                    } else {
+                        /* With left/FIM context: light frequency tie-breaker; strong boost for 4+ syl idioms/OOV */
+                        float raw_b = 0.14f * logf((float)la->freq + 10.0f) - 0.80f +
+                                      0.28f * (float)(la->n_syls > 2 ? (la->n_syls - 2) : 0);
+                        if (raw_b < 0.0f) raw_b = 0.0f;
+                        lex_bonus = raw_b - (la->is_exact ? 0.0f : 0.65f);
+                    }
+
+                    if (!has_byte_fb) {
+                        float first_lp = lg[wtoks[0]] - lse;
+                        float lm_lp = first_lp;
+                        float step1_lp = -99.0f;
+                        int pnode = node;
+                        int wok = 1;
+                        for (int ti = 0; ti < nwt - 1; ti++) {
+                            const float *nlg = NULL; float nlse = 0.0f;
+                            int nn = tree_ensure_node(c, pnode, wtoks[ti], &nlg, &nlse);
+                            if (nn < 0) { wok = 0; break; }
+                            float slp = nlg[wtoks[ti + 1]] - nlse;
+                            if (ti == 0) step1_lp = slp;
+                            lm_lp += slp;
+                            pnode = nn;
+                        }
+                        if (!wok) continue;
+
+                        /* Bound-morpheme cohesion calibration (e.g. 萝卜/葡萄/蜘蛛/尴尬 where P(c1) is low at char level
+                         * vs surname 罗/蒲/胡, yet P(c2|c1) > 40% confirms a tight mono-morphemic word in PDI1!) */
+                        if (!la->is_init && nwt >= 2 && la->freq >= 3000 && first_lp < -7.6f && step1_lp > -0.95f) {
+                            float lift = -7.2f - first_lp;
+                            if (lift > 2.4f) lift = 2.4f;
+                            lm_lp += lift;
+                        }
+
+                        float best_sc = lm_lp + lex_bonus;
+                        /* Reserve cohesion floor strictly for user external .pdict packs and 4+ syllable
+                         * idioms/domain terms ("莫名其妙", "一言为定", "兰索拉唑"), never distorting 2-3 syl LM transitions */
+                        if (nwt >= 2) {
+                            if (la->is_ext) {
+                                float eff_first = first_lp < -7.2f ? -7.2f : first_lp;
+                                float sc_floor = eff_first - 2.10f * (float)(nwt - 1) + lex_bonus -
+                                                 (la->is_init ? 1.20f : 0.0f);
+                                if (sc_floor > best_sc) best_sc = sc_floor;
+                            } else if (!la->is_init && la->n_syls >= 4) {
+                                float eff_first = first_lp < -8.0f ? -8.0f : first_lp;
+                                float sc_floor = eff_first - 2.40f * (float)(nwt - 1) + lex_bonus;
+                                if (sc_floor > best_sc) best_sc = sc_floor;
+                            }
+                        }
+                        beam_item_t nb_item = {0};
+                        nb_item.pos = la->end_pos;
+                        nb_item.parent_node = pnode;
+                        nb_item.pending[0] = wtoks[nwt - 1];
+                        nb_item.n_pending = 1;
+                        nb_item.score = st->score + best_sc;
+                        nb_item.is_en = st->is_en;
+                        nb_item.n_typos = st->n_typos;
+                        nb_item.is_lex = 1;
+                        nb_item.prev_jianpin = 0;
+                        nb_item.n_toks = st->n_toks + nwt;
+                        snprintf(nb_item.text, sizeof(nb_item.text), "%s%s", st->text, la->text);
+                        insert_beam(buckets + la->end_pos * MAX_PER_POS, &bcounts[la->end_pos], MAX_PER_POS, &nb_item);
+                    } else if (la->end_pos == clen) {
+                        /* OOV CJK character in PDI1 / external user dictionary: keep current node at end of input */
+                        float sc_oov = -7.6f - 2.45f * (float)(la->n_syls - 1) + lex_bonus;
+                        beam_item_t nb_item = {0};
+                        nb_item.pos = la->end_pos;
+                        nb_item.parent_node = node;
+                        nb_item.n_pending = 0;
+                        nb_item.score = st->score + sc_oov;
+                        nb_item.is_en = st->is_en;
+                        nb_item.n_typos = st->n_typos;
+                        nb_item.is_lex = 1;
+                        nb_item.prev_jianpin = 0;
+                        nb_item.n_toks = st->n_toks + (int)la->n_syls;
+                        snprintf(nb_item.text, sizeof(nb_item.text), "%s%s", st->text, la->text);
+                        insert_beam(buckets + la->end_pos * MAX_PER_POS, &bcounts[la->end_pos], MAX_PER_POS, &nb_item);
+                    }
+                }
+            }
+
             /* (A1) Exact / Partial / Jianpin Chinese Pinyin arcs (ZERO forward passes!) */
             int matched_full = 0;
             float best_exact_lp = -1e9f;
@@ -3367,14 +4351,15 @@ IME_V4_API int ime_v4_decode_stream(
                 if (is_full) matched_full = 1;
                 if (!is_full && matched_full && !at_boundary && sl > 1) continue;
 
-                uint16_t tids[8]; float lps[8];
-                int nt = lookup_py_tokens(c->m, sub, is_full, lg, lse, 8, tids, lps);
+                uint16_t tids[14]; float lps[14];
+                int nt = lookup_py_tokens(c->m, sub, is_full, lg, lse, 14, tids, lps);
                 int npos = pos + sl;
-                float jpen = (!is_full && !at_boundary) ? (has_full_at[pos] ? 2.1f : 0.60f) : 0.0f;
+                int unsep_jp = (!is_full && !at_boundary) ? 1 : 0;
+                float jpen = unsep_jp ? (has_full_at[pos] ? 2.1f : 0.60f) : 0.0f;
                 for (int ti = 0; ti < nt; ti++) {
                     if (is_full && lps[ti] > best_exact_lp) best_exact_lp = lps[ti];
                     float nsc = st->score + lps[ti] - jpen;
-                    beam_item_t nb_item;
+                    beam_item_t nb_item = {0};
                     nb_item.pos = npos;
                     nb_item.parent_node = node;
                     nb_item.pending[0] = tids[ti];
@@ -3382,6 +4367,8 @@ IME_V4_API int ime_v4_decode_stream(
                     nb_item.score = nsc;
                     nb_item.is_en = st->is_en;
                     nb_item.n_typos = st->n_typos;
+                    nb_item.is_lex = st->is_lex;
+                    nb_item.prev_jianpin = (uint8_t)unsep_jp;
                     nb_item.n_toks = st->n_toks + 1;
                     char cbuf[16];
                     ime_v4_detokenize(c->m, &tids[ti], 1, cbuf, sizeof(cbuf));
@@ -3398,10 +4385,8 @@ IME_V4_API int ime_v4_decode_stream(
                     int sub_valid = sl_valid[sl];
                     /* Keep valid-syllable typo search focused on clean paths so clean sentences stay fast! */
                     if (sub_valid && !(opts & IME_V4_OPT_FUZZY_ALL) && (st->n_typos > 0 || bi >= 2)) continue;
-                    /* Don't create dead-end mid-syllable typo nodes when sub is invalid & lands inside a clean syllable */
                     int npos = pos + sl;
                     if (!sub_valid && npos < clen && clean[npos] != '\'' && !has_full_at[npos] && npos + 1 < clen) {
-                        /* Still allow if remaining suffix can be a typo/English word, only skip tiny 2-char noise */
                         if (sl == 2 && has_full_at[pos]) continue;
                     }
 
@@ -3413,13 +4398,15 @@ IME_V4_API int ime_v4_decode_stream(
                         const char *syl = sl_matches[sl][mi].syl;
                         float emit = sl_matches[sl][mi].emit;
                         uint8_t is_fz = sl_matches[sl][mi].is_fuzzy;
+                        /* Block bogus Jianpin + Typo hallucinations (e.g. "shi" -> s+hi -> 所以, "fanrenlei" -> 反人类的) */
+                        if (!is_fz && st->prev_jianpin) continue;
                         if (sub_valid && !is_fz && (st->n_typos > 0 || bi >= 2)) continue;
 
                         uint16_t tids[6]; float lps[6];
                         int nt = lookup_py_tokens(c->m, syl, 1, lg, lse, 6, tids, lps);
                         for (int ti = 0; ti < nt; ti++) {
                             float cand_sc = lps[ti] + emit;
-                            if (sub_valid && !is_fz && best_exact_lp > -1e8f && cand_sc < best_exact_lp - 2.6f) continue;
+                            if (sub_valid && !is_fz && best_exact_lp > -1e8f && cand_sc < best_exact_lp - 4.2f) continue;
                             int dup = -1;
                             for (int d = 0; d < nb_t; d++) if (best_t[d] == tids[ti]) { dup = d; break; }
                             if (dup >= 0) {
@@ -3436,7 +4423,7 @@ IME_V4_API int ime_v4_decode_stream(
                         }
                     }
                     for (int k = 0; k < nb_t; k++) {
-                        beam_item_t nb_item;
+                        beam_item_t nb_item = {0};
                         nb_item.pos = npos;
                         nb_item.parent_node = node;
                         nb_item.pending[0] = best_t[k];
@@ -3454,7 +4441,7 @@ IME_V4_API int ime_v4_decode_stream(
             }
 
             /* (A3) Cross-Syllable Adjacent Transposition (shemne->shen+me, wmoen->wo+men, shurfua->shu+ru+fa!) */
-            if ((opts & IME_V4_OPT_TYPO_CORRECTION) && st->n_typos == 0 && bi < 4) {
+            if ((opts & IME_V4_OPT_TYPO_CORRECTION) && st->n_typos == 0 && !st->prev_jianpin && bi < 4) {
                 for (int s1 = 2; s1 <= 6 && pos + s1 + 1 <= clen; s1++) {
                     if (clean[pos + s1 - 1] == '\'' || clean[pos + s1] == '\'') continue;
                     if (clean[pos + s1 - 1] == clean[pos + s1]) continue;
@@ -3465,10 +4452,9 @@ IME_V4_API int ime_v4_decode_stream(
                     char raw1[8], swp1[8];
                     memcpy(raw1, clean + pos, (size_t)s1); raw1[s1] = '\0';
                     int raw1_valid = is_valid_syl(c->m, raw1);
-                    /* Skip clean valid boundaries completely (0 wasted forward passes on clean sentences!) */
                     if (raw1_valid && has_full_at[pos + s1]) continue;
                     memcpy(swp1, raw1, (size_t)s1 + 1);
-                    swp1[s1 - 1] = clean[pos + s1]; /* boundary swap! */
+                    swp1[s1 - 1] = clean[pos + s1];
                     if (!is_valid_syl(c->m, swp1)) continue;
 
                     for (int s2 = 2; s2 <= 6 && pos + s1 + s2 <= clen; s2++) {
@@ -3479,7 +4465,7 @@ IME_V4_API int ime_v4_decode_stream(
                         memcpy(raw2, clean + pos + s1, (size_t)s2); raw2[s2] = '\0';
                         if (raw1_valid && is_valid_syl(c->m, raw2)) continue;
                         memcpy(swp2, raw2, (size_t)s2 + 1);
-                        swp2[0] = clean[pos + s1 - 1]; /* boundary swap! */
+                        swp2[0] = clean[pos + s1 - 1];
                         if (!is_valid_syl(c->m, swp2)) continue;
 
                         uint16_t t1[2]; float lp1[2];
@@ -3493,7 +4479,7 @@ IME_V4_API int ime_v4_decode_stream(
                             int n2 = lookup_py_tokens(c->m, swp2, 1, lg1, lse1, 2, t2, lp2);
                             for (int i2 = 0; i2 < n2; i2++) {
                                 float sc = st->score + lp1[i1] + lp2[i2] - 2.6f;
-                                beam_item_t nb_item;
+                                beam_item_t nb_item = {0};
                                 nb_item.pos = npos;
                                 nb_item.parent_node = nn1;
                                 nb_item.pending[0] = t2[i2];
@@ -3513,8 +4499,7 @@ IME_V4_API int ime_v4_decode_stream(
                 }
             }
 
-            /* (A4) Pure-Neural-Scored Jianpin Phrase Span Proposals (wx->微信, srf->输入法, zfb->支付宝, ...)
-             * Only fires at non-Quanpin positions (!has_full2_at[pos]) -> ZERO latency overhead on Quanpin! */
+            /* (A4) Pure-Neural-Scored Jianpin Phrase Span Proposals (wx->微信, srf->输入法, zfb->支付宝, ...) */
             if (c->m->jp_n > 0 && st->n_typos == 0 && bi < 4 && !has_full2_at[pos]) {
                 for (int pl = 2; pl <= 4 && pos + pl <= clen; pl++) {
                     if (clean[pos + pl - 1] == '\'') break;
@@ -3538,7 +4523,6 @@ IME_V4_API int ime_v4_decode_stream(
                         int npt = ime_v4_tokenize(c->m, c->m->jp_phrases[ji].text, ptoks, 8);
                         if (npt < 2) continue;
 
-                        /* 100% pure neural Transformer chain-rule log-probability (ZERO static freq bias!) */
                         float sc = st->score + (lg[ptoks[0]] - lse);
                         int pnode = node;
                         int pok = 1;
@@ -3551,7 +4535,7 @@ IME_V4_API int ime_v4_decode_stream(
                         }
                         if (!pok) continue;
                         int npos = pos + pl;
-                        beam_item_t nb_item;
+                        beam_item_t nb_item = {0};
                         nb_item.pos = npos;
                         nb_item.parent_node = pnode;
                         nb_item.pending[0] = ptoks[npt - 1];
@@ -3559,6 +4543,7 @@ IME_V4_API int ime_v4_decode_stream(
                         nb_item.score = sc;
                         nb_item.is_en = st->is_en;
                         nb_item.n_typos = st->n_typos;
+                        nb_item.is_lex = 1;
                         nb_item.n_toks = st->n_toks + npt;
                         snprintf(nb_item.text, sizeof(nb_item.text), "%s%s", st->text, c->m->jp_phrases[ji].text);
                         insert_beam(buckets + npos * MAX_PER_POS, &bcounts[npos], MAX_PER_POS, &nb_item);
@@ -3593,7 +4578,7 @@ IME_V4_API int ime_v4_decode_stream(
                     }
                     if (eok) {
                         int npos = pos + 1;
-                        beam_item_t nb_item;
+                        beam_item_t nb_item = {0};
                         nb_item.pos = npos;
                         nb_item.parent_node = pnode;
                         nb_item.pending[0] = etoks[net - 1];
@@ -3647,7 +4632,7 @@ IME_V4_API int ime_v4_decode_stream(
                     }
                     if (!eok) continue;
                     int npos = pos + el;
-                    beam_item_t nb_item;
+                    beam_item_t nb_item = {0};
                     nb_item.pos = npos;
                     nb_item.parent_node = pnode;
                     nb_item.pending[0] = etoks[net - 1];
@@ -3688,7 +4673,7 @@ IME_V4_API int ime_v4_decode_stream(
                         }
                         if (!eok) break;
                         int npos = pos + el;
-                        beam_item_t nb_item;
+                        beam_item_t nb_item = {0};
                         nb_item.pos = npos;
                         nb_item.parent_node = pnode;
                         nb_item.pending[0] = etoks[net - 1];
@@ -3698,6 +4683,56 @@ IME_V4_API int ime_v4_decode_stream(
                         nb_item.n_typos = st->n_typos;
                         nb_item.n_toks = st->n_toks + net;
                         snprintf(nb_item.text, sizeof(nb_item.text), "%s%s", st->text, disp_sp);
+                        insert_beam(buckets + npos * MAX_PER_POS, &bcounts[npos], MAX_PER_POS, &nb_item);
+                        break;
+                    }
+                }
+
+                /* (B1c) Built-in high-frequency v-/u-/tech English words & acronyms (also boosts canonical casing) */
+                if (el >= 2 && el <= 7) {
+                    static const struct { const char *low; const char *disp; float boost; } kEnTech[] = {
+                        {"vip", "VIP", 1.8f}, {"vue", "Vue", 1.8f}, {"vscode", "VSCode", 2.2f},
+                        {"vim", "Vim", 1.8f}, {"vite", "Vite", 1.8f}, {"video", "video", 1.8f},
+                        {"visa", "Visa", 1.8f}, {"vivo", "vivo", 1.8f}, {"vulkan", "Vulkan", 2.0f},
+                        {"ui", "UI", 1.6f}, {"url", "URL", 1.8f}, {"usb", "USB", 1.8f},
+                        {"uuid", "UUID", 1.8f}, {"user", "user", 1.6f}, {"use", "use", 1.6f},
+                        {"api", "API", 1.2f}, {"sdk", "SDK", 1.4f}, {"cli", "CLI", 1.4f},
+                        {"gpu", "GPU", 1.4f}, {"cpu", "CPU", 1.4f}, {"ssh", "SSH", 1.4f},
+                        {"sql", "SQL", 1.4f}
+                    };
+                    for (size_t ti_k = 0; ti_k < sizeof(kEnTech) / sizeof(kEnTech[0]); ti_k++) {
+                        if (strcmp(kEnTech[ti_k].low, ekey) != 0) continue;
+                        exact_found = 1;
+                        char disp_sp[24];
+                        const char *use_disp = kEnTech[ti_k].disp;
+                        if (prev_ends_en) {
+                            snprintf(disp_sp, sizeof(disp_sp), " %s", use_disp);
+                            use_disp = disp_sp;
+                        }
+                        uint16_t etoks[8];
+                        int net = ime_v4_tokenize(c->m, use_disp, etoks, 8);
+                        if (net <= 0) break;
+                        float esc = st->score + (lg[etoks[0]] - lse) + kEnTech[ti_k].boost;
+                        int pnode = node, eok = 1;
+                        for (int ti = 0; ti < net - 1; ti++) {
+                            const float *nlg = NULL; float nlse = 0.0f;
+                            int nn = tree_ensure_node(c, pnode, etoks[ti], &nlg, &nlse);
+                            if (nn < 0) { eok = 0; break; }
+                            esc += nlg[etoks[ti + 1]] - nlse;
+                            pnode = nn;
+                        }
+                        if (!eok) break;
+                        int npos = pos + el;
+                        beam_item_t nb_item = {0};
+                        nb_item.pos = npos;
+                        nb_item.parent_node = pnode;
+                        nb_item.pending[0] = etoks[net - 1];
+                        nb_item.n_pending = 1;
+                        nb_item.score = esc;
+                        nb_item.is_en = 1;
+                        nb_item.n_typos = st->n_typos;
+                        nb_item.n_toks = st->n_toks + net;
+                        snprintf(nb_item.text, sizeof(nb_item.text), "%s%s", st->text, use_disp);
                         insert_beam(buckets + npos * MAX_PER_POS, &bcounts[npos], MAX_PER_POS, &nb_item);
                         break;
                     }
@@ -3727,7 +4762,7 @@ IME_V4_API int ime_v4_decode_stream(
                         }
                         if (!eok) continue;
                         int npos = pos + el;
-                        beam_item_t nb_item;
+                        beam_item_t nb_item = {0};
                         nb_item.pos = npos;
                         nb_item.parent_node = pnode;
                         nb_item.pending[0] = etoks[net - 1];
@@ -3770,7 +4805,6 @@ IME_V4_API int ime_v4_decode_stream(
                             if (strncmp(ud->entries[mid].keys, pref, (size_t)ul) < 0) lo = mid + 1;
                             else hi = mid;
                         }
-                        /* Fast early exit: if no entry starts with `pref`, no longer `ul` can match either! */
                         if (lo >= ud->n || strncmp(ud->entries[lo].keys, pref, (size_t)ul) != 0) break;
 
                         int utried = 0;
@@ -3803,11 +4837,6 @@ IME_V4_API int ime_v4_decode_stream(
                             float sc_lm = lm_lp + wb + cb;
                             float best_sc = sc_lm;
 
-                            /*
-                             * Context-conditioned Neural-Lexicon Mixture for multi-token personal names /
-                             * OOV English terms: token 0 obeys context (`first_lp`), while rare internal
-                             * transitions inside a known user word are protected by a bounded floor!
-                             */
                             if (nut >= 2 && (wb > 0.0f || cb > 0.0f)) {
                                 float eff_first = (ue->is_en && first_lp < -7.0f) ? -7.0f : first_lp;
                                 int int_steps = (nut - 1 > 3) ? 3 : (nut - 1);
@@ -3819,7 +4848,7 @@ IME_V4_API int ime_v4_decode_stream(
                             }
                             if (!exact_u) best_sc -= 0.65f;
 
-                            beam_item_t nb_item;
+                            beam_item_t nb_item = {0};
                             nb_item.pos = npos;
                             nb_item.parent_node = pnode;
                             nb_item.pending[0] = utoks[nut - 1];
@@ -3827,6 +4856,7 @@ IME_V4_API int ime_v4_decode_stream(
                             nb_item.score = st->score + best_sc;
                             nb_item.is_en = (st->is_en || ue->is_en) ? 1 : 0;
                             nb_item.n_typos = st->n_typos;
+                            nb_item.is_lex = 1;
                             nb_item.n_toks = st->n_toks + nut;
                             snprintf(nb_item.text, sizeof(nb_item.text), "%s%s", st->text, ue->text);
                             insert_beam(buckets + npos * MAX_PER_POS, &bcounts[npos], MAX_PER_POS, &nb_item);
@@ -3846,7 +4876,7 @@ IME_V4_API int ime_v4_decode_stream(
     if (nf >= 3 && !fin[0].is_en) {
         int en_idx = -1;
         for (int i = 1; i < nf; i++) {
-            if (fin[i].is_en && fin[i].n_typos == 0 && fin[i].score >= fin[0].score - 6.5f) {
+            if (fin[i].is_en && fin[i].n_typos == 0 && fin[i].score >= fin[0].score - 11.5f) {
                 en_idx = i;
                 break;
             }
@@ -3859,14 +4889,270 @@ IME_V4_API int ime_v4_decode_stream(
     }
 
     int out_n = 0;
-    for (int i = 0; i < nf && out_n < top_k; i++) {
-        snprintf(out_cands[out_n].text, sizeof(out_cands[out_n].text), "%s", fin[i].text);
-        out_cands[out_n].logp = fin[i].score;
-        out_cands[out_n].is_english = fin[i].is_en;
-        out_cands[out_n].n_tokens = fin[i].n_toks;
-        out_cands[out_n].is_typo = (fin[i].n_typos > 0) ? 1 : 0;
-        out_n++;
+    int full_consumed = (int)raw_end_map[clen];
+
+    /* Check if input is an exact single Pinyin syllable (e.g. "shi", "yi", "zhi", "yun", "a") */
+    char clean_single[8] = {0};
+    int is_single_exact_syl = 0;
+    {
+        int slen = clen;
+        while (slen > 0 && clean[slen - 1] == '\'') slen--;
+        if (slen >= 1 && slen <= 6) {
+            int inner_ap = 0;
+            for (int i = 0; i < slen; i++) if (clean[i] == '\'') { inner_ap = 1; break; }
+            if (!inner_ap) {
+                memcpy(clean_single, clean, (size_t)slen);
+                clean_single[slen] = '\0';
+                is_single_exact_syl = is_valid_syl(c->m, clean_single);
+            }
+        }
     }
+
+    if (is_single_exact_syl) {
+        /* 1. Full Homophone Single-Syllable Recall:
+         *    Score ALL matching PYAX characters + PDI1 single-syllable characters (including OOV rare chars!)
+         *    by neural context logp + calibrated lexicon unigram prior, plus clean exact English matches. */
+        typedef struct { char text[32]; float sc; int is_en; int is_lex; } sc_cand_t;
+        sc_cand_t sc_pool[224];
+        int n_sc = 0;
+
+        /* Include clean non-typo items from `fin` first (e.g. user_dict word or exact English like "ui"->"UI", "min"->"min") */
+        for (int i = 0; i < nf && n_sc < 32; i++) {
+            if (fin[i].n_typos > 0) continue;
+            /* Skip multi-char Jianpin splits on exact single syllable unless user_dict/lexicon or English */
+            if (!fin[i].is_en && !fin[i].is_lex && fin[i].n_toks > 1) continue;
+            snprintf(sc_pool[n_sc].text, sizeof(sc_pool[n_sc].text), "%s", fin[i].text);
+            sc_pool[n_sc].sc = fin[i].score;
+            sc_pool[n_sc].is_en = fin[i].is_en;
+            sc_pool[n_sc].is_lex = fin[i].is_lex;
+            n_sc++;
+        }
+
+        pdict_hit_t pd_chars[160];
+        int n_pd = pdict_lookup_exact_and_child_all(c->m, clean_single, (uint32_t)strlen(clean_single), 160, pd_chars, NULL);
+
+        uint16_t all_tids[160];
+        float all_lps[160];
+        int n_py = lookup_py_tokens(c->m, clean_single, 1, c->last_logits, root_lse, 160, all_tids, all_lps);
+
+        for (int i = 0; i < n_py && n_sc < 200; i++) {
+            char cbuf[16];
+            ime_v4_detokenize(c->m, &all_tids[i], 1, cbuf, sizeof(cbuf));
+            if (!cbuf[0]) continue;
+            float sc = all_lps[i];
+            int in_lex = 0;
+            for (int pi = 0; pi < n_pd; pi++) {
+                if (strcmp(pd_chars[pi].text, cbuf) == 0) {
+                    sc += 0.14f * logf((float)pd_chars[pi].freq + 10.0f) + (pd_chars[pi].is_ext ? 0.90f : 0.0f);
+                    in_lex = 1;
+                    break;
+                }
+            }
+            int dup = -1;
+            for (int k = 0; k < n_sc; k++) if (strcmp(sc_pool[k].text, cbuf) == 0) { dup = k; break; }
+            if (dup >= 0) {
+                if (sc > sc_pool[dup].sc) sc_pool[dup].sc = sc;
+                if (in_lex) sc_pool[dup].is_lex = 1;
+            } else {
+                snprintf(sc_pool[n_sc].text, sizeof(sc_pool[n_sc].text), "%s", cbuf);
+                sc_pool[n_sc].sc = sc;
+                sc_pool[n_sc].is_en = 0;
+                sc_pool[n_sc].is_lex = in_lex;
+                n_sc++;
+            }
+        }
+
+        /* Append OOV rare CJK characters present in PDI1 but absent from PYAX */
+        for (int pi = 0; pi < n_pd && n_sc < 220; pi++) {
+            int dup = 0;
+            for (int k = 0; k < n_sc; k++) if (strcmp(sc_pool[k].text, pd_chars[pi].text) == 0) { dup = 1; break; }
+            if (dup) continue;
+            snprintf(sc_pool[n_sc].text, sizeof(sc_pool[n_sc].text), "%s", pd_chars[pi].text);
+            sc_pool[n_sc].sc = -12.5f + 0.22f * logf((float)pd_chars[pi].freq + 10.0f) + (pd_chars[pi].is_ext ? 1.5f : 0.0f);
+            sc_pool[n_sc].is_en = 0;
+            sc_pool[n_sc].is_lex = 1;
+            n_sc++;
+        }
+
+        /* Sort descending by fused score */
+        for (int i = 1; i < n_sc; i++) {
+            sc_cand_t cur = sc_pool[i];
+            int j = i;
+            while (j > 0 && sc_pool[j - 1].sc < cur.sc) { sc_pool[j] = sc_pool[j - 1]; j--; }
+            sc_pool[j] = cur;
+        }
+        for (int i = 0; i < n_sc && out_n < top_k; i++) {
+            append_unique_cand(out_cands, &out_n, top_k, sc_pool[i].text, sc_pool[i].sc,
+                               sc_pool[i].is_en, 1, 0, full_consumed, sc_pool[i].is_lex);
+        }
+    } else {
+        /* 2. Multi-Syllable / Prefix / Sentence Mode:
+         *    - Separate clean full-span candidates from typo full-span candidates (only allow a typo
+         *      full candidate to win #1 when no clean full candidate exists or typo beats clean by +1.35f).
+         *    - Interleave hierarchical prefix words & first-syllable single chars (`consumed_bytes < full_consumed`)
+         *      so the user can partial-select word-by-word in long sentences without retyping! */
+        int first_syl_end = 0;
+        int min_units = count_min_pinyin_units(c->m, clean, clen, &first_syl_end);
+
+        int has_clean_full = 0;
+        int top_clean_is_en = 0;
+        float best_clean_full = -1e30f;
+        for (int i = 0; i < nf; i++) {
+            if (fin[i].n_typos == 0) {
+                if (!has_clean_full || fin[i].score > best_clean_full) {
+                    best_clean_full = fin[i].score;
+                    top_clean_is_en = fin[i].is_en ? 1 : 0;
+                }
+                has_clean_full = 1;
+            }
+        }
+
+        /* Build ordered full-span index list: qualifying rescue typos + clean fulls first, noisy typos last */
+        int full_order[28];
+        int n_primary_full = 0, n_tail_typo = 0;
+        int tail_typos[28];
+        for (int i = 0; i < nf; i++) {
+            float req_margin = (top_clean_is_en && !fin[i].is_en) ? 2.80f : 0.40f;
+            if (fin[i].n_typos == 0 || !has_clean_full || fin[i].score >= best_clean_full + req_margin) {
+                full_order[n_primary_full++] = i;
+            } else {
+                tail_typos[n_tail_typo++] = i;
+            }
+        }
+
+        /* Collect prefix lexicon phrases at pos=0 (longest syllable count first: 4-syl -> 3-syl -> 2-syl) */
+        typedef struct { char text[64]; float sc; int consumed; uint8_t n_syls; } pref_cand_t;
+        pref_cand_t pref_words[24];
+        int n_pref_words = 0;
+        if (min_units >= 2 && n_pos0_lex_arcs > 0) {
+            for (int li = 0; li < n_pos0_lex_arcs && n_pref_words < 24; li++) {
+                const v4_lex_arc_t *la = &pos0_lex_arcs[li];
+                if (!la->is_exact || la->is_init || la->end_pos >= clen) continue;
+                int cbytes = (int)raw_end_map[la->end_pos];
+                if (cbytes <= 0 || cbytes >= full_consumed) continue;
+                uint16_t wt[8];
+                int nwt = ime_v4_tokenize(c->m, la->text, wt, 8);
+                float f_lp = (nwt > 0 && !is_tok_byte_fallback(c->m, wt[0])) ? (c->last_logits[wt[0]] - root_lse) : -6.0f;
+                float psc = f_lp + 0.35f * logf((float)la->freq + 10.0f) + (la->is_ext ? 2.0f : 0.0f);
+                pref_words[n_pref_words].sc = psc;
+                pref_words[n_pref_words].consumed = cbytes;
+                pref_words[n_pref_words].n_syls = la->n_syls;
+                snprintf(pref_words[n_pref_words].text, sizeof(pref_words[n_pref_words].text), "%s", la->text);
+                n_pref_words++;
+            }
+            /* Sort prefix words: longer prefix words first (e.g. 人工智能 -> 人工), then higher score */
+            for (int i = 1; i < n_pref_words; i++) {
+                pref_cand_t cur = pref_words[i];
+                int j = i;
+                while (j > 0 && (pref_words[j - 1].n_syls < cur.n_syls ||
+                                 (pref_words[j - 1].n_syls == cur.n_syls && pref_words[j - 1].sc < cur.sc))) {
+                    pref_words[j] = pref_words[j - 1];
+                    j--;
+                }
+                pref_words[j] = cur;
+            }
+        }
+
+        /* Collect first-syllable single-char partial-selection candidates (`consumed < full_consumed`) */
+        pref_cand_t pref_chars[16];
+        int n_pref_chars = 0;
+        if (first_syl_end > 0 && first_syl_end < clen && clean[0] != '\'') {
+            int cbytes1 = (int)raw_end_map[first_syl_end];
+            if (cbytes1 > 0 && cbytes1 < full_consumed && first_syl_end <= 6) {
+                char syl1[8];
+                memcpy(syl1, clean, (size_t)first_syl_end);
+                syl1[first_syl_end] = '\0';
+                int is_full1 = is_valid_syl(c->m, syl1);
+                uint16_t t1[16]; float lp1[16];
+                int nt1 = lookup_py_tokens(c->m, syl1, is_full1, c->last_logits, root_lse, 14, t1, lp1);
+                for (int i = 0; i < nt1 && n_pref_chars < 14; i++) {
+                    char cb[16];
+                    ime_v4_detokenize(c->m, &t1[i], 1, cb, sizeof(cb));
+                    if (!cb[0]) continue;
+                    snprintf(pref_chars[n_pref_chars].text, sizeof(pref_chars[n_pref_chars].text), "%s", cb);
+                    pref_chars[n_pref_chars].sc = lp1[i];
+                    pref_chars[n_pref_chars].consumed = cbytes1;
+                    pref_chars[n_pref_chars].n_syls = 1;
+                    n_pref_chars++;
+                }
+            }
+        }
+
+        /* Step A: Lead full-span candidates */
+        int lead_full_cap = (min_units >= 3) ? 2 : 4;
+        int pf_idx = 0;
+        for (; pf_idx < n_primary_full && out_n < lead_full_cap && out_n < top_k; pf_idx++) {
+            const beam_item_t *b = &fin[full_order[pf_idx]];
+            /* On 3+ syllable sentences, skip weak #2 character-spam full variant so prefix words sit on Page 1 */
+            if (min_units >= 3 && out_n == 1 && !b->is_en &&
+                b->score < fin[full_order[0]].score - 2.6f) {
+                break;
+            }
+            append_unique_cand(out_cands, &out_n, top_k, b->text, b->score,
+                               b->is_en, b->n_toks, (b->n_typos > 0) ? 1 : 0,
+                               full_consumed, b->is_lex);
+        }
+
+        /* Step B: Top prefix lexicon words + top first-syllable single char right on Page 1/2! */
+        int pw_idx = 0;
+        if (n_pref_words > 0) {
+            int emitted_len_cnt[12] = {0};
+            int emitted_pw = 0;
+            for (; pw_idx < n_pref_words && emitted_pw < 3 && out_n < top_k; pw_idx++) {
+                uint8_t ns = pref_words[pw_idx].n_syls;
+                if (ns < 12 && emitted_len_cnt[ns] >= 2) continue;
+                float adj_logp = (out_n > 0 ? out_cands[out_n - 1].logp - 0.35f : pref_words[pw_idx].sc);
+                if (append_unique_cand(out_cands, &out_n, top_k, pref_words[pw_idx].text, adj_logp,
+                                       0, (int)ns, 0, pref_words[pw_idx].consumed, 1)) {
+                    if (ns < 12) emitted_len_cnt[ns]++;
+                    emitted_pw++;
+                }
+            }
+        }
+        int pc_idx = 0;
+        int lead_pc_cap = (min_units >= 3) ? 1 : 2;
+        for (int emitted_pc = 0; pc_idx < n_pref_chars && emitted_pc < lead_pc_cap && out_n < top_k; pc_idx++) {
+            float adj_logp = (out_n > 0 ? out_cands[out_n - 1].logp - 0.35f : pref_chars[pc_idx].sc);
+            if (append_unique_cand(out_cands, &out_n, top_k, pref_chars[pc_idx].text, adj_logp,
+                                   0, 1, 0, pref_chars[pc_idx].consumed, 0)) {
+                emitted_pc++;
+            }
+        }
+
+        /* Step C: Remaining clean full-span candidates */
+        for (; pf_idx < n_primary_full && out_n < top_k; pf_idx++) {
+            const beam_item_t *b = &fin[full_order[pf_idx]];
+            float adj_logp = (out_n > 0 && b->score > out_cands[out_n - 1].logp)
+                                 ? (out_cands[out_n - 1].logp - 0.15f)
+                                 : b->score;
+            append_unique_cand(out_cands, &out_n, top_k, b->text, adj_logp,
+                               b->is_en, b->n_toks, (b->n_typos > 0) ? 1 : 0,
+                               full_consumed, b->is_lex);
+        }
+
+        /* Step D: Remaining prefix words & first-syllable characters for deeper paging */
+        for (int k = 0; k < n_pref_words && out_n < top_k; k++) {
+            float adj_logp = (out_n > 0 ? out_cands[out_n - 1].logp - 0.15f : pref_words[k].sc);
+            append_unique_cand(out_cands, &out_n, top_k, pref_words[k].text, adj_logp,
+                               0, (int)pref_words[k].n_syls, 0, pref_words[k].consumed, 1);
+        }
+        for (; pc_idx < n_pref_chars && out_n < top_k; pc_idx++) {
+            float adj_logp = (out_n > 0 ? out_cands[out_n - 1].logp - 0.15f : pref_chars[pc_idx].sc);
+            append_unique_cand(out_cands, &out_n, top_k, pref_chars[pc_idx].text, adj_logp,
+                               0, 1, 0, pref_chars[pc_idx].consumed, 0);
+        }
+
+        /* Step E: Tail typo suggestions (at most 4, so genuine typo rescue remains accessible without clutter) */
+        for (int i = 0; i < n_tail_typo && i < 4 && out_n < top_k; i++) {
+            const beam_item_t *b = &fin[tail_typos[i]];
+            float adj_logp = (out_n > 0 && b->score > out_cands[out_n - 1].logp)
+                                 ? (out_cands[out_n - 1].logp - 0.25f)
+                                 : b->score;
+            append_unique_cand(out_cands, &out_n, top_k, b->text, adj_logp,
+                               b->is_en, b->n_toks, 1, full_consumed, b->is_lex);
+        }
+    }
+
     if (out_n > 0) {
         float mx = out_cands[0].logp / temperature;
         double z = 0.0;

@@ -236,7 +236,7 @@ set_target_properties(pime PROPERTIES OUTPUT_NAME "pime")
 set(PIME_PLUGIN_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../pime-public-plugin"
     CACHE PATH "pime-public-plugin checkout with assembled scheme packages")
 set(PIME_SCHEME_DIST "${PIME_PLUGIN_DIR}/dist/schemes")
-set(PIME_DEFAULT_SCHEMES pinyin english)
+set(PIME_DEFAULT_SCHEMES pinyin english shuangpin-xiaohe shuangpin-ziranma shuangpin-microsoft shuangpin-sogou)
 
 foreach(scheme IN LISTS PIME_DEFAULT_SCHEMES)
     if(NOT EXISTS "${PIME_SCHEME_DIST}/${scheme}/scheme.yaml")
@@ -257,6 +257,15 @@ foreach(scheme IN LISTS PIME_DEFAULT_SCHEMES)
                 "${PIME_DIST_DIR}/schemes/${scheme}")
 endforeach()
 
+set(PIME_STAGE_PDICT)
+if(EXISTS "${PIME_PLUGIN_DIR}/data/pinyin/pinyin.pdict")
+    list(APPEND PIME_STAGE_PDICT
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${PIME_DIST_DIR}/dicts"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                "${PIME_PLUGIN_DIR}/data/pinyin/pinyin.pdict"
+                "${PIME_DIST_DIR}/dicts/pinyin.pdict")
+endif()
+
 add_custom_target(pime_dist ALL
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${PIME_DIST_DIR}"
     # Scheme packages are build inputs now: drop the whole directory so a
@@ -271,6 +280,7 @@ add_custom_target(pime_dist ALL
             "${CMAKE_CURRENT_SOURCE_DIR}/src/app/pime.ico"
             "${PIME_DIST_DIR}"
     ${PIME_STAGE_SCHEMES}
+    ${PIME_STAGE_PDICT}
     COMMAND "${CMAKE_COMMAND}"
             "-DSOURCE=$<TARGET_FILE:pime_tsf>"
             "-DDEST_DIR=${PIME_DIST_DIR}"

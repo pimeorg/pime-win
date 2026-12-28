@@ -41,11 +41,33 @@ struct Client {
 };
 
 
-// v-prefixed composition keeps ASCII operators (+ - = ...) as input, so it
-// must not page or move the candidate selection.
+// v-prefixed number/math expression ("v123", "v1+2") keeps ASCII operators
+// (+ - = ...) as input and uses letters a..i to select candidates. Words like
+// "vip", "vue", "vscode", "video", "vim" start with 'v' + letter and are NOT v-mode.
 bool IsVMode(const std::string& composition) {
-    return !composition.empty() &&
+    if (composition.size() < 2 ||
+        (composition[0] != 'v' && composition[0] != 'V')) {
+        return false;
+    }
+    const char c1 = composition[1];
+    const bool second_alpha =
+        (c1 >= 'a' && c1 <= 'z') || (c1 >= 'A' && c1 <= 'Z');
+    return !second_alpha;
+}
+
+bool IsVLead(const std::string& composition) {
+    return composition.size() == 1 &&
            (composition[0] == 'v' || composition[0] == 'V');
+}
+
+std::string StripPreeditSpaces(const std::string& comp) {
+    std::string out;
+    out.reserve(comp.size());
+    for (char ch : comp) {
+        if (ch == ' ') continue;
+        out.push_back(ch);
+    }
+    return out;
 }
 
 
@@ -441,9 +463,11 @@ std::vector<UiCommand> ApplyCommands(SessionId session, const std::vector<UiComm
             // The strip owns the display; a candidate list must not cover it.
             if (ui.url_mode) ClearCandidates(ui);
         }
+        const bool is_idle_calc =
+            !items.empty() && items[0].comment == L"\u8BA1\u7B97\u7ED3\u679C";
         if (committed || hide || !show || items.empty() ||
             (ui.suppress_prediction && ui.composition.empty() &&
-             !clipboard_was)) {
+             !clipboard_was && !is_idle_calc)) {
             ClearCandidates(ui);
             if (clipboard_was) {
                 ui.clipboard_mode = false;
@@ -475,7 +499,9 @@ std::vector<UiCommand> ApplyCommands(SessionId session, const std::vector<UiComm
             } else {
                 ui.selected = 0;
             }
-            ui.suppress_prediction = false;
+            // Keep idle prediction suppressed on desktop whenever composition
+            // returns to empty so cursor clicks/arrows never flash unsolicited popups.
+            ui.suppress_prediction = ui.composition.empty();
             // A composition starting while the clipboard list was up means
             // the user typed: the list is no longer the active mode, even
             // though this batch carries the new pinyin candidates.
@@ -491,7 +517,7 @@ std::vector<UiCommand> ApplyCommands(SessionId session, const std::vector<UiComm
             }
             SlicePage(ui);
         }
-        if (committed) ui.suppress_prediction = true;
+        if (committed || ui.composition.empty()) ui.suppress_prediction = true;
     }
     if (clipboard_closed) {
         SyncClipboardMouseHook(false);
@@ -634,7 +660,7 @@ std::vector<UiCommand> ChangeMode(SessionId session, bool chinese,
             } else if (!ui.composition.empty()) {
                 UiCommand command;
                 command.kind = UiKind::Commit;
-                command.text = ui.composition;
+                command.text = StripPreeditSpaces(ui.composition);
                 commands.push_back(std::move(command));
             }
             ui.composition.clear();
@@ -1271,6 +1297,7 @@ void HandleMessage(Client* client, const Message& request) {
                     SessionUi& ui = it->second;
                     const bool composing = !ui.composition.empty();
                     const bool v_mode = composing && IsVMode(ui.composition);
+                    const bool v_lead = composing && IsVLead(ui.composition);
                     const bool list_up = composing && ui.candidates_up &&
                                          !ui.items.empty() && !v_mode;
                     old_start = ui.page_start;
@@ -1377,7 +1404,8 @@ void HandleMessage(Client* client, const Message& request) {
                                    space_selects) {
                             pick = true;
                             pick_index = ui.page_start + ui.selected;
-                        } else if (list_up && digit > 0 && number_selects) {
+                        } else if (list_up && !v_lead && digit > 0 &&
+                                   number_selects) {
                             const uint32_t slot = static_cast<uint32_t>(digit) - 1;
                             if (slot < ui.items.size()) {
                                 pick = true;
@@ -1398,7 +1426,7 @@ void HandleMessage(Client* client, const Message& request) {
                             } else {
                                 handled_locally = true;  // no such slot
                             }
-                        } else if (!v_mode) {
+                        } else if (!v_mode && !v_lead) {
                             ui.page = PageAfter(ui.page, event.keycode,
                                                 minus_equal,
                                                 (event.modifiers & 1) != 0);

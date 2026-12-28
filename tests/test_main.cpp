@@ -287,7 +287,7 @@ void TestCoreEngineEndToEnd() {
     // 1. Pinyin composition + Space commit
     KeyResult r = TypeAscii(engine, session, "nihao");
     CHECK(r.handled);
-    CHECK(FindComposition(r) == "nihao");
+    CHECK(FindComposition(r) == "ni hao");
     const auto cands = FindCandidates(r);
     CHECK(!cands.empty() && cands[0].text == "\xE4\xBD\xA0\xE5\xA5\xBD");
     r = PressVKey(engine, session, VK_SPACE);
@@ -361,7 +361,7 @@ void TestCoreEngineEndToEnd() {
     TypeAscii(engine, session, "nihao");
     r = PressVKey(engine, session, VK_BACK);
     CHECK(r.handled);
-    CHECK(FindComposition(r) == "niha");
+    CHECK(FindComposition(r) == "ni ha");
     r = PressVKey(engine, session, VK_ESCAPE);
     CHECK(r.handled);
     CHECK(FindCommit(r).empty());
@@ -567,15 +567,18 @@ void TestCoreEngineEndToEnd() {
         CHECK(r.handled);
         auto open_cands = FindCandidates(r);
         CHECK(open_cands.size() >= 5);
-        // Secret preview must be masked with ellipsis in candidate text
-        CHECK(open_cands[0].text.find("abcdefghij") == std::string::npos);
+        if (!open_cands.empty()) {
+            // Secret preview must be masked with ellipsis in candidate text
+            CHECK(open_cands[0].text.find("abcdefghij") == std::string::npos);
 
-        // Verify live tab counts (`tc=all,text,img,url,files,pin`)
+            // Verify live tab counts (`tc=all,text,img,url,files,pin`)
+            ClipFields label_fields;
+            int tc[6] = {-1, -1, -1, -1, -1, -1};
+            CHECK(DecodeClipFields(open_cands[0].label, &label_fields));
+            CHECK(ParseClipTabCounts(label_fields, tc));
+            CHECK(tc[0] >= 5 && tc[2] == 1 && tc[3] >= 1);
+        }
         ClipFields label_fields;
-        int tc[6] = {-1, -1, -1, -1, -1, -1};
-        CHECK(DecodeClipFields(open_cands[0].label, &label_fields));
-        CHECK(ParseClipTabCounts(label_fields, tc));
-        CHECK(tc[0] >= 5 && tc[2] == 1 && tc[3] >= 1);
 
         // Pinyin initials search: "hyjy" -> "项目会议纪要 2026"
         r = engine.Clipboard(session, PIME_CLIPBOARD_SEARCH, "hyjy");
@@ -1061,6 +1064,213 @@ void TestCoreEngineEndToEnd() {
             PressVKey(engine, np_sess, VK_ESCAPE);
         }
         engine.CloseSession(np_sess);
+
+        // 9g. V4 PDI1 1.61M Lexicon Expansion, Homophone Recall, Partial Selection & Anti-Human UX Regression Suite
+        const SessionId ux_sess =
+            engine.OpenSession(nullptr, L"Notepad.exe", PIME_FIELD_TEXT, 0);
+        CHECK(ux_sess != 0);
+        {
+            auto check_top1 = [&](const char* keys, const char* expected_utf8) {
+                KeyResult kr = TypeAsciiWithCtx(engine, ux_sess, keys, "", "");
+                const auto cs = FindCandidates(kr);
+                const bool ok = !cs.empty() && cs[0].text == expected_utf8;
+                if (!ok) {
+                    std::fprintf(stderr, "  [ux_sess] keys='%s' top1='%s' expected='%s'\n",
+                                 keys, cs.empty() ? "<empty>" : cs[0].text.c_str(), expected_utf8);
+                }
+                CHECK(ok);
+                PressVKey(engine, ux_sess, VK_ESCAPE);
+            };
+
+            // (1) PDI1 1.61M lexicon coverage (common words, idioms, hot phrases, rare medicine, external pdict)
+            check_top1("luobo", "\xE8\x90\x9D\xE5\x8D\x9C");                         // 萝卜
+            check_top1("luobokuaipao", "\xE8\x90\x9D\xE5\x8D\x9C\xE5\xBF\xAB\xE8\xB7\x91"); // 萝卜快跑
+            check_top1("yiyanweiding", "\xE4\xB8\x80\xE8\xA8\x80\xE4\xB8\xBA\xE5\xAE\x9A"); // 一言为定
+            check_top1("momingqimiao", "\xE8\x8E\xAB\xE5\x90\x8D\xE5\x85\xB6\xE5\xA6\x99"); // 莫名其妙
+            check_top1("lansuolazuo", "\xE5\x85\xB0\xE7\xB4\xA2\xE6\x8B\x89\xE5\x94\x91");  // 兰索拉唑
+            check_top1("xingjilianmeng", "\xE6\x98\x9F\xE9\x99\x85\xE8\x81\x94\xE7\x9B\x9F"); // 星际联盟 (ext_test.pdict)
+
+            // Live hot-reload of newly added external .pdict in <data_dir>/dicts
+            {
+                const std::wstring hot_yaml = PathJoin(data_dir.path, L"hot_cloud.dict.yaml");
+                const std::string yaml_body =
+                    "---\nname: hot_cloud\nversion: \"1.0\"\n...\n"
+                    "\xE4\xBA\x91\xE5\x8E\x9F\xE7\x94\x9F\xE7\xBD\x91\xE5\x85\xB3\tyun yuan sheng wang guan\t600000\n";
+                std::vector<uint8_t> bytes(yaml_body.begin(), yaml_body.end());
+                CHECK(WriteFileBytes(hot_yaml, bytes));
+                const auto hres = CompileExternalDictToDir(
+                    hot_yaml, PathJoin(data_dir.path, L"dicts"));
+                CHECK(hres.ok && hres.primary_count == 1);
+                // Trigger immediate store/pdict sync via UserDictSet
+                UserDictReply urep;
+                engine.UserDictSet({{"syncprobe", "\xE5\x90\x8C\xE6\xAD\xA5", 10}}, &urep);
+                check_top1("yunyuanshengwangguan",
+                           "\xE4\xBA\x91\xE5\x8E\x9F\xE7\x94\x9F\xE7\xBD\x91\xE5\x85\xB3"); // 云原生网关
+                engine.UserDictDelete("syncprobe", "\xE5\x90\x8C\xE6\xAD\xA5", &urep);
+            }
+
+            // (2) Single-syllable full homophone recall & anti-typo-pollution ("shi" >= 45 chars, no "所以")
+            {
+                KeyResult sr = TypeAsciiWithCtx(engine, ux_sess, "shi", "", "");
+                const auto scs = FindCandidates(sr);
+                CHECK(scs.size() >= 45);
+                bool has_shi_ten = false, has_shi_city = false, has_shi_teacher = false;
+                bool has_bogus_suoyi = false;
+                for (const auto& c : scs) {
+                    if (c.text == "\xE5\x8D\x81") has_shi_ten = true;     // 十
+                    if (c.text == "\xE5\xB8\x82") has_shi_city = true;    // 市
+                    if (c.text == "\xE5\xB8\x88") has_shi_teacher = true; // 师
+                    if (c.text == "\xE6\x89\x80\xE4\xBB\xA5") has_bogus_suoyi = true; // 所以
+                }
+                CHECK(has_shi_ten && has_shi_city && has_shi_teacher);
+                CHECK(!has_bogus_suoyi);
+                PressVKey(engine, ux_sess, VK_ESCAPE);
+
+                KeyResult yr = TypeAsciiWithCtx(engine, ux_sess, "yi", "", "");
+                const auto ycs = FindCandidates(yr);
+                CHECK(ycs.size() >= 45);
+                bool has_yi_100m = false, has_yi_justice = false;
+                for (const auto& c : ycs) {
+                    if (c.text == "\xE4\xBA\xBF") has_yi_100m = true;    // 亿
+                    if (c.text == "\xE4\xB9\x89") has_yi_justice = true; // 义
+                }
+                CHECK(has_yi_100m && has_yi_justice);
+                PressVKey(engine, ux_sess, VK_ESCAPE);
+            }
+
+            // (3) Hierarchical prefix partial word selection ("rengongzhinengdamoxing" -> pick "人工智能" -> finish "大模型")
+            {
+                KeyResult pr = TypeAsciiWithCtx(engine, ux_sess, "rengongzhinengdamoxing", "", "");
+                const auto pcs = FindCandidates(pr);
+                int rgzn_idx = -1;
+                for (size_t i = 0; i < pcs.size(); ++i) {
+                    if (pcs[i].text == "\xE4\xBA\xBA\xE5\xB7\xA5\xE6\x99\xBA\xE8\x83\xBD") { // 人工智能
+                        rgzn_idx = static_cast<int>(i);
+                        break;
+                    }
+                }
+                CHECK(rgzn_idx >= 0);
+                if (rgzn_idx >= 0) {
+                    KeyResult after_part = engine.Select(ux_sess, static_cast<uint32_t>(rgzn_idx));
+                    // Partial select must NOT commit yet; it locks "人工智能" in preedit and decodes "damoxing"
+                    CHECK(FindCommit(after_part).empty());
+                    CHECK(FindComposition(after_part) ==
+                          "\xE4\xBA\xBA\xE5\xB7\xA5\xE6\x99\xBA\xE8\x83\xBD da mo xing");
+                    const auto rem_cs = FindCandidates(after_part);
+                    CHECK(!rem_cs.empty() &&
+                          rem_cs[0].text == "\xE5\xA4\xA7\xE6\xA8\xA1\xE5\x9E\x8B"); // 大模型
+                    KeyResult fin = PressVKey(engine, ux_sess, VK_SPACE);
+                    CHECK(FindCommit(fin) ==
+                          "\xE4\xBA\xBA\xE5\xB7\xA5\xE6\x99\xBA\xE8\x83\xBD"
+                          "\xE5\xA4\xA7\xE6\xA8\xA1\xE5\x9E\x8B"); // 人工智能大模型
+                } else {
+                    PressVKey(engine, ux_sess, VK_ESCAPE);
+                }
+            }
+
+            // (4) Shortcuts & special date/time coexistence ("今天"/"现在"/"时间"/"单位" remain #1!)
+            {
+                KeyResult jr = TypeAsciiWithCtx(engine, ux_sess, "jintian", "", "");
+                const auto jcs = FindCandidates(jr);
+                CHECK(jcs.size() >= 4 && jcs[0].text == "\xE4\xBB\x8A\xE5\xA4\xA9"); // 今天
+                CHECK(jcs[1].text.find("\xE5\xB9\xB4") != std::string::npos ||
+                      jcs[1].text.find("-") != std::string::npos); // Date at #2
+                CHECK(jcs[1].text.find("1970") == std::string::npos &&
+                      jcs[2].text.find("1970") == std::string::npos); // Real wall-clock date, never 1970 epoch!
+                PressVKey(engine, ux_sess, VK_ESCAPE);
+
+                check_top1("xianzai", "\xE7\x8E\xB0\xE5\x9C\xA8"); // 现在
+                check_top1("shijian", "\xE6\x97\xB6\xE9\x97\xB4"); // 时间
+
+                KeyResult dr = TypeAsciiWithCtx(engine, ux_sess, "danwei", "", "");
+                const auto dcs = FindCandidates(dr);
+                CHECK(dcs.size() >= 3 && dcs[0].text == "\xE5\x8D\x95\xE4\xBD\x8D"); // 单位 + homophones
+                PressVKey(engine, ux_sess, VK_ESCAPE);
+            }
+
+            // (5) v-mode vs English v-words ("vip", "vue", "vscode" vs "v123") & u-mode vs English ("use", "ui" vs "umumu")
+            {
+                KeyResult vr = TypeAsciiWithCtx(engine, ux_sess, "vip", "", "");
+                const auto vcs = FindCandidates(vr);
+                CHECK(!vcs.empty() && (vcs[0].text == "VIP" || vcs[0].text == "vip"));
+                // Digit '1' must select candidate #1 for "vip" (NOT append '1' as v-calc!)
+                KeyResult vdig = TypeAscii(engine, ux_sess, "1");
+                CHECK(FindCommit(vdig) == vcs[0].text);
+
+                KeyResult vuer = TypeAsciiWithCtx(engine, ux_sess, "vue", "", "");
+                CHECK(!FindCandidates(vuer).empty());
+                PressVKey(engine, ux_sess, VK_ESCAPE);
+
+                KeyResult vscr = TypeAsciiWithCtx(engine, ux_sess, "vscode", "", "");
+                CHECK(!FindCandidates(vscr).empty());
+                PressVKey(engine, ux_sess, VK_ESCAPE);
+
+                // Real v-mode number/math still works ("v123")
+                KeyResult vnum = TypeAsciiWithCtx(engine, ux_sess, "v123", "", "");
+                const auto vncs = FindCandidates(vnum);
+                CHECK(!vncs.empty());
+                PressVKey(engine, ux_sess, VK_ESCAPE);
+
+                // u-mode: "use" -> "use" #1 (not hijacked by "森"), while "umumu" -> "林" #1!
+                KeyResult user_r = TypeAsciiWithCtx(engine, ux_sess, "use", "", "");
+                const auto use_cs = FindCandidates(user_r);
+                CHECK(!use_cs.empty() && (use_cs[0].text == "use" || use_cs[0].text == "Use"));
+                PressVKey(engine, ux_sess, VK_ESCAPE);
+
+                check_top1("umumu", "\xE6\x9E\x97"); // 林
+            }
+
+            // (6) Mixed-case / CamelCase ("iPhone", "woyongiPhone", "chatGPT" without "ChatGPTGPT") & Emoji
+            {
+                check_top1("iPhone", "iPhone");
+                check_top1("woyongiPhone", "\xE6\x88\x91\xE7\x94\xA8" "iPhone"); // 我用iPhone
+
+                KeyResult cgr = TypeAsciiWithCtx(engine, ux_sess, "chatGPT", "", "");
+                const auto cgcs = FindCandidates(cgr);
+                CHECK(!cgcs.empty() && cgcs[0].text == "chatGPT");
+                for (const auto& c : cgcs) {
+                    CHECK(c.text != "ChatGPTGPT");
+                }
+                PressVKey(engine, ux_sess, VK_ESCAPE);
+
+                KeyResult hhr = TypeAsciiWithCtx(engine, ux_sess, "haha", "", "");
+                const auto hhcs = FindCandidates(hhr);
+                CHECK(hhcs.size() >= 3 && hhcs[0].text == "\xE5\x93\x88\xE5\x93\x88"); // 哈哈
+                bool has_laugh_emoji = false;
+                for (size_t i = 0; i < hhcs.size() && i < 4; ++i) {
+                    if (hhcs[i].text == "\xF0\x9F\x98\x82") has_laugh_emoji = true; // 😂
+                }
+                CHECK(has_laugh_emoji);
+                PressVKey(engine, ux_sess, VK_ESCAPE);
+            }
+        }
+        engine.CloseSession(ux_sess);
+
+        // 9h. Shuangpin (Xiaohe) V4 Neural + Lexicon + Odd-keystroke Preedit Verification
+        CHECK(engine.SwitchChain("shuangpin-xiaohe.cbor"));
+        const SessionId sp_sess =
+            engine.OpenSession(nullptr, L"Notepad.exe", PIME_FIELD_TEXT, 0);
+        CHECK(sp_sess != 0);
+        {
+            // Odd keystroke 'v' (zh in Xiaohe): visible preedit "zh" + live candidates!
+            KeyResult sp1 = TypeAscii(engine, sp_sess, "v");
+            CHECK(FindComposition(sp1) == "zh");
+            CHECK(!FindCandidates(sp1).empty());
+            // Complete "vsgo" -> "zhong guo" -> "中国"
+            KeyResult sp2 = TypeAscii(engine, sp_sess, "sgo");
+            CHECK(FindComposition(sp2) == "zhong guo");
+            const auto spcs = FindCandidates(sp2);
+            CHECK(!spcs.empty() && spcs[0].text == "\xE4\xB8\xAD\xE5\x9B\xBD"); // 中国
+            CHECK(FindCommit(PressVKey(engine, sp_sess, VK_SPACE)) == "\xE4\xB8\xAD\xE5\x9B\xBD");
+
+            // Lexicon phrase in Shuangpin: "lobo" -> "luo bo" -> "萝卜"
+            KeyResult sp3 = TypeAscii(engine, sp_sess, "lobo");
+            const auto sp3cs = FindCandidates(sp3);
+            CHECK(!sp3cs.empty() && sp3cs[0].text == "\xE8\x90\x9D\xE5\x8D\x9C"); // 萝卜
+            PressVKey(engine, sp_sess, VK_ESCAPE);
+        }
+        engine.CloseSession(sp_sess);
+        CHECK(engine.SwitchChain("pinyin.cbor"));
     }
 
     engine.CloseSession(session);

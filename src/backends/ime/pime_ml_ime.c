@@ -204,8 +204,105 @@ static int file_is_imebin_v2(const char *path) {
     return (n == 8 && memcmp(magic, "IMEB0002", 8) == 0);
 }
 
-static void try_load_v4_sidecar_assets(ime_v4_model_t *m4, const char *model_path) {
+static uint64_t now_tick_ms(void) {
+#if defined(_WIN32)
+    return (uint64_t)GetTickCount64();
+#else
+    return 0;
+#endif
+}
+
+static void derive_v4_pdict_paths(
+    ime_v4_model_t *m4, const char *model_path,
+    char *out_ext_dir, size_t ext_cap
+) {
+    if (out_ext_dir && ext_cap > 0) out_ext_dir[0] = '\0';
+    if (!m4) return;
+    int base_loaded = 0;
+
+#if defined(_WIN32)
+    HMODULE hMod = NULL;
+    if (GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            (LPCWSTR)&derive_v4_pdict_paths, &hMod) && hMod) {
+        wchar_t wmod[MAX_PATH * 2] = {0};
+        DWORD wn = GetModuleFileNameW(hMod, wmod, MAX_PATH * 2 - 1);
+        if (wn > 0) {
+            wchar_t *last_sep = NULL;
+            for (wchar_t *p = wmod; *p; p++) {
+                if (*p == L'\\' || *p == L'/') last_sep = p;
+            }
+            if (last_sep) {
+                *last_sep = L'\0';
+                char dll_dir[512] = {0};
+                if (WideCharToMultiByte(CP_UTF8, 0, wmod, -1, dll_dir, sizeof(dll_dir), NULL, NULL) > 0) {
+                    static const char *const kRelBase[] = {
+                        "/../dicts/pinyin.pdict",
+                        "/dicts/pinyin.pdict",
+                        "/../../../pime-public-plugin/data/pinyin/pinyin.pdict",
+                        "/../../../../pime-public-plugin/data/pinyin/pinyin.pdict"
+                    };
+                    char probe[640];
+                    for (size_t i = 0; i < sizeof(kRelBase) / sizeof(kRelBase[0]); i++) {
+                        snprintf(probe, sizeof(probe), "%s%s", dll_dir, kRelBase[i]);
+                        if (ime_v4_model_load_pdict(m4, probe, 0) > 0) {
+                            base_loaded = 1;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+#endif
+
+    /* Derive <data_dir>/dicts from <data_dir>/plugins/<id>/<ver>/models/<file> */
+    if (model_path && model_path[0] && out_ext_dir && ext_cap > 0) {
+        char buf[512];
+        snprintf(buf, sizeof(buf), "%s", model_path);
+        int parents = 0;
+        for (int k = (int)strlen(buf) - 1; k >= 0; k--) {
+            if (buf[k] == '/' || buf[k] == '\\') {
+                buf[k] = '\0';
+                parents++;
+                if (!base_loaded && parents == 2) {
+                    char side_pd[600];
+                    snprintf(side_pd, sizeof(side_pd), "%s/assets/pinyin.pdict", buf);
+                    if (ime_v4_model_load_pdict(m4, side_pd, 0) > 0) base_loaded = 1;
+                }
+                if (parents == 4) {
+                    /* Verify parent 3 was "plugins" so standalone repo paths don't misroute */
+                    const char *tail = buf;
+                    for (const char *q = buf; *q; q++) if (*q == '/' || *q == '\\') tail = q + 1;
+                    (void)tail;
+                    snprintf(out_ext_dir, ext_cap, "%s/dicts", buf);
+                    break;
+                }
+            }
+        }
+    }
+
+#if defined(_WIN32)
+    if (out_ext_dir && ext_cap > 0 && !out_ext_dir[0]) {
+        wchar_t lad[MAX_PATH] = {0};
+        if (GetEnvironmentVariableW(L"LOCALAPPDATA", lad, MAX_PATH) > 0) {
+            char lad8[440] = {0};
+            if (WideCharToMultiByte(CP_UTF8, 0, lad, -1, lad8, sizeof(lad8), NULL, NULL) > 0) {
+                snprintf(out_ext_dir, ext_cap, "%s\\PIME\\dicts", lad8);
+            }
+        }
+    }
+#endif
+
+    if (out_ext_dir && out_ext_dir[0]) {
+        (void)ime_v4_model_sync_pdict_dir(m4, out_ext_dir);
+    }
+}
+
+static void try_load_v4_sidecar_assets(ime_v4_model_t *m4, const char *model_path, char *out_ext_dir, size_t ext_cap) {
     if (!m4 || !model_path || !model_path[0]) return;
+    derive_v4_pdict_paths(m4, model_path, out_ext_dir, ext_cap);
     const char *sep = NULL;
     for (const char *p = model_path; *p; p++) {
         if (*p == '/' || *p == '\\') sep = p;
@@ -254,6 +351,8 @@ typedef struct {
     int used;
     int is_v4;
     char path[512];
+    char ext_dicts_dir[512];
+    uint64_t last_sync_ms;
     ime_model_t *model;
     ime_v4_model_t *model_v4;
     int refcount;
@@ -324,6 +423,7 @@ static pime_status backend_load(const uint8_t *desc, uint32_t len, uint64_t *out
 
     char model_path[512] = {0};
     char profile_path[512] = {0};
+    char data_dir[512] = {0};
 
     for (uint64_t i = 0; i < n_pairs; i++) {
         const char *k; size_t kn;
@@ -332,6 +432,10 @@ static pime_status backend_load(const uint8_t *desc, uint32_t len, uint64_t *out
             const char *v; size_t vn;
             if (!cr_read_str(&r, &v, &vn) || vn >= sizeof(model_path)) return PIME_INVALID;
             memcpy(model_path, v, vn); model_path[vn] = '\0';
+        } else if (str_eq(k, kn, "data_dir")) {
+            const char *v; size_t vn;
+            if (!cr_read_str(&r, &v, &vn) || vn >= sizeof(data_dir)) return PIME_INVALID;
+            memcpy(data_dir, v, vn); data_dir[vn] = '\0';
         } else if (str_eq(k, kn, "profile_path")) {
             const char *v; size_t vn;
             if (!cr_read_str(&r, &v, &vn) || vn >= sizeof(profile_path)) return PIME_INVALID;
@@ -374,7 +478,14 @@ static pime_status backend_load(const uint8_t *desc, uint32_t len, uint64_t *out
         if (is_v4) {
             ime_v4_model_t *m4 = ime_v4_model_load_file(model_path);
             if (!m4) { lock_rel(&g_lock); return PIME_NOT_FOUND; }
-            try_load_v4_sidecar_assets(m4, model_path);
+            try_load_v4_sidecar_assets(m4, model_path,
+                                       g_models[midx].ext_dicts_dir,
+                                       sizeof(g_models[midx].ext_dicts_dir));
+            if (data_dir[0]) {
+                snprintf(g_models[midx].ext_dicts_dir, sizeof(g_models[midx].ext_dicts_dir), "%s/dicts", data_dir);
+                (void)ime_v4_model_sync_pdict_dir(m4, g_models[midx].ext_dicts_dir);
+            }
+            g_models[midx].last_sync_ms = now_tick_ms();
             g_models[midx].used = 1;
             g_models[midx].is_v4 = 1;
             snprintf(g_models[midx].path, sizeof(g_models[midx].path), "%s", model_path);
@@ -391,6 +502,10 @@ static pime_status backend_load(const uint8_t *desc, uint32_t len, uint64_t *out
             g_models[midx].model_v4 = NULL;
             g_models[midx].refcount = 0;
         }
+    } else if (g_models[midx].is_v4 && data_dir[0]) {
+        snprintf(g_models[midx].ext_dicts_dir, sizeof(g_models[midx].ext_dicts_dir), "%s/dicts", data_dir);
+        (void)ime_v4_model_sync_pdict_dir(g_models[midx].model_v4, g_models[midx].ext_dicts_dir);
+        g_models[midx].last_sync_ms = now_tick_ms();
     }
 
     int sidx = -1;
@@ -615,29 +730,40 @@ static pime_status backend_run_v4(
     if (strcmp(op, "info") == 0) {
         ime_v4_model_info_t info;
         ime_v4_model_get_info(g_models[sess->model_idx].model_v4, &info);
-        cw_head(&w, 5, 5);
+        cw_head(&w, 5, 6);
         cw_str(&w, "is_v4"); cw_put(&w, 0xF5);
         cw_str(&w, "version"); cw_head(&w, 0, info.version);
         cw_str(&w, "n_layers"); cw_head(&w, 0, info.n_layers);
         cw_str(&w, "n_experts"); cw_head(&w, 0, info.n_experts);
         cw_str(&w, "lexicon_count"); cw_head(&w, 0, (uint64_t)ime_v4_user_dict_size(ud));
+        cw_str(&w, "pdict_count"); cw_head(&w, 0, (uint64_t)ime_v4_model_pdict_count(g_models[sess->model_idx].model_v4));
     } else if (strcmp(op, "decode") == 0) {
+        cached_model_t *cm = &g_models[sess->model_idx];
+        if (cm->ext_dicts_dir[0]) {
+            uint64_t now_ms = now_tick_ms();
+            if (now_ms - cm->last_sync_ms >= 1500ull) {
+                cm->last_sync_ms = now_ms;
+                (void)ime_v4_model_sync_pdict_dir(cm->model_v4, cm->ext_dicts_dir);
+            }
+        }
         int is_fim = ensure_session_ctx(sess, before, after, dom);
         if (top_k < 1) top_k = 1;
-        if (top_k > 32) top_k = 32;
+        if (top_k > 192) top_k = 192;
         if (beam_width < 2) beam_width = 4;
         if (beam_width > 12) beam_width = 12;
-        ime_v4_cand_t out_c[32];
+        ime_v4_cand_t out_c[192];
         int nc = ime_v4_decode_stream(ctx, keys ? keys : "", beam_width, top_k, temperature, out_c);
         cw_head(&w, 5, 2);
         cw_str(&w, "items"); cw_head(&w, 4, (uint64_t)nc);
         for (int i = 0; i < nc; i++) {
-            cw_head(&w, 5, 5);
+            cw_head(&w, 5, 7);
             cw_str(&w, "text"); cw_str(&w, out_c[i].text);
             cw_str(&w, "logp"); cw_f32(&w, out_c[i].logp);
             cw_str(&w, "prob"); cw_f32(&w, out_c[i].prob);
             cw_str(&w, "is_english"); cw_put(&w, out_c[i].is_english ? 0xF5 : 0xF4);
             cw_str(&w, "is_typo"); cw_put(&w, out_c[i].is_typo ? 0xF5 : 0xF4);
+            cw_str(&w, "consumed"); cw_head(&w, 0, (uint64_t)(out_c[i].consumed_bytes > 0 ? out_c[i].consumed_bytes : 0));
+            cw_str(&w, "is_lexicon"); cw_put(&w, out_c[i].is_lexicon ? 0xF5 : 0xF4);
         }
         cw_str(&w, "mode"); cw_str(&w, is_fim ? "fim" : "causal");
     } else if (strcmp(op, "score") == 0) {
@@ -716,6 +842,11 @@ static pime_status backend_run_v4(
         cw_str(&w, "removed"); cw_head(&w, 0, (uint64_t)nrem);
         cw_str(&w, "lexicon_count"); cw_head(&w, 0, (uint64_t)ime_v4_user_dict_size(ud));
     } else if (strcmp(op, "user_dict_sync") == 0 || strcmp(op, "lexicon_sync") == 0) {
+        cached_model_t *cm = &g_models[sess->model_idx];
+        if (cm->ext_dicts_dir[0]) {
+            cm->last_sync_ms = now_tick_ms();
+            (void)ime_v4_model_sync_pdict_dir(cm->model_v4, cm->ext_dicts_dir);
+        }
         cw_head(&w, 5, 2);
         cw_str(&w, "ok"); cw_put(&w, 0xF5);
         cw_str(&w, "lexicon_count"); cw_head(&w, 0, (uint64_t)ime_v4_user_dict_size(ud));

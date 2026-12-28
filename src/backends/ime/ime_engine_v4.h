@@ -84,6 +84,8 @@ typedef struct {
     int is_english;
     int n_tokens;
     int is_typo;             /* 1 if typo-correction arc was used on this path */
+    int consumed_bytes;      /* Byte offset in raw_keys consumed (< strlen(raw_keys) for prefix partial selection) */
+    int is_lexicon;          /* 1 if backed by PDI1 / user lexicon phrase */
 } ime_v4_cand_t;
 
 typedef struct {
@@ -104,6 +106,12 @@ IME_V4_API int ime_v4_model_load_en_dict(ime_v4_model_t *model, const char *dict
 
 /* Optional pure-neural-scored Jianpin phrase proposal table (<initials>\t<utf8_word>, ZERO static score bias) */
 IME_V4_API int ime_v4_model_load_jp_phrases(ime_v4_model_t *model, const char *tsv_path, int max_entries);
+
+/* Zero-copy mmap PDI1 (.pdict) lexicon expansion (base 1.6M-entry dictionary + hot-reloaded user external .pdict dir) */
+IME_V4_API int ime_v4_model_load_pdict(ime_v4_model_t *model, const char *pdict_path, int is_external);
+IME_V4_API void ime_v4_model_clear_external_pdicts(ime_v4_model_t *model);
+IME_V4_API int ime_v4_model_sync_pdict_dir(ime_v4_model_t *model, const char *dir_utf8);
+IME_V4_API int ime_v4_model_pdict_count(const ime_v4_model_t *model);
 
 /* V4 Embedded Pure Single-Char CJK + EN-BPE Tokenizer */
 IME_V4_API int ime_v4_tokenize(const ime_v4_model_t *model, const char *utf8_text, uint16_t *out_ids, int max_ids);

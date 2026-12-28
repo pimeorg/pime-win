@@ -340,12 +340,81 @@ struct CoreEngine::Impl {
                        uint64_t* out_generation) {
         LoadSchemePlugins(chain);
         std::vector<uint8_t> bytes;
-        const std::wstring path = SchemeChainPath(
-            config.resources_dir, config.data_dir, ChainStem(chain));
+        const std::string stem = ChainStem(chain);
+        const std::wstring path =
+            SchemeChainPath(config.resources_dir, config.data_dir, stem);
+        const std::wstring shipped =
+            SchemeChainPath(config.resources_dir, L"", stem);
         if (path.empty() || !ReadFileBytes(path, &bytes)) {
             WriteLog(LogLevel::Error, "chain",
-                     "cannot read scheme " + ChainStem(chain));
+                     "cannot read scheme " + stem);
             return false;
+        }
+        // Reconcile user custom.cbor overlay with upgraded bundled scheme plugin
+        // versions while preserving user settings and enabled/disabled choices.
+        if (!shipped.empty() && shipped != path) {
+            ChainDoc user_doc, shipped_doc;
+            if (ReadChainFile(path, &user_doc, nullptr) &&
+                ReadChainFile(shipped, &shipped_doc, nullptr)) {
+                auto parse_ver = [](const std::string& v) {
+                    std::vector<long> out;
+                    size_t s = 0;
+                    while (s <= v.size()) {
+                        size_t d = v.find('.', s);
+                        if (d == std::string::npos) d = v.size();
+                        out.push_back(std::strtol(v.substr(s, d - s).c_str(), nullptr, 10));
+                        s = d + 1;
+                    }
+                    return out;
+                };
+                auto newer_ver = [&](const std::string& a, const std::string& b) {
+                    if (a.empty() || a == b) return false;
+                    if (b.empty()) return true;
+                    const auto pa = parse_ver(a);
+                    const auto pb = parse_ver(b);
+                    return std::lexicographical_compare(pb.begin(), pb.end(),
+                                                        pa.begin(), pa.end());
+                };
+                std::unordered_map<std::string, std::string> shipped_vers;
+                for (const auto& sp : shipped_doc.plugins) {
+                    shipped_vers[sp.id] = sp.version;
+                }
+                bool has_shipped_neural = shipped_vers.count("pime-neural-context") != 0;
+                bool user_has_neural = false;
+                for (const auto& up : user_doc.plugins) {
+                    if (up.id == "pime-neural-context") user_has_neural = true;
+                }
+                for (const auto& dp : user_doc.disabled) {
+                    if (dp.id == "pime-neural-context") user_has_neural = true;
+                }
+                if (has_shipped_neural && !user_has_neural) {
+                    // Major architecture migration (legacy V3 custom.cbor -> V4): archive stale overlay
+                    const std::wstring archived = path + L".stale";
+                    MoveFileExW(path.c_str(), archived.c_str(), MOVEFILE_REPLACE_EXISTING);
+                    ReadFileBytes(shipped, &bytes);
+                } else {
+                    bool upgraded = false;
+                    for (auto& up : user_doc.plugins) {
+                        auto it = shipped_vers.find(up.id);
+                        if (it != shipped_vers.end() && newer_ver(it->second, up.version)) {
+                            up.version = it->second;
+                            upgraded = true;
+                        }
+                    }
+                    for (auto& dp : user_doc.disabled) {
+                        auto it = shipped_vers.find(dp.id);
+                        if (it != shipped_vers.end() && newer_ver(it->second, dp.version)) {
+                            dp.version = it->second;
+                            upgraded = true;
+                        }
+                    }
+                    if (upgraded && WriteChainFile(path, user_doc, nullptr)) {
+                        ReadFileBytes(path, &bytes);
+                        WriteLog(LogLevel::Info, "chain",
+                                 "auto-upgraded pinned plugin versions in custom.cbor for " + stem);
+                    }
+                }
+            }
         }
         uint64_t built = 0;
         pime_status status = pime_generation_build(
@@ -354,11 +423,11 @@ struct CoreEngine::Impl {
             // If a user's stale custom.cbor references plugins removed in an
             // upgraded scheme (e.g. V4 streamlined chain), fall back cleanly to
             // the shipped scheme chain instead of refusing to start.
-            const std::wstring shipped = SchemeChainPath(
+            const std::wstring shipped_fallback = SchemeChainPath(
                 config.resources_dir, L"", ChainStem(chain));
             std::vector<uint8_t> fallback_bytes;
-            if (!shipped.empty() && shipped != path &&
-                ReadFileBytes(shipped, &fallback_bytes)) {
+            if (!shipped_fallback.empty() && shipped_fallback != path &&
+                ReadFileBytes(shipped_fallback, &fallback_bytes)) {
                 WriteLog(LogLevel::Warn, "chain",
                          "stale user chain for " + chain + " (" +
                              pime_status_string(status) +

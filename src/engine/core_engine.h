@@ -70,7 +70,7 @@ struct EngineConfig {
     // makes each keystroke cheap regardless of how many the dictionary could
     // produce. Once the user navigates (pages) we switch to the full
     // `candidate_budget` so every candidate stays reachable.
-    uint32_t prefetch_budget = 64;
+    uint32_t prefetch_budget = 128;
     uint32_t candidate_budget = 4096;
 };
 

@@ -58,7 +58,7 @@ struct SessionUi {
     bool url_mode = false;
     std::wstring url_text;
     RECT caret{};
-    bool suppress_prediction = false;
+    bool suppress_prediction = true;
     std::set<std::wstring> clipboard_multi;
 };
 
