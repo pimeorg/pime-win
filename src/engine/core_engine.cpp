@@ -362,7 +362,12 @@ struct CoreEngine::Impl {
                 WriteLog(LogLevel::Warn, "chain",
                          "stale user chain for " + chain + " (" +
                              pime_status_string(status) +
-                             "), falling back to shipped scheme");
+                             "), migrating to shipped scheme");
+                // Archive stale custom.cbor so PIME Settings UI immediately opens
+                // the upgraded chain and future user setting toggles take effect!
+                const std::wstring archived = path + L".stale";
+                MoveFileExW(path.c_str(), archived.c_str(),
+                            MOVEFILE_REPLACE_EXISTING);
                 bytes = std::move(fallback_bytes);
                 built = 0;
                 status = pime_generation_build(

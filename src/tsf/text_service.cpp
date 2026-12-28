@@ -512,10 +512,13 @@ public:
         // only the baseline the next ones compare against.
         const bool baseline = !reported_valid_;
         reported_valid_ = true;
-        // Only the text before the caret drives predictions; an edit after the
-        // caret does not change what should follow it.
-        if (context_before_ == reported_before_) return;
+        // Both left and right caret context drive neural Cursor FIM & predictions.
+        if (context_before_ == reported_before_ &&
+            context_after_ == reported_after_) {
+            return;
+        }
         reported_before_ = context_before_;
+        reported_after_ = context_after_;
         if (baseline) return;
         IpcClient::Instance().Surrounding(session_, ToUtf8(context_before_),
                                           ToUtf8(context_after_));
@@ -599,6 +602,7 @@ public:
                 if (!context_before_.empty() || !reported_before_.empty()) {
                     context_before_.clear();
                     reported_before_.clear();
+                    reported_after_.clear();
                     if (session_) {
                         IpcClient::Instance().Surrounding(session_, "\n", "");
                     }
@@ -606,6 +610,7 @@ public:
             } else if (vkey == VK_BACK && !context_before_.empty()) {
                 context_before_.pop_back();
                 reported_before_ = context_before_;
+                reported_after_ = context_after_;
                 if (session_) {
                     IpcClient::Instance().Surrounding(
                         session_, ToUtf8(context_before_), "");
@@ -1166,6 +1171,7 @@ private:
                      "session " + std::to_string(session_) + " for " +
                          ToUtf8(app_));
             reported_before_.clear();
+            reported_after_.clear();
             reported_valid_ = false;
             host_has_surrounding_ = false;
             last_caret_ = RECT{};
@@ -1194,6 +1200,7 @@ private:
         context_before_.clear();
         context_after_.clear();
         reported_before_.clear();
+        reported_after_.clear();
         reported_valid_ = false;
         host_has_surrounding_ = false;
         last_caret_ = RECT{};
@@ -1295,6 +1302,7 @@ private:
             // context LM could not use the text before the caret.
             if (session_) {
                 reported_before_ = context_before_;
+                reported_after_ = context_after_;
                 reported_valid_ = true;
                 IpcClient::Instance().Surrounding(
                     session_, ToUtf8(context_before_), ToUtf8(context_after_));
@@ -1546,6 +1554,7 @@ private:
             // prefix that was read when the composition began.
             if (applied && session_ && chinese_ && !commit_text.empty()) {
                 reported_before_ = context_before_;
+                reported_after_ = context_after_;
                 reported_valid_ = true;
                 IpcClient::Instance().Surrounding(
                     session_, ToUtf8(reported_before_), ToUtf8(context_after_));
@@ -1690,6 +1699,7 @@ private:
     // only speaks when it actually changed. `reported_valid_` is false until
     // the first read after a session starts: that read is only the baseline.
     std::wstring reported_before_;
+    std::wstring reported_after_;
     bool reported_valid_ = false;
     bool host_has_surrounding_ = false;
     RECT last_caret_{};

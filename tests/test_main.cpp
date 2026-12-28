@@ -963,6 +963,52 @@ void TestCoreEngineEndToEnd() {
             CHECK(!jp2cs.empty() &&
                   jp2cs[0].text == "\xE4\xBB\x8A\xE5\xA4\xA9\xE5\xBE\xAE\xE4\xBF\xA1\xE8\xBE\x93\xE5\x85\xA5\xE6\xB3\x95\xE7\x9C\x9F\xE5\xA5\xBD\xE7\x94\xA8");
             PressVKey(engine, wt_sess, VK_ESCAPE);
+
+            // V4 2.0.3 full mixed CN-EN (17k EN dict + EN typo guard) + idle Cursor FIM/next-word predict
+            KeyResult en1 = TypeAsciiWithCtx(engine, wt_sess, "kanyixiaapi", "", "");
+            const auto en1cs = FindCandidates(en1);
+            CHECK(!en1cs.empty() && en1cs[0].text == "\xE7\x9C\x8B\xE4\xB8\x80\xE4\xB8\x8B" "API");
+            PressVKey(engine, wt_sess, VK_ESCAPE);
+
+            KeyResult en2 = TypeAsciiWithCtx(engine, wt_sess, "zhongwenheenglish", "", "");
+            const auto en2cs = FindCandidates(en2);
+            CHECK(!en2cs.empty() &&
+                  (en2cs[0].text == "\xE4\xB8\xAD\xE6\x96\x87\xE5\x92\x8C" "English" ||
+                   en2cs[0].text == "\xE4\xB8\xAD\xE6\x96\x87\xE5\x92\x8C" "english"));
+            PressVKey(engine, wt_sess, VK_ESCAPE);
+
+            KeyResult en3 = TypeAsciiWithCtx(engine, wt_sess, "dakaiterminal", "", "");
+            const auto en3cs = FindCandidates(en3);
+            CHECK(!en3cs.empty() &&
+                  (en3cs[0].text == "\xE6\x89\x93\xE5\xBC\x80" "Terminal" ||
+                   en3cs[0].text == "\xE6\x89\x93\xE5\xBC\x80" "terminal"));
+            PressVKey(engine, wt_sess, VK_ESCAPE);
+
+            // Mixed Jianpin + ambiguous EN ("like" == "li"+"ke" 立刻) + multi-word EN continuation
+            KeyResult en4 = TypeAsciiWithCtx(engine, wt_sess, "wlikeni", "", "");
+            const auto en4cs = FindCandidates(en4);
+            CHECK(en4cs.size() >= 2 &&
+                  (en4cs[0].text == "\xE6\x88\x91" "like" "\xE4\xBD\xA0" ||
+                   en4cs[1].text == "\xE6\x88\x91" "like" "\xE4\xBD\xA0"));
+            PressVKey(engine, wt_sess, VK_ESCAPE);
+
+            KeyResult en5 = TypeAsciiWithCtx(engine, wt_sess, "wloveyou", "", "");
+            const auto en5cs = FindCandidates(en5);
+            CHECK(!en5cs.empty() && en5cs[0].text == "\xE6\x88\x91" "love you");
+            PressVKey(engine, wt_sess, VK_ESCAPE);
+
+            KeyResult en6 = TypeAsciiWithCtx(engine, wt_sess, "thankyou", "", "");
+            const auto en6cs = FindCandidates(en6);
+            CHECK(!en6cs.empty() && en6cs[0].text == "thank you");
+            PressVKey(engine, wt_sess, VK_ESCAPE);
+
+            // Idle cursor association: Surrounding("双方达成", "") emits multi-char neural predictions
+            KeyResult pred_r = engine.Surrounding(
+                wt_sess, "\xE5\x8F\x8C\xE6\x96\xB9\xE8\xBE\xBE\xE6\x88\x90", "");
+            const auto pred_cs = FindCandidates(pred_r);
+            CHECK(!pred_cs.empty() && pred_cs[0].text.size() >= 3);
+            KeyResult pred_sel = engine.Select(wt_sess, 0);
+            CHECK(FindCommit(pred_sel) == pred_cs[0].text);
         }
         engine.CloseSession(wt_sess);
 

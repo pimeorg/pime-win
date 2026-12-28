@@ -204,34 +204,43 @@ static int file_is_imebin_v2(const char *path) {
     return (n == 8 && memcmp(magic, "IMEB0002", 8) == 0);
 }
 
-static void try_load_v4_jp_phrases(ime_v4_model_t *m4, const char *model_path) {
+static void try_load_v4_sidecar_assets(ime_v4_model_t *m4, const char *model_path) {
     if (!m4 || !model_path || !model_path[0]) return;
-    /* Find last path separator to get <model_dir>, then check <pkg_dir>/assets/jianpin_phrases.tsv first */
     const char *sep = NULL;
     for (const char *p = model_path; *p; p++) {
         if (*p == '/' || *p == '\\') sep = p;
     }
     if (!sep) {
         (void)ime_v4_model_load_jp_phrases(m4, "jianpin_phrases.tsv", 0);
+        (void)ime_v4_model_load_en_dict(m4, "en_words.tsv", 30000);
         return;
     }
     char cand[600];
     size_t dir_len = (size_t)(sep - model_path);
-    /* Check parent dir (<pkg_dir>/assets/jianpin_phrases.tsv) when model lives under models/ */
     const char *psep = NULL;
     for (const char *p = model_path; p < sep; p++) {
         if (*p == '/' || *p == '\\') psep = p;
     }
-    if (psep && (size_t)(psep - model_path) + 32 < sizeof(cand)) {
+
+    int jp_ok = 0, en_ok = 0;
+    if (psep && (size_t)(psep - model_path) + 40 < sizeof(cand)) {
         size_t plen = (size_t)(psep - model_path);
         memcpy(cand, model_path, plen);
         snprintf(cand + plen, sizeof(cand) - plen, "/assets/jianpin_phrases.tsv");
-        if (ime_v4_model_load_jp_phrases(m4, cand, 0) > 0) return;
+        if (ime_v4_model_load_jp_phrases(m4, cand, 0) > 0) jp_ok = 1;
+        snprintf(cand + plen, sizeof(cand) - plen, "/assets/en_words.tsv");
+        if (ime_v4_model_load_en_dict(m4, cand, 30000) > 0) en_ok = 1;
     }
-    if (dir_len + 24 < sizeof(cand)) {
+    if (dir_len + 32 < sizeof(cand)) {
         memcpy(cand, model_path, dir_len);
-        snprintf(cand + dir_len, sizeof(cand) - dir_len, "/jianpin_phrases.tsv");
-        (void)ime_v4_model_load_jp_phrases(m4, cand, 0);
+        if (!jp_ok) {
+            snprintf(cand + dir_len, sizeof(cand) - dir_len, "/jianpin_phrases.tsv");
+            (void)ime_v4_model_load_jp_phrases(m4, cand, 0);
+        }
+        if (!en_ok) {
+            snprintf(cand + dir_len, sizeof(cand) - dir_len, "/en_words.tsv");
+            (void)ime_v4_model_load_en_dict(m4, cand, 30000);
+        }
     }
 }
 
@@ -365,7 +374,7 @@ static pime_status backend_load(const uint8_t *desc, uint32_t len, uint64_t *out
         if (is_v4) {
             ime_v4_model_t *m4 = ime_v4_model_load_file(model_path);
             if (!m4) { lock_rel(&g_lock); return PIME_NOT_FOUND; }
-            try_load_v4_jp_phrases(m4, model_path);
+            try_load_v4_sidecar_assets(m4, model_path);
             g_models[midx].used = 1;
             g_models[midx].is_v4 = 1;
             snprintf(g_models[midx].path, sizeof(g_models[midx].path), "%s", model_path);
