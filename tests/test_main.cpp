@@ -946,6 +946,23 @@ void TestCoreEngineEndToEnd() {
             const auto g3cs = FindCandidates(g3);
             CHECK(!g3cs.empty() && g3cs[0].text == "\xE5\x85\xB1\xE8\xAF\x86");
             PressVKey(engine, wt_sess, VK_ESCAPE);
+
+            // V4 2.0.2 mixed Jianpin + Quanpin long sentence regression:
+            // wbxihuanwxsrf -> 我不喜欢微信输入法, jintianwxsrfzhenhaoyong -> 今天微信输入法真好用
+            engine.Focus(wt_sess, false);
+            engine.Focus(wt_sess, true);
+            engine.SetSurroundingHint(wt_sess, "", "");
+            KeyResult jp1 = TypeAsciiWithCtx(engine, wt_sess, "wbxihuanwxsrf", "", "");
+            const auto jp1cs = FindCandidates(jp1);
+            CHECK(!jp1cs.empty() &&
+                  jp1cs[0].text == "\xE6\x88\x91\xE4\xB8\x8D\xE5\x96\x9C\xE6\xAC\xA2\xE5\xBE\xAE\xE4\xBF\xA1\xE8\xBE\x93\xE5\x85\xA5\xE6\xB3\x95");
+            PressVKey(engine, wt_sess, VK_ESCAPE);
+
+            KeyResult jp2 = TypeAsciiWithCtx(engine, wt_sess, "jintianwxsrfzhenhaoyong", "", "");
+            const auto jp2cs = FindCandidates(jp2);
+            CHECK(!jp2cs.empty() &&
+                  jp2cs[0].text == "\xE4\xBB\x8A\xE5\xA4\xA9\xE5\xBE\xAE\xE4\xBF\xA1\xE8\xBE\x93\xE5\x85\xA5\xE6\xB3\x95\xE7\x9C\x9F\xE5\xA5\xBD\xE7\x94\xA8");
+            PressVKey(engine, wt_sess, VK_ESCAPE);
         }
         engine.CloseSession(wt_sess);
 

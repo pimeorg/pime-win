@@ -178,6 +178,12 @@ typedef struct {
     float prior;
 } en_entry_t;
 
+typedef struct {
+    char initials[8];
+    char text[24];
+    uint32_t order;
+} jp_phrase_t;
+
 /* ---- Thread Pool for Parallel GEMV ---- */
 typedef void (*pool_fn_t)(void *arg, int tid, int n_threads);
 
@@ -245,6 +251,10 @@ struct ime_v4_model {
     /* English lexicon (sorted by lower) */
     en_entry_t *en_entries;
     uint32_t en_n;
+
+    /* Pure-neural-scored Jianpin phrase proposer (sorted by initials, order) */
+    jp_phrase_t *jp_phrases;
+    uint32_t jp_n;
 };
 
 typedef struct {
@@ -852,15 +862,25 @@ static void parse_pyax_and_en(ime_v4_model_t *m, const uint8_t *blob, size_t len
         m->n_valid_syls = ns;
     }
 
-    /* 2. Seed English lexicon from built-in core tech words + V4 vocab ASCII word pieces */
+    /* 2. Seed English lexicon from curated core words + word-initial V4 vocab English words */
     static const char *const kCoreEn[] = {
         "Python", "PyTorch", "Docker", "Kubernetes", "Linux", "Windows", "macOS", "Android", "iOS",
         "Git", "GitHub", "PR", "API", "SQL", "MySQL", "Redis", "Nginx", "JSON", "YAML", "HTTP",
         "HTTPS", "SSH", "rssh", "CUDA", "BF16", "INT4", "ONNX", "WASM", "React", "TypeScript",
         "JavaScript", "Rust", "CMake", "VSCode", "OOM", "CPU", "GPU", "VRAM", "AVX2", "NEON",
-        "MoE", "FIM", "LLM", "Qwen", "DeepSeek", "PIME", "TSF", "PPT", "PDF", "Excel", "KPI",
-        "HR", "WiFi", "iPhone", "bug", "debug", "review", "commit", "merge", "main", "log",
-        "benchmark", "deadline", "offer", "email", "deploy", "test", "hotfix", "sync", "check"
+        "MoE", "FIM", "LLM", "Qwen", "DeepSeek", "PIME", "TSF", "PPT", "PDF", "Excel", "Word",
+        "KPI", "OKR", "HR", "WiFi", "iPhone", "iPad", "Mac", "AI", "UI", "UX", "OS", "PC",
+        "App", "Web", "ID", "IP", "URL", "CLI", "SDK", "USB", "RAM", "SSD", "CSV", "PNG",
+        "JPG", "SVG", "HTML", "CSS", "Vue", "Node", "Java", "Go", "Swift", "Kotlin", "Claude",
+        "Gemini", "GPT", "OpenAI", "Google", "Apple", "WeChat", "QQ", "Cursor", "Chrome", "Edge",
+        "bug", "debug", "review", "commit", "merge", "main", "log", "benchmark", "deadline",
+        "offer", "email", "deploy", "test", "hotfix", "sync", "check", "code", "file", "data",
+        "user", "demo", "docs", "push", "pull", "fork", "diff", "repo", "branch", "issue",
+        "build", "run", "fix", "todo", "note", "link", "ping", "curl", "bash", "git", "vim",
+        "pip", "npm", "ok", "OK", "yes", "no", "hello", "thanks", "sorry", "good", "nice",
+        "cool", "done", "wait", "update", "install", "config", "model", "train", "eval", "loss",
+        "batch", "token", "cache", "error", "crash", "open", "save", "copy", "paste", "server",
+        "client", "python", "docker", "linux", "github"
     };
     uint32_t ecap = 4096;
     m->en_entries = (en_entry_t *)malloc(ecap * sizeof(en_entry_t));
@@ -881,16 +901,21 @@ static void parse_pyax_and_en(ime_v4_model_t *m, const uint8_t *blob, size_t len
     for (uint32_t id = 288; id < m->tok.vocab_size; id++) {
         const char *s = m->tok.pieces[id].ptr;
         uint16_t sl = m->tok.pieces[id].len;
-        /* Skip leading ▁ (0xE2 0x96 0x81) */
+        /* Only include real word-start BPE pieces (leading ▁) so BPE fragments like wxsdz/ing/er are excluded */
+        int has_sp = 0;
         if (sl >= 3 && (uint8_t)s[0] == 0xE2 && (uint8_t)s[1] == 0x96 && (uint8_t)s[2] == 0x81) {
-            s += 3; sl -= 3;
+            s += 3; sl -= 3; has_sp = 1;
         }
-        if (sl < 2 || sl >= 31) continue;
-        int ok = 1;
+        if (!has_sp || sl < 3 || sl >= 31) continue;
+        int ok = 1, has_v = 0, all_up = 1;
         for (uint16_t j = 0; j < sl; j++) {
-            if (!is_ascii_alpha((uint8_t)s[j])) { ok = 0; break; }
+            unsigned char ch = (unsigned char)s[j];
+            if (!is_ascii_alpha(ch)) { ok = 0; break; }
+            char lc = (char)tolower(ch);
+            if (lc == 'a' || lc == 'e' || lc == 'i' || lc == 'o' || lc == 'u' || lc == 'y') has_v = 1;
+            if (ch < 'A' || ch > 'Z') all_up = 0;
         }
-        if (!ok) continue;
+        if (!ok || (!has_v && !(all_up && sl <= 5))) continue;
         if (en >= ecap) {
             ecap *= 2;
             m->en_entries = (en_entry_t *)realloc(m->en_entries, ecap * sizeof(en_entry_t));
@@ -958,6 +983,66 @@ IME_V4_API int ime_v4_model_load_en_dict(ime_v4_model_t *m, const char *dict_pat
     }
     m->en_n = out_en;
     return added;
+}
+
+static int cmp_jp_phrase(const void *a, const void *b) {
+    const jp_phrase_t *pa = (const jp_phrase_t *)a;
+    const jp_phrase_t *pb = (const jp_phrase_t *)b;
+    int c = strcmp(pa->initials, pb->initials);
+    if (c != 0) return c;
+    return (pa->order > pb->order) - (pa->order < pb->order);
+}
+
+IME_V4_API int ime_v4_model_load_jp_phrases(ime_v4_model_t *m, const char *tsv_path, int max_entries) {
+    if (!m || !tsv_path) return -1;
+    FILE *fp = fopen(tsv_path, "rb");
+    if (!fp) return -1;
+    if (max_entries <= 0) max_entries = 120000;
+    uint32_t cap = 4096;
+    jp_phrase_t *arr = (jp_phrase_t *)malloc(cap * sizeof(jp_phrase_t));
+    if (!arr) { fclose(fp); return -1; }
+    uint32_t cnt = 0;
+    char line[128];
+    while (cnt < (uint32_t)max_entries && fgets(line, sizeof(line), fp)) {
+        if (line[0] == '#' || line[0] == '\n' || line[0] == '\r') continue;
+        char *tab = strchr(line, '\t');
+        if (!tab) continue;
+        size_t ilen = (size_t)(tab - line);
+        if (ilen < 2 || ilen > 5) continue;
+        int ok = 1;
+        char init_buf[8];
+        for (size_t j = 0; j < ilen; j++) {
+            unsigned char ch = (unsigned char)line[j];
+            if (!is_ascii_alpha(ch)) { ok = 0; break; }
+            init_buf[j] = (char)tolower(ch);
+        }
+        if (!ok) continue;
+        init_buf[ilen] = '\0';
+
+        char *w = tab + 1;
+        char *we = w;
+        while (*we && *we != '\t' && *we != '\r' && *we != '\n') we++;
+        size_t wlen = (size_t)(we - w);
+        if (wlen < 3 || wlen >= 24) continue;
+
+        if (cnt >= cap) {
+            cap *= 2;
+            jp_phrase_t *na = (jp_phrase_t *)realloc(arr, cap * sizeof(jp_phrase_t));
+            if (!na) { free(arr); fclose(fp); return -1; }
+            arr = na;
+        }
+        memcpy(arr[cnt].initials, init_buf, ilen + 1);
+        memcpy(arr[cnt].text, w, wlen);
+        arr[cnt].text[wlen] = '\0';
+        arr[cnt].order = cnt;
+        cnt++;
+    }
+    fclose(fp);
+    if (cnt > 1) qsort(arr, cnt, sizeof(jp_phrase_t), cmp_jp_phrase);
+    free(m->jp_phrases);
+    m->jp_phrases = arr;
+    m->jp_n = cnt;
+    return (int)cnt;
 }
 
 /* =========================================================================
@@ -1474,7 +1559,7 @@ IME_V4_API void ime_v4_model_free(ime_v4_model_t *m) {
     free(m->tok.pieces); free(m->tok.piece_ht); free(m->tok.merge_ht);
     free(m->layers); free(m->mtp_norms); free(m->mtp_projs);
     free(m->rope_cos); free(m->rope_sin);
-    free(m->py_entries); free(m->valid_syls); free(m->en_entries);
+    free(m->py_entries); free(m->valid_syls); free(m->en_entries); free(m->jp_phrases);
     if (m->owns_mmap && m->base) {
 #if defined(_WIN32)
         UnmapViewOfFile(m->base); CloseHandle(m->hMap); CloseHandle(m->hFile);
@@ -2661,7 +2746,9 @@ static int lookup_py_tokens(
         if (strncmp(m->py_entries[i].syl, key, klen) != 0) break;
         if (exact && m->py_entries[i].syl[klen] != '\0') continue;
         uint16_t tid = m->py_entries[i].tid;
-        float lp = (logits[tid] - lse) - 1.15f * (float)m->py_entries[i].rank;
+        /* Strongly penalize rare archaic secondary readings (e.g. 不->fou) on single-letter Jianpin */
+        float rpen = exact ? 1.15f : 3.00f;
+        float lp = (logits[tid] - lse) - rpen * (float)m->py_entries[i].rank;
         if (!exact && m->py_entries[i].syl[klen] != '\0') lp -= 0.45f;
         int dup = -1;
         for (int j = 0; j < n_out; j++) if (out_tids[j] == tid) { dup = j; break; }
@@ -2691,9 +2778,9 @@ static int lookup_py_tokens(
 /* =========================================================================
  * Physical QWERTY Keyboard Model, Fuzzy Pinyin & 1-Edit Typo Emission Rules
  * ========================================================================= */
-static int qwerty_is_neighbor(char a, char b) {
-    if (a == b) return 0;
-    if (a < 'a' || a > 'z' || b < 'a' || b > 'z') return 0;
+static float qwerty_dist2(char a, char b) {
+    if (a == b) return 0.0f;
+    if (a < 'a' || a > 'z' || b < 'a' || b > 'z') return 100.0f;
     /* Standard staggered QWERTY 2D coordinates (row, col) */
     static const float kx[26] = {
         /* a     b     c     d     e     f     g     h     i     j     k     l     m */
@@ -2707,11 +2794,29 @@ static int qwerty_is_neighbor(char a, char b) {
     };
     float dx = kx[a - 'a'] - kx[b - 'a'];
     float dy = ky[a - 'a'] - ky[b - 'a'];
-    return (dx * dx + dy * dy) <= 1.65f;
+    return dx * dx + dy * dy;
+}
+
+static int qwerty_is_neighbor(char a, char b) {
+    if (a == b) return 0;
+    return qwerty_dist2(a, b) <= 1.65f;
+}
+
+static int is_pinyin_vowel(char ch) {
+    return ch == 'a' || ch == 'e' || ch == 'i' || ch == 'o' || ch == 'u' || ch == 'v';
+}
+
+static int is_consonant_initial(char ch) {
+    return ch >= 'a' && ch <= 'z' && !is_pinyin_vowel(ch);
+}
+
+static int has_pinyin_vowel(const char *s, int len) {
+    for (int i = 0; i < len; i++) if (is_pinyin_vowel(s[i])) return 1;
+    return 0;
 }
 
 static int is_pinyin_vowel_or_coda(char ch) {
-    return ch == 'a' || ch == 'e' || ch == 'i' || ch == 'o' || ch == 'u' || ch == 'v' || ch == 'n' || ch == 'g';
+    return is_pinyin_vowel(ch) || ch == 'n' || ch == 'g';
 }
 
 /* Returns fuzzy emission cost (<0) if `sub` and `syl` are a configured fuzzy pair, else 0.0f (no match) */
@@ -2767,6 +2872,13 @@ static int can_split_two_valid_syls(const ime_v4_model_t *m, const char *s, int 
     return 0;
 }
 
+/* Also detect Jianpin-initial + valid full syllable (e.g. `b+xi` = "bxi") so typo deletion never collapses it! */
+static int can_split_pinyin_units(const ime_v4_model_t *m, const char *s, int len) {
+    if (can_split_two_valid_syls(m, s, len)) return 1;
+    if (len >= 3 && is_consonant_initial(s[0]) && is_valid_syl(m, s + 1)) return 1;
+    return 0;
+}
+
 static float match_syl_typo(const char *sub, int slen, int sub_is_valid, int sub_is_two_syls, const char *syl) {
     int ylen = (int)strlen(syl);
     if (slen < 2 || ylen < 2) return 0.0f;
@@ -2788,6 +2900,12 @@ static float match_syl_typo(const char *sub, int slen, int sub_is_valid, int sub
         }
         /* 2. Single QWERTY neighbor substitution (e.g. wp->wo, xung->xing, shu->shi) */
         if (nd == 1 && qwerty_is_neighbor(sub[diff_pos[0]], syl[diff_pos[0]])) {
+            /* Guard 2-consonant Jianpin pairs (sr, rf, wx, wb, xs): NEVER mutate initial consonant into a vowel
+             * (e.g. sr->er)! Only allow strict final-vowel neighbor sub when initial matches (e.g. wp->wo). */
+            if (slen == 2 && !has_pinyin_vowel(sub, 2)) {
+                if (diff_pos[0] != 1 || qwerty_dist2(sub[1], syl[1]) > 1.05f) return 0.0f;
+                return -3.4f;
+            }
             /* Keep strong margin on valid syllables so valid words (bushu/xunwu) never over-correct! */
             return sub_is_valid ? -4.4f : -2.9f;
         }
@@ -2807,7 +2925,7 @@ static float match_syl_typo(const char *sub, int slen, int sub_is_valid, int sub
                      (skipped + 1 < slen && sub[skipped] == sub[skipped + 1]);
         if (is_dup) return sub_is_valid ? -3.2f : -2.2f;
         /* NEVER swallow a non-duplicate trailing letter (e.g. 'p' in "gep" of "zhegepr"!)
-         * AND NEVER collapse 2 valid syllables into 1 syllable (e.g. "yu+san" -> "yuan"!) */
+         * AND NEVER collapse 2 valid pinyin units into 1 syllable (e.g. "yu+san"->yuan, "b+xi"->bi!) */
         if (!sub_is_valid && !sub_is_two_syls && skipped > 0 && skipped < slen - 1) {
             int near_adj = qwerty_is_neighbor(sub[skipped], sub[skipped - 1]) ||
                            qwerty_is_neighbor(sub[skipped], sub[skipped + 1]);
@@ -2816,8 +2934,8 @@ static float match_syl_typo(const char *sub, int slen, int sub_is_valid, int sub
         return 0.0f;
     }
 
-    /* dlen == -1: 4. Omitted letter inside syllable (e.g. shn->shen, xang->xiang, jintan->tian) */
-    if (ylen >= 3) {
+    /* dlen == -1: 4. Omitted letter inside syllable (require slen>=3 so 2-char Jianpin sh/zh/sn/xn never collapse!) */
+    if (slen >= 3 && ylen >= 4) {
         int i = 0, j = 0, missing = -1;
         while (i < slen && j < ylen) {
             if (sub[i] == syl[j]) { i++; j++; }
@@ -2973,16 +3091,21 @@ IME_V4_API int ime_v4_decode_stream(
     beam_item_t *buckets = (beam_item_t *)calloc((size_t)(clen + 1) * MAX_PER_POS, sizeof(beam_item_t));
     int *bcounts = (int *)calloc((size_t)(clen + 1), sizeof(int));
 
-    /* Precompute whether an exact full syllable starts at each position (O(clen*6), <1 us) */
+    /* Precompute whether an exact full syllable (1+ or 2+ chars) starts at each position (O(clen*6), <1 us) */
     uint8_t has_full_at[96];
+    uint8_t has_full2_at[96];
     memset(has_full_at, 0, sizeof(has_full_at));
+    memset(has_full2_at, 0, sizeof(has_full2_at));
     for (int p = 0; p < clen; p++) {
         if (clean[p] == '\'') continue;
         for (int sl = 1; sl <= 6 && p + sl <= clen; sl++) {
             if (clean[p + sl - 1] == '\'') break;
             char tmp[8];
             memcpy(tmp, clean + p, (size_t)sl); tmp[sl] = '\0';
-            if (is_valid_syl(c->m, tmp)) { has_full_at[p] = 1; break; }
+            if (is_valid_syl(c->m, tmp)) {
+                has_full_at[p] = 1;
+                if (sl >= 2) { has_full2_at[p] = 1; break; }
+            }
         }
     }
 
@@ -2997,16 +3120,37 @@ IME_V4_API int ime_v4_decode_stream(
     typedef struct { const char *syl; float emit; uint8_t is_fuzzy; } syl_match_t;
 
     for (int pos = 0; pos < clen; pos++) {
-        int nb = bcounts[pos];
-        if (nb == 0) continue;
+        int nb_all = bcounts[pos];
+        if (nb_all == 0) continue;
         beam_item_t *cur_b = buckets + pos * MAX_PER_POS;
-        if (nb > 1) qsort(cur_b, (size_t)nb, sizeof(beam_item_t), cmp_beam_desc);
-        if (nb > beam_width) nb = beam_width;
+        if (nb_all > 1) qsort(cur_b, (size_t)nb_all, sizeof(beam_item_t), cmp_beam_desc);
+
+        /* Guaranteed Clean-Beam Reservation: transient mid-word typos NEVER evict zero-typo beams! */
+        int sel_idx[20];
+        int nb = 0, n_clean_sel = 0, n_typo_sel = 0;
+        float best_clean_sc = -1e30f;
+        for (int i = 0; i < nb_all; i++) {
+            if (cur_b[i].n_typos == 0) {
+                if (cur_b[i].score > best_clean_sc) best_clean_sc = cur_b[i].score;
+                if (n_clean_sel < beam_width) {
+                    sel_idx[nb++] = i;
+                    n_clean_sel++;
+                }
+            }
+        }
+        int typo_cap = (n_clean_sel > 0) ? 2 : beam_width;
+        for (int i = 0; i < nb_all && n_typo_sel < typo_cap; i++) {
+            if (cur_b[i].n_typos > 0) {
+                if (n_clean_sel > 0 && cur_b[i].score < best_clean_sc - 4.5f) continue;
+                sel_idx[nb++] = i;
+                n_typo_sel++;
+            }
+        }
 
         if (clean[pos] == '\'') {
             int npos = pos + 1;
             for (int bi = 0; bi < nb; bi++) {
-                beam_item_t cp = cur_b[bi];
+                beam_item_t cp = cur_b[sel_idx[bi]];
                 cp.pos = npos;
                 insert_beam(buckets + npos * MAX_PER_POS, &bcounts[npos], MAX_PER_POS, &cp);
             }
@@ -3025,7 +3169,7 @@ IME_V4_API int ime_v4_decode_stream(
                 char sub[8];
                 memcpy(sub, clean + pos, (size_t)sl); sub[sl] = '\0';
                 int sv = (sl <= 6) ? is_valid_syl(c->m, sub) : 0;
-                int stwo = (!sv && sl >= 3) ? can_split_two_valid_syls(c->m, sub, sl) : 0;
+                int stwo = (!sv && sl >= 3) ? can_split_pinyin_units(c->m, sub, sl) : 0;
                 sl_valid[sl] = sv;
                 int mc = 0;
                 for (uint32_t si = 0; si < c->m->n_valid_syls && mc < 32; si++) {
@@ -3052,17 +3196,8 @@ IME_V4_API int ime_v4_decode_stream(
             }
         }
 
-        int has_exact_here = (cur_b[0].n_typos == 0);
-        int typo_mat_used = 0;
-
         for (int bi = 0; bi < nb; bi++) {
-            beam_item_t *st = &cur_b[bi];
-            /* Cap typo-path Transformer materializations so clean long sentences never waste KV nodes! */
-            if (st->n_typos > 0) {
-                if (has_exact_here && st->score < cur_b[0].score - 4.2f) continue;
-                if (typo_mat_used >= 2) continue;
-                typo_mat_used++;
-            }
+            beam_item_t *st = &cur_b[sel_idx[bi]];
             const float *lg = c->last_logits;
             float lse = root_lse;
             int node = st->parent_node;
@@ -3102,11 +3237,12 @@ IME_V4_API int ime_v4_decode_stream(
                 if (!is_full && matched_full && !at_boundary && sl > 1) continue;
 
                 uint16_t tids[8]; float lps[8];
-                int nt = lookup_py_tokens(c->m, sub, is_full, lg, lse, is_full ? 8 : 4, tids, lps);
+                int nt = lookup_py_tokens(c->m, sub, is_full, lg, lse, 8, tids, lps);
                 int npos = pos + sl;
+                float jpen = (!is_full && !at_boundary) ? (has_full_at[pos] ? 2.1f : 0.60f) : 0.0f;
                 for (int ti = 0; ti < nt; ti++) {
                     if (is_full && lps[ti] > best_exact_lp) best_exact_lp = lps[ti];
-                    float nsc = st->score + lps[ti] - ((!is_full && !at_boundary) ? 1.8f : 0.0f);
+                    float nsc = st->score + lps[ti] - jpen;
                     beam_item_t nb_item;
                     nb_item.pos = npos;
                     nb_item.parent_node = node;
@@ -3246,7 +3382,60 @@ IME_V4_API int ime_v4_decode_stream(
                 }
             }
 
-            /* (B) Simultaneous Mixed-English Span Arcs (exact, prefix completion, AND 1-edit English typo!) */
+            /* (A4) Pure-Neural-Scored Jianpin Phrase Span Proposals (wx->微信, srf->输入法, zfb->支付宝, ...)
+             * Only fires at non-Quanpin positions (!has_full2_at[pos]) -> ZERO latency overhead on Quanpin! */
+            if (c->m->jp_n > 0 && st->n_typos == 0 && bi < 4 && !has_full2_at[pos]) {
+                for (int pl = 2; pl <= 4 && pos + pl <= clen; pl++) {
+                    if (clean[pos + pl - 1] == '\'') break;
+                    char pref[8];
+                    memcpy(pref, clean + pos, (size_t)pl); pref[pl] = '\0';
+                    if (is_valid_syl(c->m, pref)) continue;
+                    if (pl >= 3 && can_split_two_valid_syls(c->m, pref, pl)) continue;
+
+                    uint32_t lo = 0, hi = c->m->jp_n;
+                    while (lo < hi) {
+                        uint32_t mid = (lo + hi) >> 1;
+                        if (strcmp(c->m->jp_phrases[mid].initials, pref) < 0) lo = mid + 1;
+                        else hi = mid;
+                    }
+                    int lim = (bi == 0) ? 5 : (bi == 1 ? 3 : 2);
+                    int tried = 0;
+                    for (uint32_t ji = lo; ji < c->m->jp_n && tried < lim; ji++) {
+                        if (strcmp(c->m->jp_phrases[ji].initials, pref) != 0) break;
+                        tried++;
+                        uint16_t ptoks[8];
+                        int npt = ime_v4_tokenize(c->m, c->m->jp_phrases[ji].text, ptoks, 8);
+                        if (npt < 2) continue;
+
+                        /* 100% pure neural Transformer chain-rule log-probability (ZERO static freq bias!) */
+                        float sc = st->score + (lg[ptoks[0]] - lse);
+                        int pnode = node;
+                        int pok = 1;
+                        for (int ti = 0; ti < npt - 1; ti++) {
+                            const float *nlg = NULL; float nlse = 0.0f;
+                            int nn = tree_ensure_node(c, pnode, ptoks[ti], &nlg, &nlse);
+                            if (nn < 0) { pok = 0; break; }
+                            sc += nlg[ptoks[ti + 1]] - nlse;
+                            pnode = nn;
+                        }
+                        if (!pok) continue;
+                        int npos = pos + pl;
+                        beam_item_t nb_item;
+                        nb_item.pos = npos;
+                        nb_item.parent_node = pnode;
+                        nb_item.pending[0] = ptoks[npt - 1];
+                        nb_item.n_pending = 1;
+                        nb_item.score = sc;
+                        nb_item.is_en = st->is_en;
+                        nb_item.n_typos = st->n_typos;
+                        nb_item.n_toks = st->n_toks + npt;
+                        snprintf(nb_item.text, sizeof(nb_item.text), "%s%s", st->text, c->m->jp_phrases[ji].text);
+                        insert_beam(buckets + npos * MAX_PER_POS, &bcounts[npos], MAX_PER_POS, &nb_item);
+                    }
+                }
+            }
+
+            /* (B) Simultaneous Mixed-English Span Arcs (exact, prefix completion >=4 chars, AND 1-edit typo!) */
             int max_en = 0;
             while (pos + max_en < clen && clean[pos + max_en] != '\'' && max_en < 20) max_en++;
             for (int el = 2; el <= max_en; el++) {
@@ -3264,14 +3453,14 @@ IME_V4_API int ime_v4_decode_stream(
                     if (strncmp(c->m->en_entries[ei].lower, ekey, (size_t)el) != 0) break;
                     int exact_w = (c->m->en_entries[ei].lower[el] == '\0');
                     if (exact_w) exact_found = 1;
-                    if (!exact_w && !at_end) continue;
+                    if (!exact_w && !(at_end && el >= 4)) continue;
                     tried++;
                     const char *disp = c->m->en_entries[ei].display;
                     uint16_t etoks[8];
                     int net = ime_v4_tokenize(c->m, disp, etoks, 8);
                     if (net <= 0) continue;
 
-                    float esc = st->score + (lg[etoks[0]] - lse) - (exact_w ? 0.0f : 0.6f);
+                    float esc = st->score + (lg[etoks[0]] - lse) - (exact_w ? 0.0f : 1.2f);
                     int pnode = node;
                     int eok = 1;
                     for (int ti = 0; ti < net - 1; ti++) {

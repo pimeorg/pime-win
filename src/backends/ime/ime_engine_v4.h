@@ -102,6 +102,9 @@ IME_V4_API void ime_v4_model_get_info(const ime_v4_model_t *model, ime_v4_model_
 /* Optional external English frequency lexicon (TSV or 1-word-per-line) for mixed CN-EN prefix completion */
 IME_V4_API int ime_v4_model_load_en_dict(ime_v4_model_t *model, const char *dict_path, int max_words);
 
+/* Optional pure-neural-scored Jianpin phrase proposal table (<initials>\t<utf8_word>, ZERO static score bias) */
+IME_V4_API int ime_v4_model_load_jp_phrases(ime_v4_model_t *model, const char *tsv_path, int max_entries);
+
 /* V4 Embedded Pure Single-Char CJK + EN-BPE Tokenizer */
 IME_V4_API int ime_v4_tokenize(const ime_v4_model_t *model, const char *utf8_text, uint16_t *out_ids, int max_ids);
 IME_V4_API int ime_v4_detokenize(const ime_v4_model_t *model, const uint16_t *ids, int n_ids, char *out_utf8, int out_cap);
