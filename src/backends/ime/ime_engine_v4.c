@@ -3601,8 +3601,10 @@ static float match_syl_typo(const char *sub, int slen, int sub_is_valid, int sub
                 if (diff_pos[0] != 1 || qwerty_dist2(sub[1], syl[1]) > 1.05f) return 0.0f;
                 return -3.4f;
             }
-            /* Keep strong margin on valid syllables so valid words (bushu/xunwu) never over-correct! */
-            return sub_is_valid ? -4.4f : -2.9f;
+            /* Keep strong margin on valid syllables so valid words (bushu/xunwu) never over-correct!
+             * Also prefer vowel/medial slips over mutating the syllable-initial consonant (wi->wo > wi->qi). */
+            float init_pen = (diff_pos[0] == 0) ? -1.85f : 0.0f;
+            return (sub_is_valid ? -4.4f : -2.9f) + init_pen;
         }
         return 0.0f;
     }
@@ -4784,7 +4786,8 @@ IME_V4_API int ime_v4_decode_stream(
                     int net = ime_v4_tokenize(c->m, tok_disp, etoks, 8);
                     if (net <= 0) continue;
 
-                    float esc = st->score + (lg[etoks[0]] - lse) - (exact_w ? 0.0f : 1.2f) + ((prev_ends_en && exact_w) ? 0.55f : 0.0f);
+                    float en_cont_bonus = (prev_ends_en && exact_w) ? ((el >= 3) ? 2.15f : 0.55f) : 0.0f;
+                    float esc = st->score + (lg[etoks[0]] - lse) - (exact_w ? 0.0f : 1.2f) + en_cont_bonus;
                     int pnode = node;
                     int eok = 1;
                     for (int ti = 0; ti < net - 1; ti++) {
@@ -4829,7 +4832,7 @@ IME_V4_API int ime_v4_decode_stream(
                         uint16_t etoks[8];
                         int net = ime_v4_tokenize(c->m, disp_sp, etoks, 8);
                         if (net <= 0) break;
-                        float esc = st->score + (lg[etoks[0]] - lse) + 0.55f;
+                        float esc = st->score + (lg[etoks[0]] - lse) + ((el >= 3) ? 2.15f : 0.55f);
                         int pnode = node, eok = 1;
                         for (int ti = 0; ti < net - 1; ti++) {
                             const float *nlg = NULL; float nlse = 0.0f;
