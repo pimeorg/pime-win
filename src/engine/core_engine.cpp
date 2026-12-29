@@ -616,6 +616,17 @@ struct CoreEngine::Impl {
         WriteLog(LogLevel::Info, "engine",
                  "start resources=" + ToUtf8(config.resources_dir));
 
+        // Out-of-proc IME engine is a background process relative to the host
+        // window; opt out of Windows 11 EcoQoS E-core throttling so interactive
+        // keystrokes always schedule onto full-speed cores.
+        SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
+        PROCESS_POWER_THROTTLING_STATE power_throttling{};
+        power_throttling.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+        power_throttling.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+        power_throttling.StateMask = 0;
+        SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling,
+                              &power_throttling, sizeof(power_throttling));
+
         pime_core_config core_config{};
         core_config.size = sizeof(core_config);
         core_config.version = PIME_ABI_MAJOR;

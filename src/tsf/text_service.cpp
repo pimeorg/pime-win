@@ -55,6 +55,14 @@ constexpr UINT kEngineReadyPollMs = 50;
 // Give up attaching this service if the engine has not come up in ~12 s.
 constexpr int kEngineReadyMaxTicks = 240;
 
+constexpr GUID AltDigitPreservedGuid(uint32_t idx) {
+    return GUID{0xA9E7D410u + idx,
+                0x6C2Bu,
+                0x4F83u,
+                {0x9Au, 0x51u, 0x50u, 0x49u, 0x4Du, 0x45u, 0x30u,
+                 static_cast<uint8_t>(idx)}};
+}
+
 class TextServiceImpl;
 
 class EditSession final : public ITfEditSession {
@@ -276,6 +284,7 @@ public:
             notify_hwnd_ = nullptr;
         }
         if (keys_) {
+            SyncAltDigitPreservedKeys(false);
             if (key_advised_) keys_->UnadviseKeyEventSink(client_id_);
             keys_.Reset();
             key_advised_ = false;
@@ -787,8 +796,32 @@ public:
         ApplyCommands(result.commands);
         return S_OK;
     }
-    STDMETHODIMP OnPreservedKey(ITfContext*, REFGUID, BOOL* eaten) override {
+    STDMETHODIMP OnPreservedKey(ITfContext*, REFGUID rguid, BOOL* eaten) override {
         if (eaten) *eaten = FALSE;
+        if (!alt_digits_preserved_ || !composition_ || !chinese_ ||
+            !engine_ready_ || !session_) {
+            return S_OK;
+        }
+        int digit = -1;
+        uint32_t vk = 0;
+        for (uint32_t i = 0; i < 20; ++i) {
+            if (IsEqualGUID(rguid, AltDigitPreservedGuid(i))) {
+                digit = static_cast<int>(i % 10);
+                vk = (i < 10) ? ('0' + i) : (VK_NUMPAD0 + (i - 10));
+                break;
+            }
+        }
+        if (digit < 0) return S_OK;
+        KeyEvent event{};
+        event.keycode = vk;
+        event.modifiers = 4;  // Alt
+        event.action = PIME_KEY_DOWN;
+        event.text.assign(1, static_cast<char>('0' + digit));
+        const KeyResult result = IpcClient::Instance().Key(
+            session_, event, std::string(), std::string(), 0);
+        if (result.handled && ApplyCommands(result.commands)) {
+            if (eaten) *eaten = TRUE;
+        }
         return S_OK;
     }
 
@@ -798,6 +831,7 @@ public:
         composition_.Reset();
         composition_range_.Reset();
         composition_text_.clear();
+        SyncAltDigitPreservedKeys(false);
         if (session_) {
             IpcClient::Instance().HideCandidates(session_);
             IpcClient::Instance().Reset(session_);
@@ -1261,6 +1295,7 @@ private:
         composition_.Reset();
         composition_range_.Reset();
         composition_text_.clear();
+        SyncAltDigitPreservedKeys(false);
         context_before_.clear();
         context_after_.clear();
         reported_before_.clear();
@@ -1275,14 +1310,40 @@ private:
         document_.Reset();
     }
 
+    // Dynamically registers/unregisters Alt+0..9 and Alt+Numpad0..9 with TSF
+    // ITfKeystrokeMgr ONLY while an active composition exists, serving as an
+    // in-process UIPI fallback when the host runs at a higher integrity level
+    // than pime_engine.exe's WH_KEYBOARD_LL hook.
+    void SyncAltDigitPreservedKeys(bool want) {
+        if (want == alt_digits_preserved_) return;
+        if (!keys_ || client_id_ == TF_CLIENTID_NULL) {
+            alt_digits_preserved_ = false;
+            return;
+        }
+        for (uint32_t i = 0; i < 20; ++i) {
+            const GUID guid = AltDigitPreservedGuid(i);
+            TF_PRESERVEDKEY pk{};
+            pk.uVKey = (i < 10) ? ('0' + i) : (VK_NUMPAD0 + (i - 10));
+            pk.uModifiers = TF_MOD_ALT;
+            if (want) {
+                keys_->PreserveKey(client_id_, guid, &pk, nullptr, 0);
+            } else {
+                keys_->UnpreserveKey(guid, &pk);
+            }
+        }
+        alt_digits_preserved_ = want;
+    }
+
     void CancelComposition() {
         if (!composition_) {
             composition_range_.Reset();
+            SyncAltDigitPreservedKeys(false);
             return;
         }
         ComPtr<ITfComposition> comp = std::move(composition_);
         ComPtr<ITfRange> range = std::move(composition_range_);
         composition_text_.clear();
+        SyncAltDigitPreservedKeys(false);
         RequestWriteEdit([this, comp, range](TfEditCookie ec) {
             if (range) range->SetText(ec, 0, L"", 0);
             ending_composition_ = true;
@@ -1298,6 +1359,7 @@ private:
         composition_.Reset();
         composition_range_.Reset();
         composition_text_.clear();
+        SyncAltDigitPreservedKeys(false);
         if (session_) {
             // The engine draws the strip from its own copy of the composition
             // and candidates; the shell drops its copy because the text never
@@ -1310,13 +1372,17 @@ private:
     }
 
     void EndCompositionInContext(TfEditCookie ec, bool keep_text) {
-        if (!composition_) return;
+        if (!composition_) {
+            SyncAltDigitPreservedKeys(false);
+            return;
+        }
         if (!keep_text && composition_range_) {
             composition_range_->SetText(ec, 0, L"", 0);
         }
         ending_composition_ = true;
         composition_->EndComposition(ec);
         ending_composition_ = false;
+        SyncAltDigitPreservedKeys(false);
     }
 
     void UpdateCompositionInContext(TfEditCookie ec, const std::wstring& text,
@@ -1354,6 +1420,7 @@ private:
                 composition_.Reset();
                 return;
             }
+            SyncAltDigitPreservedKeys(true);
             // Read the text around the caret now, while the composition is
             // still empty. Preserve CommitInContext's accumulated prefix when
             // the host has no readable TSF document buffer (e.g. terminals).
@@ -1511,6 +1578,7 @@ private:
         composition_.Reset();
         composition_range_.Reset();
         composition_text_.clear();
+        SyncAltDigitPreservedKeys(false);
     }
 
     bool CaretRect(TfEditCookie ec, RECT* out) {
@@ -1607,6 +1675,7 @@ private:
                             composition_.Reset();
                             composition_range_.Reset();
                             composition_text_.clear();
+                            SyncAltDigitPreservedKeys(false);
                         } else {
                             UpdateCompositionInContext(ec, composition_text,
                                                        composition_cursor);
@@ -1780,7 +1849,7 @@ private:
     TfGuidAtom attr_atom_ = 0;
     std::wstring composition_text_;
     bool ending_composition_ = false;
-
+    bool alt_digits_preserved_ = false;
     SessionId session_ = 0;
     bool engine_ready_ = false;
     int engine_ready_ticks_ = 0;

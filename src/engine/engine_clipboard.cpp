@@ -663,13 +663,31 @@ LRESULT CALLBACK CopyChordProc(int code, WPARAM wparam, LPARAM lparam) {
     static bool s_c_down = false;
     static bool s_hotkey_down = false;
     static DWORD s_shift_vk = 0;
+    static bool s_alt_digit_swallowed[10] = {};
+    static bool s_alt_menu_masked = false;
     if (code == HC_ACTION && lparam) {
         const auto* info = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lparam);
         const bool is_down = (wparam == WM_KEYDOWN || wparam == WM_SYSKEYDOWN);
         const bool is_up = (wparam == WM_KEYUP || wparam == WM_SYSKEYUP);
         const bool injected = (info->flags & LLKHF_INJECTED) != 0;
 
+        int digit_idx = -1;
+        if (info->vkCode >= '0' && info->vkCode <= '9') {
+            digit_idx = static_cast<int>(info->vkCode - '0');
+        } else if (info->vkCode >= VK_NUMPAD0 && info->vkCode <= VK_NUMPAD9) {
+            digit_idx = static_cast<int>(info->vkCode - VK_NUMPAD0);
+        }
+
         if (!injected) {
+            if (is_up && (info->vkCode == VK_MENU ||
+                          info->vkCode == VK_LMENU ||
+                          info->vkCode == VK_RMENU)) {
+                s_alt_menu_masked = false;
+            }
+            if (is_up && digit_idx >= 0 && s_alt_digit_swallowed[digit_idx]) {
+                s_alt_digit_swallowed[digit_idx] = false;
+                return 1;
+            }
             const bool is_shift = info->vkCode == VK_LSHIFT ||
                                   info->vkCode == VK_RSHIFT ||
                                   info->vkCode == VK_SHIFT;
@@ -712,6 +730,48 @@ LRESULT CALLBACK CopyChordProc(int code, WPARAM wparam, LPARAM lparam) {
         }
 
         if (!injected && is_down) {
+            if (digit_idx >= 0) {
+                const bool alt =
+                    (info->flags & LLKHF_ALTDOWN) != 0 ||
+                    wparam == WM_SYSKEYDOWN ||
+                    (GetAsyncKeyState(VK_MENU) & 0x8000) != 0 ||
+                    (GetAsyncKeyState(VK_LMENU) & 0x8000) != 0 ||
+                    (GetAsyncKeyState(VK_RMENU) & 0x8000) != 0;
+                const bool ctrl =
+                    (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0 ||
+                    (GetAsyncKeyState(VK_LCONTROL) & 0x8000) != 0 ||
+                    (GetAsyncKeyState(VK_RCONTROL) & 0x8000) != 0;
+                const bool shift =
+                    g_ll_shift_down.load(std::memory_order_relaxed) ||
+                    (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+                const bool win =
+                    (GetAsyncKeyState(VK_LWIN) & 0x8000) != 0 ||
+                    (GetAsyncKeyState(VK_RWIN) & 0x8000) != 0;
+                if (alt && !ctrl && !shift && !win) {
+                    const uint32_t digit_vk =
+                        static_cast<uint32_t>('0' + digit_idx);
+                    SessionId target_session = 0;
+                    if (CanInterceptAltDigitNow(digit_vk, &target_session)) {
+                        s_alt_digit_swallowed[digit_idx] = true;
+                        if (!s_alt_menu_masked) {
+                            s_alt_menu_masked = true;
+                            // Mask Win32 SC_KEYMENU menu-bar focus steal on Alt release.
+                            INPUT mask[2] = {};
+                            mask[0].type = INPUT_KEYBOARD;
+                            mask[0].ki.wVk = 0xFF;
+                            mask[1].type = INPUT_KEYBOARD;
+                            mask[1].ki.wVk = 0xFF;
+                            mask[1].ki.dwFlags = KEYEVENTF_KEYUP;
+                            SendInput(2, mask, sizeof(INPUT));
+                        }
+                        PostUi([target_session, digit_vk] {
+                            DispatchHookAltDigit(target_session, digit_vk);
+                        });
+                        return 1;
+                    }
+                }
+            }
+
             if (!g_clipboard_hotkey && !g_hotkey_off &&
                 info->vkCode == g_hotkey_vk && CurrentPolicy().enabled) {
                 const bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;

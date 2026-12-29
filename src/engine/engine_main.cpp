@@ -333,6 +333,9 @@ InputState CurrentInputState(const SessionUi& ui) {
         for (uint32_t k = '0'; k <= '9'; ++k) {
             state.claim_keys.push_back(InputClaimKey{k, 4});
         }
+        for (uint32_t k = VK_NUMPAD0; k <= VK_NUMPAD9; ++k) {
+            state.claim_keys.push_back(InputClaimKey{k, 4});
+        }
     } else {
         // Idle Chinese: start a preedit or convert a mark. Space, digits and
         // Enter would only be handed back unchanged, so they stay with the app.
@@ -764,6 +767,98 @@ std::vector<UiCommand> ChangeMode(SessionId session, bool chinese,
 void ApplyLocal(SessionId session, const KeyResult& result) {
     PushHostCommands(session, ApplyCommands(session, result.commands));
     Render(session);
+}
+
+// Win32 WM_SYSKEYDOWN (Alt+0..9) bypasses TSF ITfKeyEventSink::OnTestKeyDown
+// in standard message loops and gets hijacked by browser/editor tab-switching
+// or menu-bar SC_KEYMENU focus steal. Intercept Alt+0..9 via WH_KEYBOARD_LL
+// ONLY when an active composition or clipboard panel is currently open.
+bool CanInterceptAltDigitNow(uint32_t digit_vk, SessionId* out_session) {
+    if (digit_vk < '0' || digit_vk > '9') return false;
+    std::lock_guard<std::mutex> lock(g_state_mutex);
+    const SessionId sid = g_shown ? g_shown : g_active_session;
+    if (!sid) return false;
+    const auto it = g_ui.find(sid);
+    if (it == g_ui.end()) return false;
+    const SessionUi& ui = it->second;
+    if (!ui.url_mode && ui.clipboard_mode && ui.candidates_up) {
+        if (digit_vk >= '1' && digit_vk <= '9') {
+            if (out_session) *out_session = sid;
+            return true;
+        }
+        return false;
+    }
+    if (ui.chinese && !ui.url_mode && !ui.composition.empty()) {
+        if (out_session) *out_session = sid;
+        return true;
+    }
+    return false;
+}
+
+void DispatchHookAltDigit(SessionId session, uint32_t digit_vk) {
+    if (!session || digit_vk < '0' || digit_vk > '9') return;
+    bool in_clipboard = false;
+    bool pick = false;
+    uint32_t pick_index = 0;
+    bool noop = false;
+    int32_t selected_for_chain = -1;
+    const bool inline_digits = CoreEngine::Instance().inline_digits();
+    const bool number_selects = CoreEngine::Instance().number_selects();
+    {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        const auto it = g_ui.find(session);
+        if (it == g_ui.end()) return;
+        const SessionUi& ui = it->second;
+        in_clipboard = !ui.url_mode && ui.clipboard_mode && ui.candidates_up;
+        if (!in_clipboard) {
+            if (!ui.chinese || ui.url_mode || ui.composition.empty()) return;
+            const bool v_mode = IsVMode(ui.composition);
+            const bool v_lead = IsVLead(ui.composition);
+            const bool list_up =
+                ui.candidates_up && !ui.items.empty() && !v_mode;
+            if (list_up) {
+                selected_for_chain =
+                    static_cast<int32_t>(ui.page_start + ui.selected);
+            }
+            if (inline_digits && !v_mode && !v_lead &&
+                digit_vk >= '1' && digit_vk <= '9') {
+                if (number_selects) {
+                    const uint32_t slot = digit_vk - '1';
+                    if (list_up && slot < ui.items.size()) {
+                        pick = true;
+                        pick_index = ui.page_start + slot;
+                    } else {
+                        noop = true;
+                    }
+                } else {
+                    noop = true;
+                }
+            }
+        }
+    }
+    if (in_clipboard) {
+        std::vector<UiCommand> clip_host;
+        HandleClipboardKey(session, digit_vk, 4, std::string(), &clip_host);
+        if (!clip_host.empty()) PushHostCommands(session, clip_host);
+        PushInputState(session);
+        return;
+    }
+    if (noop) return;
+    KeyResult result;
+    if (pick) {
+        result = CoreEngine::Instance().Select(session, pick_index);
+    } else {
+        KeyEvent ev;
+        ev.keycode = digit_vk;
+        ev.modifiers = 4;  // Alt
+        ev.action = PIME_KEY_DOWN;
+        ev.text.assign(1, static_cast<char>(digit_vk));
+        result = CoreEngine::Instance().Key(
+            session, ev, std::string(), std::string(), false,
+            selected_for_chain);
+    }
+    ApplyLocal(session, result);
+    PushInputState(session);
 }
 
 struct EngineUi final : CandidateWindow::Delegate {
@@ -1394,6 +1489,12 @@ void HandleMessage(Client* client, const Message& request) {
                         event.keycode <= VK_NUMPAD9;
                     const bool is_numpad_zero =
                         plain_mods && event.keycode == VK_NUMPAD0;
+                    if (alt_only && event.keycode >= VK_NUMPAD0 &&
+                        event.keycode <= VK_NUMPAD9) {
+                        event.keycode =
+                            '0' + (event.keycode - VK_NUMPAD0);
+                        event.text.assign(1, static_cast<char>(event.keycode));
+                    }
                     const bool is_alt_digit =
                         alt_only && event.keycode >= '1' && event.keycode <= '9';
                     if (inline_digits) {
