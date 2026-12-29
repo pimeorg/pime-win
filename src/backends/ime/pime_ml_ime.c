@@ -815,7 +815,7 @@ static pime_status backend_run_v4(
         if (top_k > 192) top_k = 192;
         if (beam_width < 2) beam_width = 4;
         if (beam_width > 12) beam_width = 12;
-        ime_v4_cand_t out_c[192];
+        static ime_v4_cand_t out_c[192];
         int nc = ime_v4_decode_stream(ctx, keys ? keys : "", beam_width, top_k, temperature, out_c);
         const char *preedit = ime_v4_ctx_last_preedit(ctx);
         cw_head(&w, 5, 3);

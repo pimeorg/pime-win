@@ -173,15 +173,17 @@ void ClearCandidates(SessionUi& ui) {
     ui.page_start = 0;
     ui.has_next = false;
     ui.selected = 0;
+    ui.editing_preedit = false;
+    ui.preedit_edge_tick = 0;
 }
 
 // Cuts the visible page out of the chain's full batch. A row holds as many
 // candidates as fit in its length budget; the chain's page-size setting is
 // the reference count of two-character words (nine by default), so the count
 // itself is never fixed. Every shown candidate must carry a selection key, so
-// the row never exceeds the page-size setting (the key ceiling), and however
-// long the candidates are it still shows at least four. v-mode digits are
-// expression characters, so its slots are lettered a-i instead of 1-9.
+// the row never exceeds the page-size setting (the key ceiling). When a single
+// long-sentence candidate already fills the row budget (>= 32 display cells),
+// stop instead of cramming 3 giant sentences onto one horizontal strip.
 void SlicePage(SessionUi& ui) {
     ui.items.clear();
     ui.page_start = 0;
@@ -204,7 +206,8 @@ void SlicePage(SessionUi& ui) {
         while (start + count < total && count < cap) {
             const uint32_t width =
                 DisplayCells(ui.all_items[start + count].text);
-            if (!ui.vertical && count >= min_cands &&
+            const uint32_t eff_min = (cells >= 32u) ? 1u : min_cands;
+            if (!ui.vertical && count >= eff_min &&
                 cells + width > row_cells) {
                 break;
             }
@@ -322,12 +325,12 @@ InputState CurrentInputState(const SessionUi& ui) {
                       kKeyClassEnter | kKeyClassEscape | kKeyClassBackspace |
                       kKeyClassDelete | kKeyClassArrow | kKeyClassPaging |
                       kKeyClassHomeEnd | kKeyClassTab | kKeyClassPrintable;
-        // Ctrl+Left/Right and Shift+Tab jump across Pinyin syllables; Alt+1..9
-        // directly pick candidate slots even when top-row 0..9 mix inline digits.
+        // Ctrl+Left/Right and Shift+Tab jump across Pinyin syllables; Alt+0..9
+        // mix inline digits (or select slots when inline_digits=true).
         state.claim_keys.push_back(InputClaimKey{VK_LEFT, 2});
         state.claim_keys.push_back(InputClaimKey{VK_RIGHT, 2});
         state.claim_keys.push_back(InputClaimKey{VK_TAB, 1});
-        for (uint32_t k = '1'; k <= '9'; ++k) {
+        for (uint32_t k = '0'; k <= '9'; ++k) {
             state.claim_keys.push_back(InputClaimKey{k, 4});
         }
     } else {
@@ -469,9 +472,19 @@ std::vector<UiCommand> ApplyCommands(SessionId session, const std::vector<UiComm
             }
         }
         if (composition_changed) {
-            if (composition != ui.composition) ui.page = 0;
+            const bool text_changed = (composition != ui.composition);
+            if (text_changed) ui.page = 0;
             ui.composition = std::move(composition);
             ui.composition_cursor = composition_cursor;
+            if (ui.composition.empty()) {
+                ui.editing_preedit = false;
+                ui.preedit_edge_tick = 0;
+            } else if (ui.composition_cursor < ui.composition.size()) {
+                ui.editing_preedit = true;
+            } else if (text_changed) {
+                ui.editing_preedit = false;
+                ui.preedit_edge_tick = 0;
+            }
         }
         if (strip_set) {
             ui.url_mode = !strip_text.empty();
@@ -567,6 +580,8 @@ void HideStrip(SessionId session) {
             it->second.clipboard_first = 0;
             it->second.composition.clear();
             it->second.composition_cursor = 0;
+            it->second.editing_preedit = false;
+            it->second.preedit_edge_tick = 0;
             it->second.url_mode = false;
             it->second.url_text.clear();
         }
@@ -656,7 +671,8 @@ void Render(SessionId session, bool badge) {
     }
     g_window.ShowCandidates(ui.items, static_cast<int>(ui.page), ui.page > 0,
                             ui.has_next, caret, selected, wide_preedit,
-                            wide_cursor);
+                            wide_cursor,
+                            !ui.composition.empty() && ui.editing_preedit);
     g_shown = session;
 }
 
@@ -1370,25 +1386,29 @@ void HandleMessage(Client* client, const Message& request) {
                             ui.page_start + ui.selected);
                     }
                     int digit = 0;
+                    bool check_right_edge_after_key = false;
                     const bool plain_mods = (event.modifiers & (1 | 2 | 4 | 8)) == 0;
                     const bool alt_only = event.modifiers == 4;
                     const bool is_numpad_digit =
                         plain_mods && event.keycode >= VK_NUMPAD1 &&
                         event.keycode <= VK_NUMPAD9;
+                    const bool is_numpad_zero =
+                        plain_mods && event.keycode == VK_NUMPAD0;
                     const bool is_alt_digit =
                         alt_only && event.keycode >= '1' && event.keycode <= '9';
-                    if (is_numpad_digit) {
-                        digit = static_cast<int>(event.keycode - VK_NUMPAD1) + 1;
-                    } else if (is_alt_digit) {
-                        digit = static_cast<int>(event.keycode - '1') + 1;
-                    } else if (!inline_digits && plain_mods &&
-                               event.text.size() == 1 && event.text[0] >= '1' &&
-                               event.text[0] <= '9') {
-                        digit = event.text[0] - '0';
+                    if (inline_digits) {
+                        if (is_numpad_digit) {
+                            digit = static_cast<int>(event.keycode - VK_NUMPAD1) + 1;
+                        } else if (is_alt_digit) {
+                            digit = static_cast<int>(event.keycode - '1') + 1;
+                        }
+                    } else {
+                        if (plain_mods && !is_numpad_digit && !is_numpad_zero &&
+                            event.text.size() == 1 && event.text[0] >= '1' &&
+                            event.text[0] <= '9') {
+                            digit = event.text[0] - '0';
+                        }
                     }
-                    const bool is_zero =
-                        event.keycode == VK_NUMPAD0 ||
-                        (!inline_digits && plain_mods && event.text == "0");
 
                     // Shift tap: the shell reports only the mechanical fact
                     // that another key was pressed while Shift was held; the
@@ -1426,19 +1446,9 @@ void HandleMessage(Client* client, const Message& request) {
 
                     if (!handled_locally) {
                         const bool ctrl = (event.modifiers & 2) != 0;
+                        const bool alt = (event.modifiers & 4) != 0;
                         const bool shifted = (event.modifiers & 1) != 0;
-                        const bool candidate_priority =
-                            g_settings.arrow_mode == 0;
-                        const uint32_t step_prev =
-                            (candidate_priority && !ui.vertical) ? VK_LEFT
-                                                                 : VK_UP;
-                        const uint32_t step_next =
-                            (candidate_priority && !ui.vertical) ? VK_RIGHT
-                                                                 : VK_DOWN;
-                        const uint32_t page_prev =
-                            ui.vertical ? VK_LEFT : VK_UP;
-                        const uint32_t page_next =
-                            ui.vertical ? VK_RIGHT : VK_DOWN;
+                        const bool two_row_mode = g_settings.arrow_mode == 0;
                         const bool digit_before_cursor =
                             composing && ui.composition_cursor > 0 &&
                             ui.composition_cursor <= ui.composition.size() &&
@@ -1456,62 +1466,189 @@ void HandleMessage(Client* client, const Message& request) {
                             (event.keycode == VK_OEM_PLUS ||
                              event.keycode == VK_ADD ||
                              event.text == "=");
-                        const bool is_page_prev =
+                        const bool is_explicit_page_prev =
                             (!shifted && event.keycode == VK_PRIOR) ||
-                            (candidate_priority && event.keycode == page_prev) ||
                             is_minus_page;
-                        const bool is_page_next =
+                        const bool is_explicit_page_next =
                             (!shifted && event.keycode == VK_NEXT) ||
-                            (candidate_priority && event.keycode == page_next) ||
                             is_equal_page;
 
-                        if (composing && ctrl &&
-                            (event.keycode == VK_LEFT ||
-                             event.keycode == VK_RIGHT)) {
-                            // Ctrl+Left/Right jump across Pinyin syllables in
-                            // both arrow modes (preserved for pime-keymap-default).
+                        if (composing && !v_mode && !v_lead && !ui.url_mode &&
+                            !alt &&
+                            ((ctrl && (event.keycode == VK_LEFT ||
+                                       event.keycode == VK_RIGHT)) ||
+                             (!ctrl && (event.keycode == VK_TAB ||
+                                        event.keycode == VK_HOME ||
+                                        event.keycode == VK_END)))) {
+                            // Syllable & boundary jumps always enter preedit caret focus.
+                            ui.editing_preedit = true;
+                            ui.preedit_edge_tick =
+                                (event.keycode == VK_END) ? GetTickCount64() : 0;
                             ui.page = 0;
-                        } else if (list_up && !ctrl &&
-                                   (event.keycode == step_prev ||
-                                    event.keycode == step_next)) {
-                            const bool forward = event.keycode == step_next;
-                            if (forward && ui.selected + 1 < ui.items.size()) {
-                                ++ui.selected;
-                                handled_locally = true;
-                            } else if (!forward && ui.selected > 0) {
-                                --ui.selected;
-                                handled_locally = true;
-                            } else if (!forward) {
-                                if (ui.page > 0) {
-                                    page_step = -1;
-                                    --ui.page;
-                                    page_last = true;
-                                } else {
-                                    handled_locally = true;  // first slot, first page
-                                }
-                            } else if (!ui.has_next &&
-                                       ui.all_items.size() < 64) {
-                                handled_locally = true;  // last slot, last page
-                            } else {
-                                page_step = 1;
-                                ++ui.page;
-                                roll_edge = true;
-                            }
-                        } else if (list_up && !ctrl &&
-                                   (is_page_prev || is_page_next)) {
-                            if (is_page_prev) {
+                            ui.selected = 0;
+                        } else if (list_up && !ctrl && !alt &&
+                                   (is_explicit_page_prev ||
+                                    is_explicit_page_next)) {
+                            if (is_explicit_page_prev) {
                                 if (ui.page == 0) {
-                                    handled_locally = true;  // already on first page
+                                    handled_locally = true;
                                 } else {
                                     page_step = -1;
                                     --ui.page;
                                 }
                             } else if (!ui.has_next &&
                                        ui.all_items.size() < 64) {
-                                handled_locally = true;  // already on last page
+                                handled_locally = true;
                             } else {
                                 page_step = 1;
                                 ++ui.page;
+                            }
+                        } else if (two_row_mode && ui.editing_preedit &&
+                                   composing && !v_mode && !v_lead &&
+                                   !ui.url_mode && !ctrl && !alt &&
+                                   (event.keycode == VK_LEFT ||
+                                    event.keycode == VK_RIGHT ||
+                                    event.keycode == VK_UP ||
+                                    event.keycode == VK_DOWN)) {
+                            // Row 1 (Preedit Caret Mode): Left/Right move Pinyin caret;
+                            // right edge has a 220ms anti-overshoot stop before dropping
+                            // back to Candidate Row; Down returns directly to Candidate Row.
+                            if (event.keycode == VK_LEFT) {
+                                ui.page = 0;
+                                ui.selected = 0;
+                                ui.preedit_edge_tick = 0;
+                            } else if (event.keycode == VK_RIGHT) {
+                                if (ui.composition_cursor <
+                                    ui.composition.size()) {
+                                    ui.page = 0;
+                                    ui.selected = 0;
+                                    check_right_edge_after_key = true;
+                                } else {
+                                    const uint64_t now_t = GetTickCount64();
+                                    if (ui.preedit_edge_tick != 0 &&
+                                        (now_t - ui.preedit_edge_tick) < 220) {
+                                        handled_locally = true;
+                                    } else {
+                                        ui.editing_preedit = false;
+                                        ui.preedit_edge_tick = 0;
+                                        handled_locally = true;
+                                    }
+                                }
+                            } else if (event.keycode == VK_DOWN) {
+                                ui.editing_preedit = false;
+                                ui.preedit_edge_tick = 0;
+                                handled_locally = true;
+                            } else {
+                                // VK_UP while already in Preedit Row
+                                handled_locally = true;
+                            }
+                        } else if (list_up && !ctrl && !alt &&
+                                   (event.keycode == VK_LEFT ||
+                                    event.keycode == VK_RIGHT ||
+                                    event.keycode == VK_UP ||
+                                    event.keycode == VK_DOWN)) {
+                            if (two_row_mode) {
+                                const uint32_t step_prev =
+                                    ui.vertical ? VK_UP : VK_LEFT;
+                                const uint32_t step_next =
+                                    ui.vertical ? VK_DOWN : VK_RIGHT;
+                                const uint32_t pg_prev =
+                                    ui.vertical ? VK_LEFT : VK_UP;
+                                const uint32_t pg_next =
+                                    ui.vertical ? VK_RIGHT : VK_DOWN;
+                                if (event.keycode == step_prev ||
+                                    event.keycode == step_next) {
+                                    const bool forward =
+                                        event.keycode == step_next;
+                                    if (forward &&
+                                        ui.selected + 1 < ui.items.size()) {
+                                        ++ui.selected;
+                                        handled_locally = true;
+                                    } else if (!forward && ui.selected > 0) {
+                                        --ui.selected;
+                                        handled_locally = true;
+                                    } else if (!forward) {
+                                        if (ui.page > 0) {
+                                            page_step = -1;
+                                            --ui.page;
+                                            page_last = true;
+                                        } else {
+                                            // At Slot #1 on Page 1: seamlessly step up
+                                            // into Preedit Caret Mode!
+                                            ui.editing_preedit = true;
+                                            ui.preedit_edge_tick = 0;
+                                            if (ui.vertical) {
+                                                handled_locally = true;
+                                            }
+                                            // Horizontal VK_LEFT falls through to move
+                                            // the Pinyin caret left immediately!
+                                        }
+                                    } else if (!ui.has_next &&
+                                               ui.all_items.size() < 64) {
+                                        handled_locally = true;
+                                    } else {
+                                        page_step = 1;
+                                        ++ui.page;
+                                        roll_edge = true;
+                                    }
+                                } else if (event.keycode == pg_prev) {
+                                    if (ui.page > 0) {
+                                        page_step = -1;
+                                        --ui.page;
+                                    } else {
+                                        // At Page 1: Up (horizontal) or Left (vertical)
+                                        // seamlessly enters Preedit Caret Mode!
+                                        ui.editing_preedit = true;
+                                        ui.preedit_edge_tick = 0;
+                                        if (!ui.vertical) {
+                                            handled_locally = true;
+                                        }
+                                    }
+                                } else if (event.keycode == pg_next) {
+                                    if (!ui.has_next &&
+                                        ui.all_items.size() < 64) {
+                                        handled_locally = true;
+                                    } else {
+                                        page_step = 1;
+                                        ++ui.page;
+                                    }
+                                }
+                            } else {
+                                // arrow_mode == 1 (Edit-First): Up/Down step candidate
+                                // slots, Left/Right always move Pinyin caret directly.
+                                if (event.keycode == VK_UP ||
+                                    event.keycode == VK_DOWN) {
+                                    ui.editing_preedit = false;
+                                    const bool forward =
+                                        event.keycode == VK_DOWN;
+                                    if (forward &&
+                                        ui.selected + 1 < ui.items.size()) {
+                                        ++ui.selected;
+                                        handled_locally = true;
+                                    } else if (!forward && ui.selected > 0) {
+                                        --ui.selected;
+                                        handled_locally = true;
+                                    } else if (!forward) {
+                                        if (ui.page > 0) {
+                                            page_step = -1;
+                                            --ui.page;
+                                            page_last = true;
+                                        } else {
+                                            handled_locally = true;
+                                        }
+                                    } else if (!ui.has_next &&
+                                               ui.all_items.size() < 64) {
+                                        handled_locally = true;
+                                    } else {
+                                        page_step = 1;
+                                        ++ui.page;
+                                        roll_edge = true;
+                                    }
+                                } else {
+                                    ui.editing_preedit = true;
+                                    ui.page = 0;
+                                    ui.selected = 0;
+                                }
                             }
                         } else if (event.keycode == VK_RETURN && list_up &&
                                    enter_action == 1) {
@@ -1531,9 +1668,6 @@ void HandleMessage(Client* client, const Message& request) {
                             } else {
                                 handled_locally = true;  // no such slot on this page
                             }
-                        } else if (composing && !v_mode && !v_lead &&
-                                   !ui.url_mode && is_zero && number_selects) {
-                            handled_locally = true;  // swallow stray '0' while composing
                         } else if (v_mode && ui.candidates_up &&
                                    !ui.items.empty() && event.text.size() == 1 &&
                                    event.text[0] >= 'a' && event.text[0] <= 'i') {
@@ -1548,18 +1682,21 @@ void HandleMessage(Client* client, const Message& request) {
                                 handled_locally = true;  // no such slot
                             }
                         } else if (composing && !v_mode && !v_lead && !ctrl &&
+                                   !alt &&
                                    (event.keycode == VK_LEFT ||
-                                    event.keycode == VK_RIGHT ||
-                                    event.keycode == VK_HOME ||
-                                    event.keycode == VK_END ||
-                                    event.keycode == VK_TAB)) {
+                                    event.keycode == VK_RIGHT)) {
+                            ui.editing_preedit = true;
                             ui.page = 0;
+                            ui.selected = 0;
                         }
                     }
                     // Keys go to the chain as-is; plugins decide what they
                     // mean, and the core replays a Space first when a plugin
                     // asks to commit a preedit (precommit).
                     literal = false;
+                    if (check_right_edge_after_key) {
+                        ui.preedit_edge_tick = 1;  // armed; stamped after ApplyCommands
+                    }
                 }
             }
             // Engine-owned modes answer before the chain.
@@ -1590,22 +1727,28 @@ void HandleMessage(Client* client, const Message& request) {
                              request.session, event, before, after, literal,
                              selected_for_chain);
             const std::vector<UiCommand> host = ApplyCommands(request.session, result.commands);
-            if (page_step != 0) {
+            {
                 std::lock_guard<std::mutex> lock(g_state_mutex);
                 const auto it = g_ui.find(request.session);
-                if (it != g_ui.end() && it->second.candidates_up &&
-                    !it->second.items.empty()) {
+                if (it != g_ui.end()) {
                     SessionUi& ui = it->second;
-                    // Rolling back lands on the previous page's tail. If a
-                    // forward roll found no next page, stay on the last slot;
-                    // if an explicit page-down hit the tail, preserve highlight.
-                    if (page_last || (roll_edge && ui.page_start == old_start)) {
-                        ui.selected = static_cast<uint32_t>(ui.items.size() - 1);
-                    } else if (page_step > 0 && !roll_edge &&
-                               ui.page_start == old_start) {
-                        ui.selected = std::min<uint32_t>(
-                            prev_selected,
-                            static_cast<uint32_t>(ui.items.size() - 1));
+                    if (ui.preedit_edge_tick == 1) {
+                        ui.preedit_edge_tick =
+                            (ui.composition_cursor >= ui.composition.size())
+                                ? GetTickCount64()
+                                : 0;
+                    }
+                    if (page_step != 0 && ui.candidates_up && !ui.items.empty()) {
+                        if (page_last ||
+                            (roll_edge && ui.page_start == old_start)) {
+                            ui.selected =
+                                static_cast<uint32_t>(ui.items.size() - 1);
+                        } else if (page_step > 0 && !roll_edge &&
+                                   ui.page_start == old_start) {
+                            ui.selected = std::min<uint32_t>(
+                                prev_selected,
+                                static_cast<uint32_t>(ui.items.size() - 1));
+                        }
                     }
                 }
             }

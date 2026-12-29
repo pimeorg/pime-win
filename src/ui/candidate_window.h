@@ -104,7 +104,8 @@ public:
                         bool has_prev, bool has_next, const RECT& caret,
                         int selected = -1,
                         const std::wstring& preedit = std::wstring(),
-                        uint32_t preedit_cursor = 0);
+                        uint32_t preedit_cursor = 0,
+                        bool editing_preedit = false);
     void ShowUrl(const std::wstring& text, const RECT& caret);
     void ShowModeBadge(bool chinese, const RECT& caret);
 
@@ -229,8 +230,10 @@ private:
     std::wstring url_text_;
     std::wstring preedit_;
     uint32_t preedit_cursor_ = 0;
+    bool editing_preedit_ = false;
     float preedit_height_ = 0.0f;
     float preedit_caret_x_ = -1.0f;
+    float preedit_scroll_x_ = 0.0f;
     std::wstring query_;
     uint32_t filter_ = 0;
     int tab_counts_[6] = {-1, -1, -1, -1, -1, -1};

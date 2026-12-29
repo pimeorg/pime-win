@@ -1215,21 +1215,19 @@ void TestCoreEngineEndToEnd() {
                 KeyResult vr = TypeAsciiWithCtx(engine, ux_sess, "vip", "", "");
                 const auto vcs = FindCandidates(vr);
                 CHECK(!vcs.empty() && (vcs[0].text == "VIP" || vcs[0].text == "vip"));
-                // With inline_digits enabled on Pinyin, top-row '1' mixes inline ("vip1"),
-                // while Alt+1 / Numpad 1 selects candidate #1 immediately!
+                // Default !inline_digits: top-row '1' selects candidate #1 immediately,
+                // while Numpad 1 and Alt+1 mix '1' inline ("vip1") without committing!
                 KeyResult vdig = TypeAscii(engine, ux_sess, "1");
-                CHECK(FindCommit(vdig).empty() && FindComposition(vdig) == "vip1");
-                PressVKey(engine, ux_sess, VK_ESCAPE);
+                CHECK(!vcs.empty() && FindCommit(vdig) == vcs[0].text);
 
-                KeyResult vr2 = TypeAsciiWithCtx(engine, ux_sess, "vip", "", "");
-                const auto vcs2 = FindCandidates(vr2);
+                TypeAsciiWithCtx(engine, ux_sess, "vip", "", "");
                 KeyEvent alt1{};
                 alt1.keycode = '1';
                 alt1.modifiers = 4;  // Alt+1
                 alt1.action = PIME_KEY_DOWN;
                 KeyResult valt = engine.Key(ux_sess, alt1);
-                CHECK(!vcs2.empty() && FindCommit(valt) == vcs2[0].text);
-
+                CHECK(FindCommit(valt).empty() && FindComposition(valt) == "vip1");
+                PressVKey(engine, ux_sess, VK_ESCAPE);
                 KeyResult vuer = TypeAsciiWithCtx(engine, ux_sess, "vue", "", "");
                 CHECK(!FindCandidates(vuer).empty());
                 CHECK(FindComposition(vuer) == "vue");
@@ -1338,22 +1336,26 @@ void TestCoreEngineEndToEnd() {
             engine.OpenSession(nullptr, L"Notepad.exe", PIME_FIELD_TEXT, 0);
         CHECK(bug_sess != 0);
         {
-            // (1) Top-row '0'..'9' mix inline while composing without auto-committing,
-            //     and Numpad 1..9 / Alt+1..9 select candidates and clear parse buffer.
+            // (1) Default !inline_digits: top-row '1'..'9' select candidates 1..9,
+            //     while top-row '0', Numpad 0..9, and Alt+0..9 mix inline digits
+            //     without auto-committing, and committing clears parse buffer.
             KeyResult z1 = TypeAscii(engine, bug_sess, "nihao");
             CHECK(FindComposition(z1) == "ni'hao");
             KeyResult z0 = TypeAscii(engine, bug_sess, "0");
             CHECK(FindCommit(z0).empty());
             const auto z0cs = FindCandidates(z0);
             CHECK(!z0cs.empty() && z0cs[0].text == "\xE4\xBD\xA0\xE5\xA5\xBD" "0");
-            KeyEvent np1{};
-            np1.keycode = VK_NUMPAD1;
-            np1.action = PIME_KEY_DOWN;
-            KeyResult znp = engine.Key(bug_sess, np1);
-            CHECK(FindCommit(znp) == "\xE4\xBD\xA0\xE5\xA5\xBD" "0");
+            KeyResult zpick = TypeAscii(engine, bug_sess, "1");
+            CHECK(FindCommit(zpick) == "\xE4\xBD\xA0\xE5\xA5\xBD" "0");
             // Parse buffer must already be clean without external Reset()
             KeyResult znext = TypeAscii(engine, bug_sess, "hao");
             CHECK(FindComposition(znext) == "hao");
+            KeyEvent np2{};
+            np2.keycode = VK_NUMPAD2;
+            np2.action = PIME_KEY_DOWN;
+            np2.text = "2";
+            KeyResult znp2 = engine.Key(bug_sess, np2);
+            CHECK(FindCommit(znp2).empty() && FindComposition(znp2) == "hao2");
             PressVKey(engine, bug_sess, VK_ESCAPE);
 
             // (2) Highlighted / paged candidate Space commit (PIME_KEY_SELECTED_FLAGS)
@@ -1644,8 +1646,29 @@ void TestCoreEngineEndToEnd() {
                 engine.OpenSession(nullptr, L"Notepad.exe", PIME_FIELD_TEXT, 0);
             CHECK(v45_sess != 0);
 
+            auto type_mixed = [&](const char* keys) -> KeyResult {
+                KeyResult last;
+                for (const char* p = keys; *p; ++p) {
+                    KeyEvent ev{};
+                    ev.action = PIME_KEY_DOWN;
+                    if (*p >= '1' && *p <= '9') {
+                        // Numpad 1..9 mixes inline digits while top-row 1..9 selects candidates!
+                        ev.keycode = VK_NUMPAD1 + static_cast<uint32_t>(*p - '1');
+                        ev.text.assign(1, *p);
+                    } else if (*p == '0') {
+                        ev.keycode = '0';
+                        ev.text = "0";
+                    } else {
+                        ev.keycode = static_cast<uint32_t>(static_cast<unsigned char>(*p));
+                        ev.text.assign(1, *p);
+                    }
+                    last = engine.Key(v45_sess, ev, "", "");
+                }
+                return last;
+            };
+
             auto check_in_top3 = [&](const char* keys, const char* expected) {
-                KeyResult kr = TypeAsciiWithCtx(engine, v45_sess, keys, "", "");
+                KeyResult kr = type_mixed(keys);
                 const auto cs = FindCandidates(kr);
                 bool hit = false;
                 for (size_t i = 0; i < cs.size() && i < 3; ++i) {
@@ -1662,9 +1685,24 @@ void TestCoreEngineEndToEnd() {
                 PressVKey(engine, v45_sess, VK_ESCAPE);
             };
 
-            // (A) Direct inline digit mixing + smart half/full-width punctuation in composition
+            // (A) Direct inline digit mixing (Numpad 0..9, Alt+0..9, top-row '0') + smart punctuation
             check_in_top3("jintian3diankaihui",
                           "\xE4\xBB\x8A\xE5\xA4\xA9" "3" "\xE7\x82\xB9\xE5\xBC\x80\xE4\xBC\x9A"); // 今天3点开会
+            {
+                // Verify Alt+3 also mixes '3' inline without committing, and top-row '1' then commits #1!
+                TypeAscii(engine, v45_sess, "jintian");
+                KeyEvent alt3{};
+                alt3.keycode = '3';
+                alt3.modifiers = 4;  // Alt+3
+                alt3.action = PIME_KEY_DOWN;
+                KeyResult ar = engine.Key(v45_sess, alt3);
+                CHECK(ar.handled && FindCommit(ar).empty());
+                KeyResult dr = TypeAscii(engine, v45_sess, "dian");
+                const auto dcs = FindCandidates(dr);
+                CHECK(!dcs.empty() && dcs[0].text == "\xE4\xBB\x8A\xE5\xA4\xA9" "3" "\xE7\x82\xB9");
+                KeyResult pick1 = TypeAscii(engine, v45_sess, "1");
+                CHECK(FindCommit(pick1) == "\xE4\xBB\x8A\xE5\xA4\xA9" "3" "\xE7\x82\xB9");
+            }
             check_in_top3("yuanzhoulvshi3.14",
                           "\xE5\x9C\x86\xE5\x91\xA8\xE7\x8E\x87\xE6\x98\xAF" "3.14"); // 圆周率是3.14 (half-width decimal!)
             check_in_top3("jintian2026-12-29",
@@ -1675,11 +1713,8 @@ void TestCoreEngineEndToEnd() {
                           "\xE6\x88\x91\xE7\x94\xA8" "iPhone" "\xEF\xBC\x8C\xE6\x89\x93\xE5\xBC\x80" "PPT" "\xE3\x80\x82"); // 我用iPhone，打开PPT。
             check_in_top3("shuang11", "\xE5\x8F\x8C" "11"); // 双11
 
-            // (B) Free & convenient preedit cursor movement: Ctrl+Left syllable jump,
-            //     Tab / Shift+Tab syllable cycle, Home / End without paging hijack!
+            // (B) Preedit cursor movement + Mid-preedit cursor-focused candidate surfacing & commit_text!
             {
-                // Type "shjie" (missing 'i' in "shi"), press Ctrl+Left once to jump back 1 syllable
-                // ("sh'jie" -> cursor lands right before "jie" or at start), or Home + Right + Right -> insert 'i'!
                 TypeAscii(engine, v45_sess, "nihao");
                 KeyEvent ctrl_left{};
                 ctrl_left.keycode = VK_LEFT;
@@ -1691,19 +1726,39 @@ void TestCoreEngineEndToEnd() {
                 KeyResult ins_men = TypeAscii(engine, v45_sess, "men");
                 const auto mcs = FindCandidates(ins_men);
                 CHECK(!mcs.empty() && mcs[0].text == "\xE4\xBD\xA0\xE4\xBB\xAC\xE5\xA5\xBD"); // 你们好
-                // End jumps back to tail without paging candidates!
                 KeyResult end_r = PressVKey(engine, v45_sess, VK_END);
                 CHECK(end_r.handled);
                 KeyResult tail_a = TypeAscii(engine, v45_sess, "a");
                 const auto acs = FindCandidates(tail_a);
                 CHECK(!acs.empty() &&
                       acs[0].text.find("\xE4\xBD\xA0\xE4\xBB\xAC\xE5\xA5\xBD") == 0);
-                // Tab at end wraps back to cursor 0, Shift+Tab / Tab navigate syllables cleanly
                 KeyResult tab_wrap = PressVKey(engine, v45_sess, VK_TAB);
                 CHECK(tab_wrap.handled);
                 KeyResult tab_next = PressVKey(engine, v45_sess, VK_TAB);
                 CHECK(tab_next.handled);
                 PressVKey(engine, v45_sess, VK_ESCAPE);
+
+                // Mid-preedit cursor focus: "woxiang" -> press Left once into "xiang" ->
+                // Slot #1 stays "我想", Slots #2.. contain "向" -> selecting "向" commits "我向"!
+                TypeAscii(engine, v45_sess, "woxiang");
+                KeyResult mv_l = PressVKey(engine, v45_sess, VK_LEFT);
+                const auto cur_cs = FindCandidates(mv_l);
+                CHECK(cur_cs.size() >= 3 && cur_cs[0].text == "\xE6\x88\x91\xE6\x83\xB3"); // 我想
+                int xiang_slot = -1;
+                for (size_t i = 1; i < cur_cs.size() && i < 9; ++i) {
+                    if (cur_cs[i].text == "\xE5\x90\x91") {  // 向
+                        xiang_slot = static_cast<int>(i);
+                        break;
+                    }
+                }
+                CHECK(xiang_slot >= 1);
+                if (xiang_slot >= 1) {
+                    const char dig_str[2] = {static_cast<char>('1' + xiang_slot), '\0'};
+                    KeyResult pick_xiang = TypeAscii(engine, v45_sess, dig_str);
+                    CHECK(FindCommit(pick_xiang) == "\xE6\x88\x91\xE5\x90\x91"); // 我向!
+                } else {
+                    PressVKey(engine, v45_sess, VK_ESCAPE);
+                }
             }
 
             // (C) Deep mixed-pinyin semantic understanding (Quanpin + mid-sentence Jianpin + zhiyi_ime/doubaoime units)
@@ -1719,6 +1774,97 @@ void TestCoreEngineEndToEnd() {
             check_in_top3("jiaose", "\xE8\xA7\x92\xE8\x89\xB2"); // 角色
             check_in_top3("yongdockerbushu",
                           "\xE7\x94\xA8" "Docker" "\xE9\x83\xA8\xE7\xBD\xB2"); // 用Docker部署
+
+            // (D) ~295-byte Multi-Clause & ~240-byte Unpunctuated Long-Paragraph Stress Test:
+            //     Zero UTF-8 truncation mojibake (U+FFFD / \xEF\xBF\xBD) + < 35 ms/key average latency!
+            {
+                auto verify_valid_utf8 = [](const std::string& s) -> bool {
+                    if (s.find("\xEF\xBF\xBD") != std::string::npos) return false;
+                    const std::wstring ws = ToWide(s);
+                    if (ws.find(static_cast<wchar_t>(0xFFFD)) != std::wstring::npos) return false;
+                    return ToUtf8(ws) == s;
+                };
+
+                const char* kLongPunctuated =
+                    "guangbiaodeyidongyuhouxuancideyidongdeluojibingmeiyouzuohao,"
+                    "daozhiliangzheyongqilaibingbuhaoyong,"
+                    "haiyouyouyuzhichileshuzishangping,"
+                    "daozhiyuanlaijiyushuzidehouxuanciwufabeixuan."
+                    "qici,yigeyanzhongdebugshiruguojuzitaichangle,"
+                    "huimingxianbiankazhidaochuxianluanma,"
+                    "jiuxiangwofanidetishicinayang,zhemezhang";
+                LARGE_INTEGER qpf{}, t0{}, t1{};
+                QueryPerformanceFrequency(&qpf);
+                QueryPerformanceCounter(&t0);
+                KeyResult last_lr;
+                int n_keys = 0;
+                bool all_utf8_ok = true;
+                for (const char* p = kLongPunctuated; *p; ++p) {
+                    KeyEvent ev{};
+                    ev.keycode = static_cast<uint32_t>(static_cast<unsigned char>(*p));
+                    ev.action = PIME_KEY_DOWN;
+                    ev.text.assign(1, *p);
+                    last_lr = engine.Key(v45_sess, ev, "", "");
+                    ++n_keys;
+                    if (!last_lr.handled) all_utf8_ok = false;
+                    const std::string comp = FindComposition(last_lr);
+                    if (!verify_valid_utf8(comp)) all_utf8_ok = false;
+                    const auto lcs = FindCandidates(last_lr);
+                    for (size_t ci = 0; ci < lcs.size() && ci < 8; ++ci) {
+                        if (!verify_valid_utf8(lcs[ci].text)) all_utf8_ok = false;
+                    }
+                }
+                QueryPerformanceCounter(&t1);
+                const double ms_total =
+                    static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 /
+                    static_cast<double>(qpf.QuadPart);
+                const double ms_per_key = ms_total / static_cast<double>(n_keys);
+                const auto fin_cs = FindCandidates(last_lr);
+                std::printf("  [long_punct %d keys] avg=%.2f ms/key, top1_bytes=%zu\n",
+                            n_keys, ms_per_key, fin_cs.empty() ? 0 : fin_cs[0].text.size());
+                CHECK(all_utf8_ok);
+                CHECK(!fin_cs.empty() && fin_cs[0].text.size() >= 220);
+                CHECK(ms_per_key < 35.0);
+                KeyResult long_commit = PressVKey(engine, v45_sess, VK_SPACE);
+                const std::string committed_para = FindCommit(long_commit);
+                CHECK(committed_para.size() >= 220 && verify_valid_utf8(committed_para));
+
+                // Unpunctuated 240-byte continuous Pinyin stream (C-level 24B rolling-window cache)
+                const char* kLongUnpunct =
+                    "womenjintianzaoshangyiqiqucanjiayigefeichangzhongyaodejishupingshenhuiyi"
+                    "taolunshurufazaiyidongguangbiaohexuanzezhongwenhouxuancishidejiaohutiyan"
+                    "yijiruhechedijiejuechaochangjuzishurushichuxiandekadunheluanmawenti"
+                    "rangzhenggeshuruguochenggengjiasihuashunchang";
+                QueryPerformanceCounter(&t0);
+                int n_ukeys = 0;
+                bool unpunct_utf8_ok = true;
+                for (const char* p = kLongUnpunct; *p; ++p) {
+                    KeyEvent ev{};
+                    ev.keycode = static_cast<uint32_t>(static_cast<unsigned char>(*p));
+                    ev.action = PIME_KEY_DOWN;
+                    ev.text.assign(1, *p);
+                    last_lr = engine.Key(v45_sess, ev, "", "");
+                    ++n_ukeys;
+                    if (!last_lr.handled) unpunct_utf8_ok = false;
+                    if (!verify_valid_utf8(FindComposition(last_lr))) unpunct_utf8_ok = false;
+                    const auto lcs = FindCandidates(last_lr);
+                    for (size_t ci = 0; ci < lcs.size() && ci < 5; ++ci) {
+                        if (!verify_valid_utf8(lcs[ci].text)) unpunct_utf8_ok = false;
+                    }
+                }
+                QueryPerformanceCounter(&t1);
+                const double ums_per_key =
+                    (static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 /
+                     static_cast<double>(qpf.QuadPart)) /
+                    static_cast<double>(n_ukeys);
+                const auto ufin_cs = FindCandidates(last_lr);
+                std::printf("  [long_unpunct %d keys] avg=%.2f ms/key, top1_bytes=%zu\n",
+                            n_ukeys, ums_per_key, ufin_cs.empty() ? 0 : ufin_cs[0].text.size());
+                CHECK(unpunct_utf8_ok);
+                CHECK(!ufin_cs.empty() && ufin_cs[0].text.size() >= 180);
+                CHECK(ums_per_key < 35.0);
+                PressVKey(engine, v45_sess, VK_ESCAPE);
+            }
 
             engine.CloseSession(v45_sess);
         }

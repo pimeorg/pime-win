@@ -49,6 +49,8 @@ struct SessionUi {
     int clipboard_first = 0;
     int clipboard_tab_counts[6] = {-1, -1, -1, -1, -1, -1};
     uint32_t selected = 0;
+    bool editing_preedit = false;
+    uint64_t preedit_edge_tick = 0;
     std::string composition;
     uint32_t composition_cursor = 0;
     std::vector<CandidateItem> all_items;

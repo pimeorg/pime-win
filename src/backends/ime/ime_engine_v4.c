@@ -425,7 +425,18 @@ struct ime_v4_ctx {
     float *tmp_logits;
     float *cur_beam_lg; /* Active parent beam unpacked FP32 logits (56 KB, L1/L2 hot) */
     int has_logits;
-    char last_preedit[256];
+    char last_preedit[1024];
+    uint16_t caller_history[512];
+    int caller_len;
+    uint64_t caller_hash;
+    char caller_left_tail[128];
+    uint8_t win_shifted;
+    uint8_t win_valid;
+    int win_cut_raw;
+    uint64_t win_caller_hash;
+    char win_keys[600];
+    char win_text[768];
+    char win_preedit[1024];
 };
 
 /* =========================================================================
@@ -2870,6 +2881,12 @@ IME_V4_API void ime_v4_ctx_reset(ime_v4_ctx_t *c) {
     c->tree_n = 0;
     c->tree_base_len = -1;
     c->ctx_left_tail[0] = '\0';
+    c->caller_len = 0;
+    c->caller_hash = 0;
+    c->caller_left_tail[0] = '\0';
+    c->win_shifted = 0;
+    c->win_valid = 0;
+    c->win_cut_raw = 0;
     memset(c->tree_lg_ok, 0, V4_TREE_LG_CAP);
     tree_trim_excess_chunks(c);
 }
@@ -3209,6 +3226,23 @@ static void save_ctx_left_tail(ime_v4_ctx_t *c, const char *utf8_text) {
     c->ctx_left_tail[n] = '\0';
 }
 
+static void record_caller_ctx(ime_v4_ctx_t *c, const uint16_t *target, int nt) {
+    if (!c || nt <= 0) return;
+    int copy_n = nt < 512 ? nt : 512;
+    memcpy(c->caller_history, target, (size_t)copy_n * sizeof(uint16_t));
+    c->caller_len = copy_n;
+    c->caller_hash = fnv1a_bytes((const char *)target, (size_t)copy_n * sizeof(uint16_t));
+    memcpy(c->caller_left_tail, c->ctx_left_tail, sizeof(c->caller_left_tail));
+    c->win_shifted = 0;
+}
+
+static void restore_caller_ctx_if_shifted(ime_v4_ctx_t *c) {
+    if (!c || !c->win_shifted || c->caller_len <= 0) return;
+    memcpy(c->ctx_left_tail, c->caller_left_tail, sizeof(c->ctx_left_tail));
+    c->win_shifted = 0;
+    sync_target_tokens(c, c->caller_history, c->caller_len);
+}
+
 IME_V4_API int ime_v4_ctx_sync_prefix(ime_v4_ctx_t *c, const char *utf8_text, int domain_tok_id) {
     if (!c) return 0;
     save_ctx_left_tail(c, utf8_text);
@@ -3222,10 +3256,14 @@ IME_V4_API int ime_v4_ctx_sync_prefix(ime_v4_ctx_t *c, const char *utf8_text, in
     if (utf8_text && utf8_text[0]) {
         uint16_t tmp[512];
         int n = ime_v4_tokenize(c->m, utf8_text, tmp, 500);
-        int cap = (int)c->m->hdr.max_seq_len - 48;
+        int max_seq = (int)c->m->hdr.max_seq_len;
+        int cap = max_seq > 96 ? (max_seq - 64) : (max_seq / 2);
+        if (cap > 40) cap = 40;
+        if (cap < 8) cap = 8;
         int start = n > cap ? n - cap : 0;
         for (int i = start; i < n && nt < 510; i++) target[nt++] = tmp[i];
     }
+    record_caller_ctx(c, target, nt);
     return sync_target_tokens(c, target, nt);
 }
 
@@ -3242,14 +3280,22 @@ IME_V4_API int ime_v4_ctx_set_fim(ime_v4_ctx_t *c, const char *left_utf8, const 
         target[nt++] = (uint16_t)domain_tok_id;
         c->cur_domain = domain_tok_id;
     }
+    int max_seq = (int)c->m->hdr.max_seq_len;
+    int fim_budget = max_seq > 96 ? (max_seq - 68) : (max_seq / 2);
+    if (fim_budget > 48) fim_budget = 48;
+    if (fim_budget < 12) fim_budget = 12;
+    int rcap = fim_budget * 2 / 5;
+    if (rcap < 4) rcap = 4;
+    int r_take = nr < rcap ? nr : rcap;
+    int lcap = fim_budget - r_take;
+    if (lcap < 4) lcap = 4;
     target[nt++] = IME_V4_TOK_PRE;
-    int lcap = 128;
     int ls = nl > lcap ? nl - lcap : 0;
     for (int i = ls; i < nl && nt < 400; i++) target[nt++] = lbuf[i];
     target[nt++] = IME_V4_TOK_SUF;
-    int rcap = 64;
-    for (int i = 0; i < nr && i < rcap && nt < 508; i++) target[nt++] = rbuf[i];
+    for (int i = 0; i < r_take && nt < 508; i++) target[nt++] = rbuf[i];
     target[nt++] = IME_V4_TOK_MID;
+    record_caller_ctx(c, target, nt);
     return sync_target_tokens(c, target, nt);
 }
 
@@ -4283,6 +4329,7 @@ static int tok_is_pred_word(const ime_v4_model_t *m, uint16_t tid) {
 
 IME_V4_API int ime_v4_predict_next(ime_v4_ctx_t *c, int top_k, float temperature, ime_v4_pred_t *out_preds) {
     if (!c || !c->has_logits || !out_preds || top_k <= 0) return 0;
+    restore_caller_ctx_if_shifted(c);
     if (temperature <= 0.05f) temperature = 1.0f;
     if (top_k > 16) top_k = 16;
     uint32_t V = c->m->hdr.vocab_size;
@@ -4680,7 +4727,7 @@ typedef struct {
     float first_lp;        /* Neural LM logp of token 0 */
     float min_trans_lp;    /* Worst mid-sentence span transition logp */
     uint64_t seg_cuts[3];  /* 192-bit bitmask of syllable/word cut offsets in clean[1..191] */
-    char text[192];
+    char text[768];
     int n_toks;
 } beam_item_t;
 
@@ -5259,6 +5306,62 @@ static size_t utf8_trim_last_char_len(const char *s) {
     return i;
 }
 
+static void utf8_trim_incomplete_tail(char *dst, size_t n) {
+    if (n == 0) { dst[0] = '\0'; return; }
+    size_t i = n;
+    while (i > 0 && ((unsigned char)dst[i - 1] & 0xC0u) == 0x80u) i--;
+    if (i > 0) {
+        unsigned char lead = (unsigned char)dst[i - 1];
+        size_t need = 1;
+        if (lead >= 0xF0u) need = 4;
+        else if (lead >= 0xE0u) need = 3;
+        else if (lead >= 0xC0u) need = 2;
+        if (lead >= 0x80u && (n - (i - 1)) < need) {
+            dst[i - 1] = '\0';
+            return;
+        }
+    }
+    dst[n] = '\0';
+}
+
+static void utf8_copy_safe(char *dst, size_t cap, const char *src) {
+    if (!dst || cap == 0) return;
+    if (!src) { dst[0] = '\0'; return; }
+    size_t sl = strlen(src);
+    if (sl < cap) {
+        memcpy(dst, src, sl + 1);
+        return;
+    }
+    memcpy(dst, src, cap - 1);
+    dst[cap - 1] = '\0';
+    utf8_trim_incomplete_tail(dst, cap - 1);
+}
+
+static void utf8_concat2_safe(char *dst, size_t cap, const char *a, const char *b) {
+    if (!dst || cap == 0) return;
+    size_t al = a ? strlen(a) : 0;
+    size_t bl = b ? strlen(b) : 0;
+    if (al + bl < cap) {
+        if (al > 0) memcpy(dst, a, al);
+        if (bl > 0) memcpy(dst + al, b, bl);
+        dst[al + bl] = '\0';
+        return;
+    }
+    size_t n = 0;
+    if (al > 0) {
+        size_t ca = al < (cap - 1) ? al : (cap - 1);
+        memcpy(dst, a, ca);
+        n += ca;
+    }
+    if (bl > 0 && n < cap - 1) {
+        size_t cb = bl < (cap - 1 - n) ? bl : (cap - 1 - n);
+        memcpy(dst + n, b, cb);
+        n += cb;
+    }
+    dst[n] = '\0';
+    utf8_trim_incomplete_tail(dst, n);
+}
+
 static int append_unique_cand(
     ime_v4_cand_t *out_cands, int *out_n, int top_k,
     const char *text, float logp, int is_en, int n_toks, int is_typo, int consumed_bytes, int is_lex
@@ -5268,7 +5371,7 @@ static int append_unique_cand(
         if (strcmp(out_cands[i].text, text) == 0) return 0;
     }
     ime_v4_cand_t *dst = &out_cands[(*out_n)++];
-    snprintf(dst->text, sizeof(dst->text), "%s", text);
+    utf8_copy_safe(dst->text, sizeof(dst->text), text);
     dst->logp = logp;
     dst->prob = 0.0f;
     dst->is_english = is_en;
@@ -5314,7 +5417,7 @@ static int materialize_beam_logits(
     return 1;
 }
 
-IME_V4_API int ime_v4_decode_stream(
+static int ime_v4_decode_core(
     ime_v4_ctx_t *c,
     const char *raw_keys,
     int beam_width,
@@ -5333,7 +5436,7 @@ IME_V4_API int ime_v4_decode_stream(
         int k = top_k > 16 ? 16 : top_k;
         int n = ime_v4_predict_next(c, k, temperature, preds);
         for (int i = 0; i < n; i++) {
-            snprintf(out_cands[i].text, sizeof(out_cands[i].text), "%s", preds[i].text);
+            utf8_copy_safe(out_cands[i].text, sizeof(out_cands[i].text), preds[i].text);
             out_cands[i].logp = preds[i].logit;
             out_cands[i].prob = preds[i].prob;
             out_cands[i].is_english = (preds[i].text[0] && (unsigned char)preds[i].text[0] < 128) ? 1 : 0;
@@ -5376,14 +5479,14 @@ IME_V4_API int ime_v4_decode_stream(
     }
     clean[clen] = '\0';
     if (clen == 0) {
-        snprintf(c->last_preedit, sizeof(c->last_preedit), "%s", raw_keys);
+        utf8_copy_safe(c->last_preedit, sizeof(c->last_preedit), raw_keys);
         return 0;
     }
     raw_end_map[clen] = (uint16_t)raw_total_len;
 
     /* Pure literal digits/punctuation buffer (0 letters): return literal directly in 0 forward passes */
     if (alpha_len == 0) {
-        snprintf(c->last_preedit, sizeof(c->last_preedit), "%s", raw_keys);
+        utf8_copy_safe(c->last_preedit, sizeof(c->last_preedit), raw_keys);
         int out_n = 0;
         append_unique_cand(out_cands, &out_n, top_k, clean, 0.0f, 1, 1, 0, raw_total_len, 0);
         if (out_n > 0) out_cands[0].prob = 1.0f;
@@ -5396,7 +5499,7 @@ IME_V4_API int ime_v4_decode_stream(
     if (ud && ud->n > 0) ud_ensure_sorted(ud);
     /* Keep persistent Prefix-Tree across keystrokes (ONLY resets if base context changed or near cap!) */
     tree_sync_base(c);
-    if (c->tree_n > V4_TREE_LG_CAP - 768) {
+    if (c->tree_n > V4_TREE_LG_CAP - 256) {
         c->tree_n = 0;
         memset(c->tree_lg_ok, 0, V4_TREE_LG_CAP);
         tree_trim_excess_chunks(c);
@@ -5470,8 +5573,17 @@ IME_V4_API int ime_v4_decode_stream(
         int n_def_clean = 0;
         int nb = 0, n_clean_sel = 0, n_typo_sel = 0;
         int pos_beam_cap = beam_width;
-        if (pos >= 6 && pos_beam_cap > 4) pos_beam_cap = 4;
-        else if (pos >= 2 && pos_beam_cap > 6) pos_beam_cap = 6;
+        if (beam_width <= 2) {
+            if (pos >= 2 && pos_beam_cap > 1) pos_beam_cap = 1;
+        } else if (beam_width <= 3) {
+            if (pos >= 3 && pos_beam_cap > 2) pos_beam_cap = 2;
+        } else if (clen > 26 && !has_literal) {
+            if (pos >= 6 && pos_beam_cap > 3) pos_beam_cap = 3;
+            else if (pos >= 2 && pos_beam_cap > 4) pos_beam_cap = 4;
+        } else {
+            if (pos >= 6 && pos_beam_cap > 4) pos_beam_cap = 4;
+            else if (pos >= 2 && pos_beam_cap > 6) pos_beam_cap = 6;
+        }
         float best_clean_sc = -1e30f;
         for (int i = 0; i < nb_all; i++) {
             if (cur_b[i].n_typos == 0) {
@@ -5504,7 +5616,7 @@ IME_V4_API int ime_v4_decode_stream(
             n_clean_sel++;
         }
 
-        int typo_cap = (n_clean_sel > 0) ? 2 : beam_width;
+        int typo_cap = (n_clean_sel > 0) ? ((clen > 16) ? 0 : 2) : beam_width;
         for (int i = 0; i < nb_all && n_typo_sel < typo_cap; i++) {
             if (cur_b[i].n_typos > 0) {
                 if (n_clean_sel > 0 && cur_b[i].score < best_clean_sc - 4.5f) continue;
@@ -5525,8 +5637,9 @@ IME_V4_API int ime_v4_decode_stream(
         int has_en_sel = 0;
         for (int i = 0; i < nb; i++) if (cur_b[sel_idx[i]].is_en && cur_b[sel_idx[i]].n_typos == 0) { has_en_sel = 1; break; }
         if (!has_en_sel && nb < MAX_PER_POS - 1) {
+            float en_margin = (beam_width <= 3 || clen > 24) ? 5.5f : 11.5f;
             for (int i = 0; i < nb_all; i++) {
-                if (cur_b[i].is_en && cur_b[i].n_typos == 0 && cur_b[i].score >= best_clean_sc - 11.5f) {
+                if (cur_b[i].is_en && cur_b[i].n_typos == 0 && cur_b[i].score >= best_clean_sc - en_margin) {
                     sel_idx[nb++] = i;
                     break;
                 }
@@ -5666,7 +5779,9 @@ IME_V4_API int ime_v4_decode_stream(
         int sl_valid[8];
         memset(sl_mcount, 0, sizeof(sl_mcount));
         memset(sl_valid, 0, sizeof(sl_valid));
-        if (!is_single_exact_syl && (opts & (IME_V4_OPT_TYPO_CORRECTION | IME_V4_OPT_FUZZY_ALL))) {
+        if (!is_single_exact_syl && (opts & (IME_V4_OPT_TYPO_CORRECTION | IME_V4_OPT_FUZZY_ALL)) &&
+            !(beam_width <= 2 && !(opts & IME_V4_OPT_FUZZY_ALL) && has_full_at[pos]) &&
+            !(clen > 18 && !(opts & IME_V4_OPT_FUZZY_ALL) && pos + 8 < clen && has_full2_at[pos])) {
             for (int sl = 2; sl <= 7 && pos + sl <= clen; sl++) {
                 if (!is_clean_alpha(clean[pos + sl - 1])) break;
                 char sub[8];
@@ -5777,7 +5892,11 @@ IME_V4_API int ime_v4_decode_stream(
                     }
                     arc_ord[aj + 1] = key_li;
                 }
-                int max_full_arcs = (bi == 0) ? 10 : ((bi == 1) ? 5 : 3);
+                int max_full_arcs = (beam_width <= 2)
+                                        ? ((bi == 0) ? 2 : 1)
+                                        : ((beam_width <= 3 || (clen > 26 && !has_literal))
+                                               ? ((bi == 0) ? 4 : ((bi == 1) ? 2 : 1))
+                                               : ((bi == 0) ? 10 : ((bi == 1) ? 5 : 3)));
                 int full_arcs_used = 0;
 
                 for (int oi = 0; oi < n_arc_cand; oi++) {
@@ -6061,7 +6180,8 @@ IME_V4_API int ime_v4_decode_stream(
             }
 
             /* (A3) Cross-Syllable Adjacent Transposition (shemne->shen+me, wmoen->wo+men, shurfua->shu+ru+fa!) */
-            if (!is_single_exact_syl && (opts & IME_V4_OPT_TYPO_CORRECTION) && st->n_typos == 0 && !st->prev_jianpin && bi < 6) {
+            if (!is_single_exact_syl && (opts & IME_V4_OPT_TYPO_CORRECTION) && st->n_typos == 0 && !st->prev_jianpin && bi < 6 &&
+                !(clen > 18 && pos + 10 < clen && has_full_at[pos])) {
                 for (int s1 = 2; s1 <= 6 && pos + s1 + 1 <= clen; s1++) {
                     if (!is_clean_alpha(clean[pos + s1 - 1]) || !is_clean_alpha(clean[pos + s1])) continue;
                     if (clean[pos + s1 - 1] == clean[pos + s1]) continue;
@@ -6429,13 +6549,19 @@ IME_V4_API int ime_v4_decode_stream(
                     }
                 }
 
-                /* (B2) English 1-edit typo (pyhton->Python, deubg->debug, reveiw->review, gihub->GitHub) */
+                /* (B2) English 1-edit typo (pyhton->Python, deubg->debug, reveiw->review, gihub->GitHub)
+                 * Strictly gated to trailing word of short <=20B inputs + 2-char filter to prevent O(L*11*30000) stalls! */
                 if (!is_single_exact_syl && (opts & IME_V4_OPT_EN_TYPO) && st->n_typos < 2 && !exact_found &&
-                    el >= 4 && el <= 14 && bi < 2 && !(el <= 6 && is_valid_syl(c->m, ekey))) {
+                    clen <= 20 && (pos + el == clen) && el >= 4 && el <= 14 &&
+                    bi < (pos == 0 ? 2 : 1) && !(el <= 6 && is_valid_syl(c->m, ekey)) &&
+                    !(pos > 0 && can_split_two_valid_syls(c->m, ekey, el))) {
                     int etried = 0;
+                    const char ek0 = ekey[0], ek1 = ekey[1];
                     for (uint32_t ei = 0; ei < c->m->en_n && etried < 2; ei++) {
                         if (c->m->en_entries[ei].prior < 0.0f) continue;
-                        float epen = match_en_typo(ekey, el, c->m->en_entries[ei].lower);
+                        const char *elow = c->m->en_entries[ei].lower;
+                        if (elow[0] != ek0 && elow[0] != ek1 && elow[1] != ek0 && elow[1] != ek1) continue;
+                        float epen = match_en_typo(ekey, el, elow);
                         if (epen >= 0.0f) continue;
                         etried++;
                         const char *disp = c->m->en_entries[ei].display;
@@ -6999,26 +7125,45 @@ IME_V4_API int ime_v4_decode_stream(
         }
 
         /* Build decoder-aligned "'" segmented preedit (only inserting "'" between ASCII letters,
-         * never around inline digits or inline smart punctuation!) */
+         * never around inline digits or inline smart punctuation, and never slicing mid-UTF-8!) */
         {
             int out_p = 0;
             int prev_raw = 0;
+            const int pre_cap = (int)sizeof(c->last_preedit);
             for (int cp = 1; cp <= clen; cp++) {
                 int r_end = (int)raw_end_map[cp];
-                while (prev_raw < r_end && out_p < (int)sizeof(c->last_preedit) - 2) {
-                    c->last_preedit[out_p++] = raw_keys[prev_raw++];
+                while (prev_raw < r_end) {
+                    size_t ulen = 1;
+                    if ((unsigned char)raw_keys[prev_raw] >= 0x80) {
+                        utf8_decode_cp((const uint8_t *)(raw_keys + prev_raw),
+                                       (size_t)(raw_total_len - prev_raw), &ulen);
+                        if (ulen == 0) ulen = 1;
+                    }
+                    if (out_p + (int)ulen >= pre_cap - 1) { prev_raw = raw_total_len; break; }
+                    for (size_t b = 0; b < ulen && prev_raw < raw_total_len; b++) {
+                        c->last_preedit[out_p++] = raw_keys[prev_raw++];
+                    }
                 }
                 if (cp < clen && beam_has_cut(seg_b, cp) &&
                     is_clean_alpha(clean[cp - 1]) && is_clean_alpha(clean[cp])) {
                     int prev_is_ap = (out_p > 0 && c->last_preedit[out_p - 1] == '\'');
                     int next_is_ap = (prev_raw < raw_total_len && raw_keys[prev_raw] == '\'');
-                    if (!prev_is_ap && !next_is_ap && out_p < (int)sizeof(c->last_preedit) - 2) {
+                    if (!prev_is_ap && !next_is_ap && out_p < pre_cap - 2) {
                         c->last_preedit[out_p++] = '\'';
                     }
                 }
             }
-            while (prev_raw < raw_total_len && out_p < (int)sizeof(c->last_preedit) - 1) {
-                c->last_preedit[out_p++] = raw_keys[prev_raw++];
+            while (prev_raw < raw_total_len) {
+                size_t ulen = 1;
+                if ((unsigned char)raw_keys[prev_raw] >= 0x80) {
+                    utf8_decode_cp((const uint8_t *)(raw_keys + prev_raw),
+                                   (size_t)(raw_total_len - prev_raw), &ulen);
+                    if (ulen == 0) ulen = 1;
+                }
+                if (out_p + (int)ulen >= pre_cap) break;
+                for (size_t b = 0; b < ulen && prev_raw < raw_total_len; b++) {
+                    c->last_preedit[out_p++] = raw_keys[prev_raw++];
+                }
             }
             c->last_preedit[out_p] = '\0';
         }
@@ -7034,3 +7179,315 @@ IME_V4_API int ime_v4_decode_stream(
     free(buckets); free(bcounts);
     return out_n;
 }
+
+/* Deterministic stride-locked syllable/literal cut inside raw_keys[0 .. goal + 8] so the
+ * rolling freeze boundary never jitters across the 8 keystrokes sharing `goal`! */
+static int find_rolling_cut_at_goal(const ime_v4_model_t *m, const char *raw_keys, int raw_len, int goal) {
+    int slice_end = goal + 8;
+    if (slice_end > raw_len) slice_end = raw_len;
+    int lo_b = goal > 5 ? (goal - 5) : 3;
+    int hi_b = goal + 5;
+    if (hi_b > slice_end - 2) hi_b = slice_end - 2;
+    if (lo_b >= hi_b) return (goal < raw_len) ? goal : (raw_len / 2);
+
+    uint8_t char_bound[600];
+    memset(char_bound, 0, sizeof(char_bound));
+    if (slice_end >= 590) slice_end = 590;
+    for (int i = 0; i < slice_end;) {
+        char_bound[i] = 1;
+        unsigned char ch = (unsigned char)raw_keys[i];
+        if (ch < 0x80) {
+            i++;
+        } else {
+            size_t ulen = 0;
+            utf8_decode_cp((const uint8_t *)(raw_keys + i), (size_t)(slice_end - i), &ulen);
+            i += (ulen > 0) ? (int)ulen : 1;
+        }
+    }
+    char_bound[slice_end] = 1;
+
+    /* 1. Prefer cutting right after an explicit apostrophe or inline punctuation/digit */
+    int best_lit = -1, best_lit_d = 9999;
+    for (int p = lo_b; p <= hi_b; p++) {
+        if (!char_bound[p] || p <= 0) continue;
+        unsigned char prev = (unsigned char)raw_keys[p - 1];
+        unsigned char cur = (unsigned char)raw_keys[p];
+        int prev_alpha = (prev >= 'a' && prev <= 'z') || (prev >= 'A' && prev <= 'Z');
+        int cur_alpha = (cur >= 'a' && cur <= 'z') || (cur >= 'A' && cur <= 'Z');
+        if (!prev_alpha && (cur_alpha || !prev_alpha)) {
+            int d = (p > goal) ? (p - goal) : (goal - p);
+            if (d < best_lit_d) { best_lit_d = d; best_lit = p; }
+        }
+    }
+    if (best_lit > 0) return best_lit;
+
+    /* 2. Segment the local ASCII letter run [run_s .. run_e) around `goal` via DP syllable table */
+    int run_s = goal;
+    while (run_s > 0 && run_s > goal - 24) {
+        unsigned char ch = (unsigned char)raw_keys[run_s - 1];
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')) run_s--;
+        else break;
+    }
+    int run_e = goal;
+    while (run_e < slice_end) {
+        unsigned char ch = (unsigned char)raw_keys[run_e];
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z')) run_e++;
+        else break;
+    }
+    int rlen = run_e - run_s;
+    if (rlen >= 6 && rlen < 64) {
+        char lbuf[68];
+        for (int i = 0; i < rlen; i++) lbuf[i] = (char)tolower((unsigned char)raw_keys[run_s + i]);
+        lbuf[rlen] = '\0';
+        int syl_pts[36];
+        int n_pts = 0;
+        uint8_t syl_cut[68] = {0};
+        syl_pts[n_pts++] = 0;
+        int p = 0;
+        while (p < rlen) {
+            int best_sl = 0;
+            for (int sl = 6; sl >= 1; sl--) {
+                if (p + sl > rlen) continue;
+                char tmp[8];
+                memcpy(tmp, lbuf + p, (size_t)sl); tmp[sl] = '\0';
+                if (is_valid_syl(m, tmp)) {
+                    /* Avoid greedy "nang"+"u" trap if sl-1 leaves a valid next syllable */
+                    if (sl >= 3 && (lbuf[p + sl - 1] == 'n' || lbuf[p + sl - 1] == 'g' || lbuf[p + sl - 1] == 'r') &&
+                        p + sl < rlen && is_pinyin_vowel(lbuf[p + sl])) {
+                        char tmp2[8];
+                        memcpy(tmp2, lbuf + p, (size_t)(sl - 1)); tmp2[sl - 1] = '\0';
+                        if (is_valid_syl(m, tmp2)) { best_sl = sl - 1; break; }
+                    }
+                    best_sl = sl;
+                    break;
+                }
+            }
+            if (best_sl <= 0) best_sl = 1;
+            p += best_sl;
+            syl_cut[p] = 1;
+            if (n_pts < 35) syl_pts[n_pts++] = p;
+        }
+        int best_sc = -1, best_sc_d = 9999;
+        for (int si = 1; si < n_pts - 1; si++) {
+            int q = syl_pts[si];
+            int abs_p = run_s + q;
+            if (abs_p < lo_b || abs_p > hi_b || !syl_cut[q]) continue;
+            if (lbuf[q - 1] == 'n' && lbuf[q] == 'g' && (q + 1 >= rlen || !is_pinyin_vowel(lbuf[q + 1]))) continue;
+            int d = (abs_p > goal) ? (abs_p - goal) : (goal - abs_p);
+            /* Prefer cutting BETWEEN lexicon words rather than inside a 2-syllable PDI1 word! */
+            int prev_s = syl_pts[si - 1], next_e = syl_pts[si + 1];
+            int l1 = q - prev_s, l2 = next_e - q;
+            if (m && l1 >= 1 && l1 <= 6 && l2 >= 1 && l2 <= 6) {
+                char pkey[20];
+                memcpy(pkey, lbuf + prev_s, (size_t)l1);
+                pkey[l1] = ' ';
+                memcpy(pkey + l1 + 1, lbuf + q, (size_t)l2);
+                pkey[l1 + 1 + l2] = '\0';
+                pdict_hit_t phit;
+                if (pdict_lookup_exact_and_child_all(m, pkey, (uint32_t)(l1 + 1 + l2), 1, &phit, NULL) > 0 &&
+                    phit.freq >= 1500) {
+                    d += 5;
+                }
+            }
+            if (d < best_sc_d) { best_sc_d = d; best_sc = abs_p; }
+        }
+        if (best_sc > 0) return best_sc;
+    }
+
+    for (int d = 0; d <= 12; d++) {
+        if (goal + d <= hi_b && char_bound[goal + d]) return goal + d;
+        if (goal - d >= lo_b && char_bound[goal - d]) return goal - d;
+    }
+    return lo_b;
+}
+
+static void sync_shifted_window_ctx(ime_v4_ctx_t *c, const char *win_text) {
+    uint16_t wtoks[256];
+    int nwt = (win_text && win_text[0]) ? ime_v4_tokenize(c->m, win_text, wtoks, 240) : 0;
+    int max_seq = (int)c->m->hdr.max_seq_len;
+    int total_budget = max_seq > 96 ? (max_seq - 64) : (max_seq / 2);
+    if (total_budget > 44) total_budget = 44;
+    if (total_budget < 12) total_budget = 12;
+
+    uint16_t target[512];
+    int nt = 0;
+    /* Keep BOS + domain (or FIM header/suffix) from caller_history while capping left tokens + win_toks */
+    int has_fim = 0;
+    for (int i = 0; i < c->caller_len; i++) {
+        if (c->caller_history[i] == IME_V4_TOK_MID) { has_fim = 1; break; }
+    }
+    if (!has_fim) {
+        int hdr = 0;
+        while (hdr < c->caller_len && hdr < 2 &&
+               (c->caller_history[hdr] == IME_V4_TOK_BOS ||
+                (c->caller_history[hdr] >= IME_V4_TOK_APP_IM && c->caller_history[hdr] <= IME_V4_TOK_APP_TERM))) {
+            target[nt++] = c->caller_history[hdr++];
+        }
+        int caller_body = c->caller_len - hdr;
+        int keep_w = nwt > total_budget ? total_budget : nwt;
+        int rem_budget = total_budget - keep_w;
+        int keep_c = caller_body > rem_budget ? rem_budget : caller_body;
+        for (int i = c->caller_len - keep_c; i < c->caller_len && nt < 500; i++) target[nt++] = c->caller_history[i];
+        for (int i = nwt - keep_w; i < nwt && nt < 508; i++) target[nt++] = wtoks[i];
+    } else {
+        /* FIM mode: insert trailing win_toks right before IME_V4_TOK_SUF ... IME_V4_TOK_MID */
+        int suf_idx = -1;
+        for (int i = 0; i < c->caller_len; i++) {
+            if (c->caller_history[i] == IME_V4_TOK_SUF) { suf_idx = i; break; }
+        }
+        if (suf_idx > 0) {
+            int r_len = c->caller_len - suf_idx; /* includes SUF .. MID */
+            int l_budget = total_budget - (r_len > 20 ? 20 : r_len);
+            if (l_budget < 8) l_budget = 8;
+            int hdr = 0;
+            while (hdr < suf_idx && hdr < 3) target[nt++] = c->caller_history[hdr++];
+            int l_body = suf_idx - hdr;
+            int keep_w = nwt > l_budget ? l_budget : nwt;
+            int keep_l = (l_body > (l_budget - keep_w)) ? (l_budget - keep_w) : l_body;
+            for (int i = suf_idx - keep_l; i < suf_idx && nt < 460; i++) target[nt++] = c->caller_history[i];
+            for (int i = nwt - keep_w; i < nwt && nt < 480; i++) target[nt++] = wtoks[i];
+            for (int i = suf_idx; i < c->caller_len && nt < 510; i++) target[nt++] = c->caller_history[i];
+        } else {
+            for (int i = 0; i < c->caller_len && nt < 460; i++) target[nt++] = c->caller_history[i];
+        }
+    }
+
+    char combined_tail[256];
+    utf8_concat2_safe(combined_tail, sizeof(combined_tail), c->caller_left_tail, win_text ? win_text : "");
+    save_ctx_left_tail(c, combined_tail);
+    c->win_shifted = 1;
+    sync_target_tokens(c, target, nt);
+}
+
+static void join_preedit_safe(char *dst, size_t cap, const char *a, const char *b) {
+    size_t al = a ? strlen(a) : 0;
+    size_t bl = b ? strlen(b) : 0;
+    int need_ap = 0;
+    if (al > 0 && bl > 0) {
+        unsigned char ca = (unsigned char)a[al - 1];
+        unsigned char cb = (unsigned char)b[0];
+        int aa = (ca >= 'a' && ca <= 'z') || (ca >= 'A' && ca <= 'Z');
+        int ba = (cb >= 'a' && cb <= 'z') || (cb >= 'A' && cb <= 'Z');
+        if (aa && ba) need_ap = 1;
+    }
+    if (need_ap) {
+        char tmp[1024];
+        utf8_concat2_safe(tmp, sizeof(tmp), a, "'");
+        utf8_concat2_safe(dst, cap, tmp, b);
+    } else {
+        utf8_concat2_safe(dst, cap, a ? a : "", b ? b : "");
+    }
+}
+
+IME_V4_API int ime_v4_decode_stream(
+    ime_v4_ctx_t *c,
+    const char *raw_keys,
+    int beam_width,
+    int top_k,
+    float temperature,
+    ime_v4_cand_t *out_cands
+) {
+    if (!c || !c->has_logits || !out_cands || top_k <= 0) return 0;
+    if (c->caller_len <= 0 && c->cur_len > 0) {
+        record_caller_ctx(c, c->history, c->cur_len);
+    }
+    int raw_total_len = raw_keys ? (int)strlen(raw_keys) : 0;
+    int fast_top_k = (raw_total_len > 26 && top_k > 20) ? 20 : top_k;
+    if (raw_total_len <= 34 || raw_total_len >= 580 || c->caller_len <= 0) {
+        restore_caller_ctx_if_shifted(c);
+        return ime_v4_decode_core(c, raw_keys, beam_width, fast_top_k, temperature, out_cands);
+    }
+
+    int stride_idx = (raw_total_len - 10) / 8;
+    if (stride_idx < 1) {
+        restore_caller_ctx_if_shifted(c);
+        return ime_v4_decode_core(c, raw_keys, beam_width, fast_top_k, temperature, out_cands);
+    }
+    int goal = stride_idx * 8;
+    int cut_raw = find_rolling_cut_at_goal(c->m, raw_keys, raw_total_len, goal);
+    if (cut_raw <= 4 || raw_total_len - cut_raw > 56 || cut_raw >= raw_total_len) {
+        restore_caller_ctx_if_shifted(c);
+        return ime_v4_decode_core(c, raw_keys, beam_width, fast_top_k, temperature, out_cands);
+    }
+
+    /* 1. Exact O(1) window-freeze hit: zero prefix work, hot Prefix-Tree preserved! */
+    if (c->win_valid && c->win_caller_hash == c->caller_hash &&
+        c->win_cut_raw == cut_raw && memcmp(c->win_keys, raw_keys, (size_t)cut_raw) == 0) {
+        if (!c->win_shifted) {
+            sync_shifted_window_ctx(c, c->win_text);
+        }
+    } else if (c->win_valid && c->win_caller_hash == c->caller_hash &&
+               c->win_cut_raw > 0 && c->win_cut_raw < cut_raw &&
+               (cut_raw - c->win_cut_raw) <= 40 &&
+               memcmp(c->win_keys, raw_keys, (size_t)c->win_cut_raw) == 0) {
+        /* 2. Incremental 8-byte stride step: decode ONLY [win_cut_raw .. cut_raw)! */
+        if (!c->win_shifted) sync_shifted_window_ctx(c, c->win_text);
+        char delta_keys[48];
+        int dlen = cut_raw - c->win_cut_raw;
+        memcpy(delta_keys, raw_keys + c->win_cut_raw, (size_t)dlen);
+        delta_keys[dlen] = '\0';
+        ime_v4_cand_t dcand;
+        int dn = ime_v4_decode_core(c, delta_keys, 2, 1, temperature, &dcand);
+        const char *dtxt = (dn > 0 && dcand.text[0]) ? dcand.text : delta_keys;
+        const char *dpre = c->last_preedit[0] ? c->last_preedit : delta_keys;
+        char next_txt[768], next_pre[1024];
+        utf8_concat2_safe(next_txt, sizeof(next_txt), c->win_text, dtxt);
+        join_preedit_safe(next_pre, sizeof(next_pre), c->win_preedit, dpre);
+        utf8_copy_safe(c->win_text, sizeof(c->win_text), next_txt);
+        utf8_copy_safe(c->win_preedit, sizeof(c->win_preedit), next_pre);
+        memcpy(c->win_keys, raw_keys, (size_t)cut_raw);
+        c->win_keys[cut_raw] = '\0';
+        c->win_cut_raw = cut_raw;
+        sync_shifted_window_ctx(c, c->win_text);
+    } else {
+        /* 3. Cold long-string decode (e.g. full paste or mid-prefix edit): step in ~12..16B chunks */
+        restore_caller_ctx_if_shifted(c);
+        c->win_text[0] = '\0';
+        c->win_preedit[0] = '\0';
+        int pos = 0;
+        while (pos < cut_raw) {
+            int rem = cut_raw - pos;
+            int step_end = cut_raw;
+            if (rem > 20) {
+                step_end = find_rolling_cut_at_goal(c->m, raw_keys + pos, rem, 12) + pos;
+                if (step_end <= pos + 3 || step_end > cut_raw) step_end = (pos + 14 < cut_raw) ? (pos + 14) : cut_raw;
+            }
+            char chunk[44];
+            int cl = step_end - pos;
+            if (cl >= (int)sizeof(chunk)) cl = (int)sizeof(chunk) - 1;
+            memcpy(chunk, raw_keys + pos, (size_t)cl);
+            chunk[cl] = '\0';
+            ime_v4_cand_t ccand;
+            int cn = ime_v4_decode_core(c, chunk, 2, 1, temperature, &ccand);
+            const char *ctxt = (cn > 0 && ccand.text[0]) ? ccand.text : chunk;
+            const char *cpre = c->last_preedit[0] ? c->last_preedit : chunk;
+            char next_txt[768], next_pre[1024];
+            utf8_concat2_safe(next_txt, sizeof(next_txt), c->win_text, ctxt);
+            join_preedit_safe(next_pre, sizeof(next_pre), c->win_preedit, cpre);
+            utf8_copy_safe(c->win_text, sizeof(c->win_text), next_txt);
+            utf8_copy_safe(c->win_preedit, sizeof(c->win_preedit), next_pre);
+            sync_shifted_window_ctx(c, c->win_text);
+            pos += cl;
+        }
+        memcpy(c->win_keys, raw_keys, (size_t)cut_raw);
+        c->win_keys[cut_raw] = '\0';
+        c->win_cut_raw = cut_raw;
+        c->win_caller_hash = c->caller_hash;
+        c->win_valid = 1;
+    }
+
+    int tail_bw = beam_width > 2 ? 2 : beam_width;
+    int tail_n = ime_v4_decode_core(c, raw_keys + cut_raw, tail_bw, fast_top_k, temperature, out_cands);
+    char tail_pre[1024];
+    utf8_copy_safe(tail_pre, sizeof(tail_pre), c->last_preedit[0] ? c->last_preedit : (raw_keys + cut_raw));
+    join_preedit_safe(c->last_preedit, sizeof(c->last_preedit), c->win_preedit, tail_pre);
+
+    for (int i = 0; i < tail_n; i++) {
+        char merged[768];
+        utf8_concat2_safe(merged, sizeof(merged), c->win_text, out_cands[i].text);
+        utf8_copy_safe(out_cands[i].text, sizeof(out_cands[i].text), merged);
+        out_cands[i].consumed_bytes += cut_raw;
+    }
+    return tail_n;
+}
+

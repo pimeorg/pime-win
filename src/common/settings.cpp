@@ -22,7 +22,7 @@ Settings LoadSettings() {
     settings.candidate_font =
         RegistryGetDword(HKEY_CURRENT_USER, kRoot, L"CandidateFont", 15);
     settings.arrow_mode =
-        RegistryGetDword(HKEY_CURRENT_USER, kRoot, L"ArrowModeV2", 1);
+        RegistryGetDword(HKEY_CURRENT_USER, kRoot, L"ArrowModeV3", 0);
 
     // Migrate the pre-scheme layout: the pinyin chain used to be default.cbor,
     // and an edited chain lived in chains/custom.cbor. The latter becomes the
@@ -60,6 +60,8 @@ void SaveSettings(const Settings& settings) {
                      settings.candidate_vertical);
     RegistrySetDword(HKEY_CURRENT_USER, kRoot, L"CandidateFont",
                      settings.candidate_font);
+    RegistrySetDword(HKEY_CURRENT_USER, kRoot, L"ArrowModeV3",
+                     settings.arrow_mode);
     RegistrySetDword(HKEY_CURRENT_USER, kRoot, L"ArrowModeV2",
                      settings.arrow_mode);
     RegistrySetDword(HKEY_CURRENT_USER, kRoot, L"ArrowMode",

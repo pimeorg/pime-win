@@ -78,7 +78,7 @@ typedef struct {
 } ime_v4_model_info_t;
 
 typedef struct {
-    char text[128];
+    char text[768];
     float logp;
     float prob;              /* Calibrated softmax probability over Top-K */
     int is_english;

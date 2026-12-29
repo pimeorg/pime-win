@@ -422,6 +422,16 @@ struct CoreEngine::Impl {
                     for (auto& up : user_doc.plugins) {
                         auto it = shipped_vers.find(up.id);
                         if (it != shipped_vers.end() && newer_ver(it->second, up.version)) {
+                            if (up.id == "pime-keymap-default" &&
+                                newer_ver("1.5.1", up.version)) {
+                                for (auto& us : up.settings) {
+                                    if (us.key == "inline_digits" &&
+                                        us.value.kind == ChainValue::Kind::Bool &&
+                                        us.value.boolean) {
+                                        us.value.boolean = false;
+                                    }
+                                }
+                            }
                             up.version = it->second;
                             upgraded = true;
                         }

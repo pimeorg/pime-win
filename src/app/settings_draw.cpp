@@ -1436,11 +1436,11 @@ void DrawGeneralPage(AppState& s) {
     };
     const Shortcut shortcuts[] = {
         {L"Shift / Ctrl+Space", L"切换中英文模式"},
-        {L"Space / 1–9", L"空格或数字选词上屏"},
-        {L"← → / Home End", L"拼音串内移动光标"},
-        {L"↑ ↓", L"上下移动候选高亮"},
-        {L"- = / PgUp PgDn", L"候选前后翻页"},
-        {L"Enter / Esc", L"回车处理 / 取消输入"},
+        {L"Space / 1–9", L"空格或主键盘数字选词上屏"},
+        {L"← → / ↑ ↓", L"左右选词·首项再左或上移改拼音"},
+        {L"Ctrl+← → / Tab", L"按拼音音节快速跳光标"},
+        {L"小键盘 / Alt+0–9", L"不打断组词直接混输数字"},
+        {L"- = / PgUp PgDn", L"候选前后翻页（Enter/Esc 确认或取消）"},
     };
     const float column = (card3.W() - 40.f) / 2.f;
     for (int i = 0; i < 6; ++i) {
@@ -1658,8 +1658,8 @@ void DrawAppearancePage(AppState& s) {
              card2.t + 262.f, Mix(p.border, p.card, 0.45f), 1.f);
     DrawRowLabel(s, card2, card2.t + 266.f, L"方向键模式",
                  s.settings.arrow_mode == 0
-                     ? L"横排左右选词·上下翻页，Ctrl+左右移光标"
-                     : L"上下选词，左右直接移动拼音编辑光标");
+                     ? L"左右选词·首项再左或按上进入改拼音，按下翻页/回候选"
+                     : L"左右始终直接移动拼音光标，上下移动候选高亮");
     DrawSegmented(s, s.layout.arrow_mode, kArrowLabels, 2,
                   s.settings.arrow_mode ? 1 : 0, kArrowCand);
 }

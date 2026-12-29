@@ -771,9 +771,11 @@ void CandidateWindow::CreateFormats() {
     const float size = static_cast<float>(font_dip_);
     text_format_ = MakeFormat(dwrite_.Get(), L"Microsoft YaHei UI", size,
                               DWRITE_TEXT_ALIGNMENT_LEADING);
+    attach_ellipsis(text_format_.Get());
     text_bold_format_ = MakeFormat(dwrite_.Get(), L"Microsoft YaHei UI", size,
                                    DWRITE_TEXT_ALIGNMENT_LEADING,
                                    DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    attach_ellipsis(text_bold_format_.Get());
     preedit_format_ = MakeFormat(dwrite_.Get(), L"Microsoft YaHei UI",
                                  std::max(12.0f, size * 0.86f),
                                  DWRITE_TEXT_ALIGNMENT_LEADING,
@@ -785,6 +787,7 @@ void CandidateWindow::CreateFormats() {
     comment_format_ = MakeFormat(dwrite_.Get(), L"Microsoft YaHei UI",
                                  std::max(11.0f, size * 0.80f),
                                  DWRITE_TEXT_ALIGNMENT_LEADING);
+    attach_ellipsis(comment_format_.Get());
     center_small_format_ = MakeFormat(dwrite_.Get(), L"Microsoft YaHei UI",
                                       std::max(10.5f, size * 0.75f),
                                       DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -854,7 +857,8 @@ void CandidateWindow::ShowCandidates(const std::vector<CandidateItem>& items,
                                      int page, bool has_prev, bool has_next,
                                      const RECT& caret, int selected,
                                      const std::wstring& preedit,
-                                     uint32_t preedit_cursor) {
+                                     uint32_t preedit_cursor,
+                                     bool editing_preedit) {
     if (!hwnd_) return;
     SetFocusableMode(false);
     badge_ = false;
@@ -870,6 +874,7 @@ void CandidateWindow::ShowCandidates(const std::vector<CandidateItem>& items,
     caret_ = caret;
     preedit_ = preedit;
     preedit_cursor_ = preedit_cursor;
+    editing_preedit_ = editing_preedit;
     if (badge_timer_) {
         KillTimer(hwnd_, kBadgeTimer);
         badge_timer_ = 0;
@@ -890,7 +895,7 @@ void CandidateWindow::ShowUrl(const std::wstring& text, const RECT& caret) {
     preview_open_ = false;
     preedit_.clear();
     preedit_cursor_ = 0;
-    url_text_ = text;
+    editing_preedit_ = false;
     caret_ = caret;
     if (badge_timer_) {
         KillTimer(hwnd_, kBadgeTimer);
@@ -955,6 +960,7 @@ void CandidateWindow::ShowClipboard(const std::vector<CandidateItem>& items,
     digit_search_mode_ = digit_search_mode;
     preedit_.clear();
     preedit_cursor_ = 0;
+    editing_preedit_ = false;
     SetFocusableMode(standalone_focus);
     query_ = query;
     filter_ = filter >= kClipboardTabsCount ? kClipboardTabsCount - 1 : filter;
@@ -1236,15 +1242,35 @@ void CandidateWindow::LayoutCandidates() {
     preedit_layout_.Reset();
     preedit_height_ = 0.0f;
     preedit_caret_x_ = -1.0f;
+    preedit_scroll_x_ = 0.0f;
     const float top = kShadowMargin;
     const float row = row_height_;
     const float box_h = vertical_ && !url_ ? (row - 2.0f) : (row - 4.0f);
+
+    float work_w_dip = 1080.0f;
+    {
+        RECT wa = last_work_area_;
+        if (!caret_cache_valid_ || wa.right <= wa.left) {
+            const HMONITOR mon =
+                MonitorFromRect(&caret_, MONITOR_DEFAULTTONEAREST);
+            MONITORINFO mi{};
+            mi.cbSize = sizeof(mi);
+            if (mon && GetMonitorInfoW(mon, &mi)) wa = mi.rcWork;
+        }
+        if (wa.right > wa.left) {
+            work_w_dip =
+                static_cast<float>(wa.right - wa.left) / std::max(1.0f, Scale());
+        }
+    }
+    const float max_card_w = std::clamp(work_w_dip - 36.0f, 440.0f, 1080.0f);
+    const float max_item_text_w = std::max(220.0f, max_card_w - 88.0f);
+
     float preedit_w = 0.0f;
     float preedit_offset = 0.0f;
     if (!url_ && !preedit_.empty() && preedit_format_) {
         preedit_height_ =
             std::max(22.0f, std::ceil(static_cast<float>(font_dip_) * 1.42f));
-        preedit_layout_ = CachedLayout(preedit_format_.Get(), preedit_, 2048.0f,
+        preedit_layout_ = CachedLayout(preedit_format_.Get(), preedit_, 4096.0f,
                                        preedit_height_, &preedit_w);
         if (preedit_layout_) {
             const UINT32 cur = std::min<UINT32>(
@@ -1295,13 +1321,17 @@ void CandidateWindow::LayoutCandidates() {
                 (idx == selected_ && text_bold_format_)
                     ? text_bold_format_.Get()
                     : text_format_.Get();
-            box.text_layout =
-                CachedLayout(tf, item.text, 2048.0f, box_h, &box.text_width);
+            box.text_layout = CachedLayout(tf, item.text, max_item_text_w, box_h,
+                                           &box.text_width);
+            if (box.text_width > max_item_text_w) {
+                box.text_width = max_item_text_w;
+            }
         }
         if (!item.comment.empty() && comment_format_) {
             box.comment_layout =
-                CachedLayout(comment_format_.Get(), item.comment, 1024.0f,
-                             box_h, &box.comment_width);
+                CachedLayout(comment_format_.Get(), item.comment, 320.0f, box_h,
+                             &box.comment_width);
+            if (box.comment_width > 320.0f) box.comment_width = 320.0f;
         }
         const float lw =
             item.label.empty()
@@ -1319,14 +1349,15 @@ void CandidateWindow::LayoutCandidates() {
         for (const auto& item : raw_items_) {
             const int idx = static_cast<int>(items_.size());
             auto [box, w] = make_box(item, idx);
-            widest = std::max(widest, w);
+            widest = std::max(widest, std::min(w, max_card_w - 12.0f));
             box.index = idx;
             items_.push_back(std::move(box));
         }
         const bool footer = has_prev_ || has_next_;
         const float footer_height = footer ? std::max(26.0f, row * 0.72f) : 0.0f;
         if (preedit_offset > 0.0f) {
-            widest = std::max(widest, preedit_w + 14.0f);
+            widest = std::max(widest,
+                              std::min(preedit_w + 14.0f, max_card_w - 12.0f));
         }
         float y = top + preedit_offset + (preedit_offset > 0.0f ? 3.0f : 6.0f);
         for (auto& box : items_) {
@@ -1334,7 +1365,7 @@ void CandidateWindow::LayoutCandidates() {
                                    kShadowMargin + 6.0f + widest, y + row - 1.0f);
             y += row;
         }
-        card_width_ = widest + 12.0f;
+        card_width_ = std::min(widest + 12.0f, max_card_w);
         card_height_ = (y - top) + footer_height + 6.0f;
         if (footer) {
             const float hit_top = y + 3.0f;
@@ -1359,16 +1390,27 @@ void CandidateWindow::LayoutCandidates() {
     } else {
         const float c_top = top + preedit_offset;
         const float bottom = c_top + row + 4.0f;
+        const float arrows_reserve =
+            (!raw_items_.empty() && (has_prev_ || has_next_))
+                ? (5.0f + (has_prev_ ? (kArrowWidth + 1.0f) : 0.0f) +
+                   (has_next_ ? kArrowWidth : 0.0f))
+                : 0.0f;
+        const float max_items_right =
+            kShadowMargin + max_card_w - 8.0f - arrows_reserve;
         float x = kShadowMargin + 8.0f;
         for (const auto& item : raw_items_) {
             const int idx = static_cast<int>(items_.size());
             auto [box, width] = make_box(item, idx);
+            if (idx > 0 && x + 48.0f > max_items_right) break;
+            if (x + width > max_items_right) {
+                width = std::max(48.0f, max_items_right - x);
+            }
             box.rect = D2D1::RectF(x, c_top + 4.0f, x + width, bottom - 4.0f);
             box.index = idx;
             items_.push_back(std::move(box));
             x += width + kItemGap;
         }
-        if (!raw_items_.empty() && (has_prev_ || has_next_)) {
+        if (!items_.empty() && (has_prev_ || has_next_)) {
             x += 5.0f;
             if (has_prev_) {
                 HitBox hit;
@@ -1386,12 +1428,27 @@ void CandidateWindow::LayoutCandidates() {
                 hits_.push_back(hit);
                 x += kArrowWidth;
             }
-        } else if (!raw_items_.empty()) {
+        } else if (!items_.empty()) {
             x -= kItemGap;
         }
-        card_width_ = std::max(x + 8.0f - kShadowMargin,
-                               preedit_offset > 0.0f ? (preedit_w + 22.0f) : 0.0f);
+        const float pre_need =
+            preedit_offset > 0.0f ? std::min(preedit_w + 22.0f, max_card_w) : 0.0f;
+        card_width_ =
+            std::min(max_card_w, std::max(x + 8.0f - kShadowMargin, pre_need));
         card_height_ = preedit_offset + row + 4.0f;
+    }
+
+    if (preedit_height_ > 0.0f && preedit_caret_x_ >= 0.0f) {
+        const float avail_pre = std::max(80.0f, card_width_ - 20.0f);
+        if (preedit_w > avail_pre) {
+            const float margin = std::min(36.0f, avail_pre * 0.25f);
+            if (preedit_caret_x_ > avail_pre - margin) {
+                preedit_scroll_x_ = std::min(
+                    preedit_w - avail_pre + 6.0f,
+                    preedit_caret_x_ - (avail_pre - margin));
+            }
+            if (preedit_scroll_x_ < 0.0f) preedit_scroll_x_ = 0.0f;
+        }
     }
 
     window_width_ = card_width_ + kShadowMargin * 2.0f;
@@ -1408,6 +1465,7 @@ void CandidateWindow::ShowModeBadge(bool chinese, const RECT& caret) {
     preview_open_ = false;
     preedit_.clear();
     preedit_cursor_ = 0;
+    editing_preedit_ = false;
     chinese_ = chinese;
     items_.clear();
     hits_.clear();
@@ -2731,18 +2789,47 @@ void CandidateWindow::Paint() {
         if (!badge_ && !url_ && preedit_layout_ && preedit_height_ > 0.0f) {
             const float px = kShadowMargin + 10.0f;
             const float py = top + 2.0f;
+            if (editing_preedit_) {
+                const D2D1_RECT_F pre_bg = D2D1::RectF(
+                    kShadowMargin + 5.0f, top + 2.0f,
+                    kShadowMargin + card_width_ - 5.0f,
+                    top + preedit_height_ + 1.5f);
+                D2D1_COLOR_F pfill = palette.accent;
+                pfill.a = dark_ ? 0.16f : 0.085f;
+                brush->SetColor(pfill);
+                target_->FillRoundedRectangle(
+                    D2D1::RoundedRect(pre_bg, 5.5f, 5.5f), brush);
+                D2D1_COLOR_F pstroke = palette.accent;
+                pstroke.a = dark_ ? 0.42f : 0.28f;
+                brush->SetColor(pstroke);
+                target_->DrawRoundedRectangle(
+                    D2D1::RoundedRect(pre_bg, 5.5f, 5.5f), brush, 0.9f);
+            }
+            const D2D1_RECT_F pre_clip = D2D1::RectF(
+                kShadowMargin + 8.0f, top + 1.0f,
+                kShadowMargin + card_width_ - 8.0f,
+                top + preedit_height_ + 2.0f);
+            target_->PushAxisAlignedClip(pre_clip,
+                                         D2D1_ANTIALIAS_MODE_ALIASED);
             brush->SetColor(palette.text);
-            target_->DrawTextLayout(D2D1::Point2F(px, py),
+            target_->DrawTextLayout(D2D1::Point2F(px - preedit_scroll_x_, py),
                                     preedit_layout_.Get(), brush);
             if (preedit_caret_x_ >= 0.0f) {
-                const float cx = px + preedit_caret_x_;
+                const float cx =
+                    std::clamp(px + preedit_caret_x_ - preedit_scroll_x_,
+                               pre_clip.left + 1.2f, pre_clip.right - 1.2f);
+                const float half_w = editing_preedit_ ? 1.15f : 0.7f;
                 const D2D1_RECT_F caret_bar = D2D1::RectF(
-                    cx - 0.9f, py + 3.5f, cx + 0.9f,
-                    py + preedit_height_ - 3.5f);
-                brush->SetColor(palette.accent);
+                    cx - half_w, py + (editing_preedit_ ? 2.8f : 4.2f),
+                    cx + half_w,
+                    py + preedit_height_ - (editing_preedit_ ? 2.8f : 4.2f));
+                D2D1_COLOR_F cc = palette.accent;
+                if (!editing_preedit_) cc.a = dark_ ? 0.42f : 0.36f;
+                brush->SetColor(cc);
                 target_->FillRoundedRectangle(
-                    D2D1::RoundedRect(caret_bar, 0.9f, 0.9f), brush);
+                    D2D1::RoundedRect(caret_bar, half_w, half_w), brush);
             }
+            target_->PopAxisAlignedClip();
             const float sep_y = std::floor(top + preedit_height_ + 2.0f) + 0.5f;
             brush->SetColor(palette.border);
             target_->DrawLine(
@@ -2757,11 +2844,18 @@ void CandidateWindow::Paint() {
             const bool is_hot = hot_ == static_cast<int>(i);
             if (is_selected) {
                 D2D1_COLOR_F fill = palette.accent;
-                fill.a = dark_ ? 0.24f : 0.13f;
+                fill.a = editing_preedit_ ? (dark_ ? 0.10f : 0.055f)
+                                          : (dark_ ? 0.24f : 0.13f);
                 brush->SetColor(fill);
                 target_->FillRoundedRectangle(
                     D2D1::RoundedRect(box.rect, 6.5f, 6.5f), brush);
-                if (vertical_) {
+                if (editing_preedit_) {
+                    D2D1_COLOR_F outline = palette.accent;
+                    outline.a = dark_ ? 0.30f : 0.20f;
+                    brush->SetColor(outline);
+                    target_->DrawRoundedRectangle(
+                        D2D1::RoundedRect(box.rect, 6.5f, 6.5f), brush, 0.85f);
+                } else if (vertical_) {
                     brush->SetColor(palette.accent);
                     const D2D1_RECT_F bar = D2D1::RectF(
                         box.rect.left + 2.0f, box.rect.top + 5.5f,
