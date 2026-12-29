@@ -196,12 +196,20 @@ static int parse_domain_str_v4(const char *s, size_t n) {
 }
 
 static int file_is_imebin_v2(const char *path) {
-    FILE *f = fopen(path, "rb");
+    FILE *f = NULL;
+#if defined(_WIN32)
+    wchar_t wpath[MAX_PATH * 2];
+    if (path && MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, MAX_PATH * 2) > 0) {
+        f = _wfopen(wpath, L"rb");
+    }
+#endif
+    if (!f && path) f = fopen(path, "rb");
     if (!f) return 0;
     char magic[8] = {0};
     size_t n = fread(magic, 1, 8, f);
     fclose(f);
-    return (n == 8 && memcmp(magic, "IMEB0002", 8) == 0);
+    return (n == 8 && (memcmp(magic, "IMEB0002", 8) == 0 ||
+                       memcmp(magic, "IMEB0003", 8) == 0));
 }
 
 static uint64_t now_tick_ms(void) {
@@ -344,7 +352,7 @@ static void try_load_v4_sidecar_assets(ime_v4_model_t *m4, const char *model_pat
 /* =========================================================================
  * Shared Read-Only Model Cache + Per-User Session Registry (V3 + V4)
  * ========================================================================= */
-#define MAX_MODELS   8
+#define MAX_MODELS   16
 #define MAX_SESSIONS 64
 
 typedef struct {

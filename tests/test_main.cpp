@@ -1436,6 +1436,41 @@ void TestCoreEngineEndToEnd() {
             expect_top("yongAI", "\xE7\x94\xA8" "AI");           // 用AI
             expect_top("wodePPT", "\xE6\x88\x91\xE7\x9A\x84" "PPT"); // 我的PPT
 
+            // (4b) V4.5 Engram polyphone priors, real-word cohesion, acronyms, keysmash guard,
+            //      and 1-shot Quanpin -> Jianpin cross-learning ("tijiao" -> "tj" == "提交")!
+            expect_top("quehaichengju", "\xE5\x8D\xB4\xE8\xBF\x98\xE6\x88\x90\xE5\x8F\xA5"); // 却还成句
+            expect_top("zheshiwdidi", "\xE8\xBF\x99\xE6\x98\xAF\xE6\x88\x91\xE5\xBC\x9F\xE5\xBC\x9F"); // 这是我弟弟
+            expect_top("wojiyigekuaidi", "\xE6\x88\x91\xE5\xAF\x84\xE4\xB8\x80\xE4\xB8\xAA\xE5\xBF\xAB\xE9\x80\x92"); // 我寄一个快递
+            expect_top("woguolai", "\xE6\x88\x91\xE8\xBF\x87\xE6\x9D\xA5"); // 我过来 (not 我国来)
+            expect_top("zhegetsfyouwenti", "\xE8\xBF\x99\xE4\xB8\xAA" "TSF" "\xE6\x9C\x89\xE9\x97\xAE\xE9\xA2\x98"); // 这个TSF有问题
+            expect_top("wodazideshihoujingchangchuxianbug",
+                       "\xE6\x88\x91\xE6\x89\x93\xE5\xAD\x97\xE7\x9A\x84\xE6\x97\xB6\xE5\x80\x99\xE7\xBB\x8F\xE5\xB8\xB8\xE5\x87\xBA\xE7\x8E\xB0" "bug");
+            {
+                // Keysmash "asdfghjkl" must NEVER hallucinate a 9-letter Chinese sentence at Slot #1
+                KeyResult ks = TypeAsciiWithCtx(engine, bug_sess, "asdfghjkl", "", "");
+                const auto kcs = FindCandidates(ks);
+                CHECK(!kcs.empty() && kcs[0].text.size() <= 4);
+                PressVKey(engine, bug_sess, VK_ESCAPE);
+
+                // 1-shot Quanpin commit "tijiao" -> "提交" immediately promotes "提交" to #1 on Jianpin "tj",
+                // and immediate idle Backspace undoes both Quanpin & Jianpin boosts cleanly!
+                KeyResult tj_pre = TypeAsciiWithCtx(engine, bug_sess, "tijiao", "", "");
+                const auto tj_pcs = FindCandidates(tj_pre);
+                CHECK(!tj_pcs.empty() && tj_pcs[0].text == "\xE6\x8F\x90\xE4\xBA\xA4"); // 提交
+                CHECK(FindCommit(PressVKey(engine, bug_sess, VK_SPACE)) == "\xE6\x8F\x90\xE4\xBA\xA4");
+
+                KeyResult tj_after = TypeAsciiWithCtx(engine, bug_sess, "tj", "", "");
+                const auto tj_acs = FindCandidates(tj_after);
+                CHECK(!tj_acs.empty() && tj_acs[0].text == "\xE6\x8F\x90\xE4\xBA\xA4"); // tj -> #1 提交!
+                PressVKey(engine, bug_sess, VK_ESCAPE);
+
+                PressVKey(engine, bug_sess, VK_BACK); // undo last commit ("提交")
+                KeyResult tj_undone = TypeAsciiWithCtx(engine, bug_sess, "tj", "", "");
+                const auto tj_ucs = FindCandidates(tj_undone);
+                CHECK(!tj_ucs.empty() && tj_ucs[0].text != "\xE6\x8F\x90\xE4\xBA\xA4");
+                PressVKey(engine, bug_sess, VK_ESCAPE);
+            }
+
             // (5) Multi-session state isolation in pime-neural-context
             const SessionId iso_sess =
                 engine.OpenSession(nullptr, L"Code.exe", PIME_FIELD_TEXT, 0);
