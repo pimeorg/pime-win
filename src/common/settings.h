@@ -16,7 +16,7 @@ struct Settings {
     // 0 = candidate-first (horizontal: Left/Right select, Up/Down page;
     //     vertical: Up/Down select, Left/Right page; Ctrl+Left/Right move caret),
     // 1 = edit-first (Up/Down select, Left/Right move pinyin caret).
-    uint32_t arrow_mode = 0;
+    uint32_t arrow_mode = 1;
 };
 
 Settings LoadSettings();

@@ -208,6 +208,7 @@ struct CoreEngine::Impl {
     bool remember_app_mode = true;
     bool space_selects = true;
     bool number_selects = true;
+    bool inline_digits = false;
     bool minus_equal_paging = true;
     int mode_toggle_key = 0;
     int enter_action = 0;
@@ -376,8 +377,10 @@ struct CoreEngine::Impl {
                                                         pa.begin(), pa.end());
                 };
                 std::unordered_map<std::string, std::string> shipped_vers;
+                std::unordered_map<std::string, const ChainPlugin*> shipped_map;
                 for (const auto& sp : shipped_doc.plugins) {
                     shipped_vers[sp.id] = sp.version;
+                    shipped_map[sp.id] = &sp;
                 }
                 bool has_shipped_neural = shipped_vers.count("pime-neural-context") != 0;
                 bool user_has_neural = false;
@@ -394,17 +397,70 @@ struct CoreEngine::Impl {
                     ReadFileBytes(shipped, &bytes);
                 } else {
                     bool upgraded = false;
+                    auto merge_new_settings = [&](ChainPlugin& target,
+                                                  const ChainPlugin& src) {
+                        for (const auto& ss : src.settings) {
+                            bool exists = false;
+                            for (const auto& us : target.settings) {
+                                if (us.key == ss.key) {
+                                    exists = true;
+                                    break;
+                                }
+                            }
+                            if (!exists) {
+                                target.settings.push_back(ss);
+                                upgraded = true;
+                            }
+                        }
+                        if (src.after_set &&
+                            (!target.after_set || target.after != src.after)) {
+                            target.after_set = true;
+                            target.after = src.after;
+                            upgraded = true;
+                        }
+                    };
                     for (auto& up : user_doc.plugins) {
                         auto it = shipped_vers.find(up.id);
                         if (it != shipped_vers.end() && newer_ver(it->second, up.version)) {
                             up.version = it->second;
                             upgraded = true;
                         }
+                        auto sit = shipped_map.find(up.id);
+                        if (sit != shipped_map.end()) {
+                            merge_new_settings(up, *sit->second);
+                        }
                     }
                     for (auto& dp : user_doc.disabled) {
                         auto it = shipped_vers.find(dp.id);
                         if (it != shipped_vers.end() && newer_ver(it->second, dp.version)) {
                             dp.version = it->second;
+                            upgraded = true;
+                        }
+                        auto sit = shipped_map.find(dp.id);
+                        if (sit != shipped_map.end()) {
+                            merge_new_settings(dp, *sit->second);
+                        }
+                    }
+                    int s_punct = -1, s_parse = -1;
+                    for (size_t i = 0; i < shipped_doc.plugins.size(); ++i) {
+                        if (shipped_doc.plugins[i].id == "pime-punctuation-zh")
+                            s_punct = static_cast<int>(i);
+                        if (shipped_doc.plugins[i].id == "pime-pinyin-parse")
+                            s_parse = static_cast<int>(i);
+                    }
+                    if (s_punct >= 0 && s_parse >= 0 && s_punct < s_parse) {
+                        int u_punct = -1, u_parse = -1;
+                        for (size_t i = 0; i < user_doc.plugins.size(); ++i) {
+                            if (user_doc.plugins[i].id == "pime-punctuation-zh")
+                                u_punct = static_cast<int>(i);
+                            if (user_doc.plugins[i].id == "pime-pinyin-parse")
+                                u_parse = static_cast<int>(i);
+                        }
+                        if (u_punct >= 0 && u_parse >= 0 && u_parse < u_punct) {
+                            ChainPlugin moved = std::move(user_doc.plugins[u_punct]);
+                            user_doc.plugins.erase(user_doc.plugins.begin() + u_punct);
+                            user_doc.plugins.insert(user_doc.plugins.begin() + u_parse,
+                                                    std::move(moved));
                             upgraded = true;
                         }
                     }
@@ -525,6 +581,7 @@ struct CoreEngine::Impl {
         const char* keymap = "pime-keymap-default";
         space_selects = read_bool(keymap, "space_selects_candidate", true);
         number_selects = read_bool(keymap, "number_selects_candidate", true);
+        inline_digits = read_bool(keymap, "inline_digits", false);
         minus_equal_paging = read_bool(keymap, "minus_equal_paging", true);
         mode_toggle_key = 0;
         found = 0;
@@ -1286,6 +1343,10 @@ bool CoreEngine::space_selects() const {
 
 bool CoreEngine::number_selects() const {
     return impl_ ? impl_->number_selects : true;
+}
+
+bool CoreEngine::inline_digits() const {
+    return impl_ ? impl_->inline_digits : false;
 }
 
 bool CoreEngine::minus_equal_paging() const {

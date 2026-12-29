@@ -102,7 +102,9 @@ public:
 
     void ShowCandidates(const std::vector<CandidateItem>& items, int page,
                         bool has_prev, bool has_next, const RECT& caret,
-                        int selected = -1);
+                        int selected = -1,
+                        const std::wstring& preedit = std::wstring(),
+                        uint32_t preedit_cursor = 0);
     void ShowUrl(const std::wstring& text, const RECT& caret);
     void ShowModeBadge(bool chinese, const RECT& caret);
 
@@ -225,6 +227,10 @@ private:
     float preview_max_scroll_ = 0.0f;
 
     std::wstring url_text_;
+    std::wstring preedit_;
+    uint32_t preedit_cursor_ = 0;
+    float preedit_height_ = 0.0f;
+    float preedit_caret_x_ = -1.0f;
     std::wstring query_;
     uint32_t filter_ = 0;
     int tab_counts_[6] = {-1, -1, -1, -1, -1, -1};
@@ -267,6 +273,8 @@ private:
     Microsoft::WRL::ComPtr<IWICImagingFactory> wic_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> text_format_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> text_bold_format_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> preedit_format_;
+    Microsoft::WRL::ComPtr<IDWriteTextLayout> preedit_layout_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> label_format_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> comment_format_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> center_small_format_;

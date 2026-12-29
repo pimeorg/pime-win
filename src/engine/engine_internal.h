@@ -50,6 +50,7 @@ struct SessionUi {
     int clipboard_tab_counts[6] = {-1, -1, -1, -1, -1, -1};
     uint32_t selected = 0;
     std::string composition;
+    uint32_t composition_cursor = 0;
     std::vector<CandidateItem> all_items;
     std::vector<CandidateItem> items;
     uint32_t page_start = 0;

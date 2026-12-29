@@ -321,11 +321,15 @@ InputState CurrentInputState(const SessionUi& ui) {
         state.claim = kKeyClassLetter | kKeyClassDigit | kKeyClassSpace |
                       kKeyClassEnter | kKeyClassEscape | kKeyClassBackspace |
                       kKeyClassDelete | kKeyClassArrow | kKeyClassPaging |
-                      kKeyClassHomeEnd | kKeyClassPrintable;
-        // Ctrl+Left/Right always move the pinyin caret inside preedit, even
-        // when plain arrows are bound to candidate selection/paging.
+                      kKeyClassHomeEnd | kKeyClassTab | kKeyClassPrintable;
+        // Ctrl+Left/Right and Shift+Tab jump across Pinyin syllables; Alt+1..9
+        // directly pick candidate slots even when top-row 0..9 mix inline digits.
         state.claim_keys.push_back(InputClaimKey{VK_LEFT, 2});
         state.claim_keys.push_back(InputClaimKey{VK_RIGHT, 2});
+        state.claim_keys.push_back(InputClaimKey{VK_TAB, 1});
+        for (uint32_t k = '1'; k <= '9'; ++k) {
+            state.claim_keys.push_back(InputClaimKey{k, 4});
+        }
     } else {
         // Idle Chinese: start a preedit or convert a mark. Space, digits and
         // Enter would only be handed back unchanged, so they stay with the app.
@@ -364,6 +368,7 @@ std::vector<UiCommand> ApplyCommands(SessionId session, const std::vector<UiComm
     std::vector<UiCommand> host;
     std::vector<CandidateItem> items;
     std::string composition;
+    uint32_t composition_cursor = 0;
     bool composition_changed = false;
     bool show = false;
     bool hide = false;
@@ -414,11 +419,13 @@ std::vector<UiCommand> ApplyCommands(SessionId session, const std::vector<UiComm
                 break;
             case UiKind::Composition:
                 composition = command.text;
+                composition_cursor = command.cursor;
                 composition_changed = true;
                 host.push_back(command);
                 break;
             case UiKind::Commit:
                 composition.clear();
+                composition_cursor = 0;
                 composition_changed = true;
                 if (IsClipboardSentinel(command.text)) {
                     ClipFields fields;
@@ -464,6 +471,7 @@ std::vector<UiCommand> ApplyCommands(SessionId session, const std::vector<UiComm
         if (composition_changed) {
             if (composition != ui.composition) ui.page = 0;
             ui.composition = std::move(composition);
+            ui.composition_cursor = composition_cursor;
         }
         if (strip_set) {
             ui.url_mode = !strip_text.empty();
@@ -558,6 +566,7 @@ void HideStrip(SessionId session) {
             it->second.clipboard_filter = 0;
             it->second.clipboard_first = 0;
             it->second.composition.clear();
+            it->second.composition_cursor = 0;
             it->second.url_mode = false;
             it->second.url_text.clear();
         }
@@ -636,8 +645,18 @@ void Render(SessionId session, bool badge) {
                 IsVMode(ui.composition)
             ? -1
             : static_cast<int>(ui.selected);
+    std::wstring wide_preedit;
+    uint32_t wide_cursor = 0;
+    if (!ui.composition.empty() && !IsVMode(ui.composition)) {
+        const uint32_t clamped_cur = std::min<uint32_t>(
+            ui.composition_cursor, static_cast<uint32_t>(ui.composition.size()));
+        wide_preedit = ToWide(ui.composition);
+        wide_cursor = static_cast<uint32_t>(
+            ToWide(ui.composition.substr(0, clamped_cur)).size());
+    }
     g_window.ShowCandidates(ui.items, static_cast<int>(ui.page), ui.page > 0,
-                            ui.has_next, caret, selected);
+                            ui.has_next, caret, selected, wide_preedit,
+                            wide_cursor);
     g_shown = session;
 }
 
@@ -697,6 +716,7 @@ std::vector<UiCommand> ChangeMode(SessionId session, bool chinese,
                 commands.push_back(std::move(command));
             }
             ui.composition.clear();
+            ui.composition_cursor = 0;
             ClearCandidates(ui);
             ui.clipboard_mode = false;
             ui.clipboard_standalone = false;
@@ -1328,6 +1348,7 @@ void HandleMessage(Client* client, const Message& request) {
             bool literal = false;
             const bool space_selects = CoreEngine::Instance().space_selects();
             const bool number_selects = CoreEngine::Instance().number_selects();
+            const bool inline_digits = CoreEngine::Instance().inline_digits();
             const bool minus_equal =
                 CoreEngine::Instance().minus_equal_paging();
             const int toggle_key = CoreEngine::Instance().mode_toggle_key();
@@ -1349,17 +1370,25 @@ void HandleMessage(Client* client, const Message& request) {
                             ui.page_start + ui.selected);
                     }
                     int digit = 0;
-                    if ((event.modifiers & 1) == 0 &&
-                        event.text.size() == 1 && event.text[0] >= '1' &&
-                        event.text[0] <= '9') {
-                        digit = event.text[0] - '0';
-                    } else if (event.keycode >= VK_NUMPAD1 &&
-                               event.keycode <= VK_NUMPAD9) {
+                    const bool plain_mods = (event.modifiers & (1 | 2 | 4 | 8)) == 0;
+                    const bool alt_only = event.modifiers == 4;
+                    const bool is_numpad_digit =
+                        plain_mods && event.keycode >= VK_NUMPAD1 &&
+                        event.keycode <= VK_NUMPAD9;
+                    const bool is_alt_digit =
+                        alt_only && event.keycode >= '1' && event.keycode <= '9';
+                    if (is_numpad_digit) {
                         digit = static_cast<int>(event.keycode - VK_NUMPAD1) + 1;
+                    } else if (is_alt_digit) {
+                        digit = static_cast<int>(event.keycode - '1') + 1;
+                    } else if (!inline_digits && plain_mods &&
+                               event.text.size() == 1 && event.text[0] >= '1' &&
+                               event.text[0] <= '9') {
+                        digit = event.text[0] - '0';
                     }
                     const bool is_zero =
-                        ((event.modifiers & 1) == 0 && event.text == "0") ||
-                        event.keycode == VK_NUMPAD0;
+                        event.keycode == VK_NUMPAD0 ||
+                        (!inline_digits && plain_mods && event.text == "0");
 
                     // Shift tap: the shell reports only the mechanical fact
                     // that another key was pressed while Shift was held; the
@@ -1410,13 +1439,20 @@ void HandleMessage(Client* client, const Message& request) {
                             ui.vertical ? VK_LEFT : VK_UP;
                         const uint32_t page_next =
                             ui.vertical ? VK_RIGHT : VK_DOWN;
+                        const bool digit_before_cursor =
+                            composing && ui.composition_cursor > 0 &&
+                            ui.composition_cursor <= ui.composition.size() &&
+                            ui.composition[ui.composition_cursor - 1] >= '0' &&
+                            ui.composition[ui.composition_cursor - 1] <= '9';
                         const bool is_minus_page =
                             minus_equal && !shifted && !v_lead &&
+                            !digit_before_cursor &&
                             (event.keycode == VK_OEM_MINUS ||
                              event.keycode == VK_SUBTRACT ||
                              event.text == "-");
                         const bool is_equal_page =
                             minus_equal && !shifted && !v_lead &&
+                            !digit_before_cursor &&
                             (event.keycode == VK_OEM_PLUS ||
                              event.keycode == VK_ADD ||
                              event.text == "=");
@@ -1432,9 +1468,8 @@ void HandleMessage(Client* client, const Message& request) {
                         if (composing && ctrl &&
                             (event.keycode == VK_LEFT ||
                              event.keycode == VK_RIGHT)) {
-                            // Ctrl+Left/Right edit the pinyin caret inside the
-                            // parse plugin in both arrow modes.
-                            event.modifiers &= ~2u;
+                            // Ctrl+Left/Right jump across Pinyin syllables in
+                            // both arrow modes (preserved for pime-keymap-default).
                             ui.page = 0;
                         } else if (list_up && !ctrl &&
                                    (event.keycode == step_prev ||
@@ -1516,7 +1551,8 @@ void HandleMessage(Client* client, const Message& request) {
                                    (event.keycode == VK_LEFT ||
                                     event.keycode == VK_RIGHT ||
                                     event.keycode == VK_HOME ||
-                                    event.keycode == VK_END)) {
+                                    event.keycode == VK_END ||
+                                    event.keycode == VK_TAB)) {
                             ui.page = 0;
                         }
                     }
@@ -1654,6 +1690,7 @@ void HandleMessage(Client* client, const Message& request) {
                         ui.url_mode = false;
                         ui.url_text.clear();
                         ui.composition.clear();
+                        ui.composition_cursor = 0;
                         ClearCandidates(ui);
                         ui.clipboard_mode = false;
                         ui.clipboard_standalone = false;
@@ -1700,6 +1737,7 @@ void HandleMessage(Client* client, const Message& request) {
                 if (it != g_ui.end()) {
                     was_clip = it->second.clipboard_mode;
                     it->second.composition.clear();
+                    it->second.composition_cursor = 0;
                     it->second.url_mode = false;
                     it->second.url_text.clear();
                     ClearCandidates(it->second);

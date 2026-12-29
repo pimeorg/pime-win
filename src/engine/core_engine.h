@@ -153,6 +153,7 @@ public:
     bool remember_app_mode() const;
     bool space_selects() const;
     bool number_selects() const;
+    bool inline_digits() const;
     bool minus_equal_paging() const;
     int mode_toggle_key() const;  // 0 both Shift, 1 LShift, 2 RShift, 3 none
     int enter_action() const;     // 0 raw, 1 candidate, 2 clear

@@ -359,12 +359,56 @@ typedef struct {
     int used;
     int is_v4;
     char path[512];
+    uint64_t file_size;
+    uint64_t file_hash;
     char ext_dicts_dir[512];
     uint64_t last_sync_ms;
     ime_model_t *model;
     ime_v4_model_t *model_v4;
     int refcount;
 } cached_model_t;
+
+static int compute_model_file_sig(const char *path, uint64_t *out_size, uint64_t *out_hash) {
+    *out_size = 0;
+    *out_hash = 0;
+    if (!path || !path[0]) return 0;
+    FILE *fp = NULL;
+#if defined(_WIN32)
+    wchar_t wpath[MAX_PATH * 2];
+    if (MultiByteToWideChar(CP_UTF8, 0, path, -1, wpath, MAX_PATH * 2) > 0) {
+        fp = _wfopen(wpath, L"rb");
+    }
+#endif
+    if (!fp) fp = fopen(path, "rb");
+    if (!fp) return 0;
+#if defined(_WIN32)
+    if (_fseeki64(fp, 0, SEEK_END) != 0) { fclose(fp); return 0; }
+    int64_t sz = (int64_t)_ftelli64(fp);
+#else
+    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return 0; }
+    int64_t sz = (int64_t)ftell(fp);
+#endif
+    if (sz < 256) { fclose(fp); return 0; }
+    uint64_t h = 14695981039346656037ull ^ (uint64_t)sz;
+    uint8_t buf[512];
+    int64_t offs[3] = { 0, sz / 2, sz > 512 ? (sz - 512) : 0 };
+    for (int k = 0; k < 3; k++) {
+#if defined(_WIN32)
+        _fseeki64(fp, offs[k], SEEK_SET);
+#else
+        fseek(fp, (long)offs[k], SEEK_SET);
+#endif
+        size_t got = fread(buf, 1, sizeof(buf), fp);
+        for (size_t i = 0; i < got; i++) {
+            h ^= (uint64_t)buf[i];
+            h *= 1099511628211ull;
+        }
+    }
+    fclose(fp);
+    *out_size = (uint64_t)sz;
+    *out_hash = h;
+    return 1;
+}
 
 typedef struct {
     int used;
@@ -474,10 +518,18 @@ static pime_status backend_load(const uint8_t *desc, uint32_t len, uint64_t *out
     }
     if (!model_path[0]) return PIME_INVALID;
 
+    uint64_t fsize = 0, fhash = 0;
+    int has_sig = compute_model_file_sig(model_path, &fsize, &fhash);
+
     lock_acq(&g_lock);
     int midx = -1;
     for (int i = 0; i < MAX_MODELS; i++) {
-        if (g_models[i].used && strcmp(g_models[i].path, model_path) == 0) { midx = i; break; }
+        if (!g_models[i].used) continue;
+        if (strcmp(g_models[i].path, model_path) == 0 ||
+            (has_sig && fsize > 0 && g_models[i].file_size == fsize && g_models[i].file_hash == fhash)) {
+            midx = i;
+            break;
+        }
     }
     if (midx < 0) {
         for (int i = 0; i < MAX_MODELS; i++) if (!g_models[i].used) { midx = i; break; }
@@ -497,6 +549,8 @@ static pime_status backend_load(const uint8_t *desc, uint32_t len, uint64_t *out
             g_models[midx].used = 1;
             g_models[midx].is_v4 = 1;
             snprintf(g_models[midx].path, sizeof(g_models[midx].path), "%s", model_path);
+            g_models[midx].file_size = fsize;
+            g_models[midx].file_hash = fhash;
             g_models[midx].model = NULL;
             g_models[midx].model_v4 = m4;
             g_models[midx].refcount = 0;
@@ -506,6 +560,8 @@ static pime_status backend_load(const uint8_t *desc, uint32_t len, uint64_t *out
             g_models[midx].used = 1;
             g_models[midx].is_v4 = 0;
             snprintf(g_models[midx].path, sizeof(g_models[midx].path), "%s", model_path);
+            g_models[midx].file_size = fsize;
+            g_models[midx].file_hash = fhash;
             g_models[midx].model = m;
             g_models[midx].model_v4 = NULL;
             g_models[midx].refcount = 0;

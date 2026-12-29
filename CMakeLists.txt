@@ -174,7 +174,7 @@ target_include_directories(pime_ml_ime PRIVATE
 target_compile_definitions(pime_ml_ime PRIVATE
     PIME_SHARED PIME_CORE_BUILD _CRT_SECURE_NO_WARNINGS
 )
-target_compile_options(pime_ml_ime PRIVATE /utf-8 /W3)
+target_compile_options(pime_ml_ime PRIVATE /utf-8 /W3 /O2 /arch:AVX2)
 set_target_properties(pime_ml_ime PROPERTIES
     C_STANDARD 11
     OUTPUT_NAME "pime_ml_ime"

@@ -374,6 +374,11 @@ struct ime_v4_user_dict {
     int undo_jp2_new;
 };
 
+#define V4_TREE_LG_CAP    2048
+#define V4_TREE_CHUNK     128
+#define V4_TREE_KV_CHUNKS (V4_MAX_TREE_NODES / V4_TREE_CHUNK)
+#define V4_TREE_LG_CHUNKS (V4_TREE_LG_CAP / V4_TREE_CHUNK)
+
 struct ime_v4_ctx {
     const ime_v4_model_t *m;
     v4_pool_t pool;
@@ -388,19 +393,19 @@ struct ime_v4_ctx {
     float *k_cache;
     float *v_cache;
 
-    /* Prefix-tree KV-cache slab: [V4_MAX_TREE_NODES, n_layers, kv_dim] */
-    float *tree_k;
-    float *tree_v;
+    /* On-demand non-moving chunked Prefix-tree KV-cache slabs (128 nodes/chunk) */
+    float *tree_k_chunks[V4_TREE_KV_CHUNKS];
+    float *tree_v_chunks[V4_TREE_KV_CHUNKS];
     int tree_parent[V4_MAX_TREE_NODES];
     int tree_depth[V4_MAX_TREE_NODES];
     uint16_t tree_tok[V4_MAX_TREE_NODES];
     int tree_n;
-    /* Persistent streaming prefix-tree logits cache (reused across keystrokes!) */
+    /* On-demand FP16 streaming prefix-tree logits cache (reused across keystrokes!) */
     int tree_base_len;
     uint64_t tree_base_hash;
-    float *tree_lg;     /* [TREE_LG_CAP, vocab_size] */
-    float *tree_lse;    /* [TREE_LG_CAP] */
-    uint8_t *tree_lg_ok;/* [TREE_LG_CAP] */
+    uint16_t *tree_lg_chunks[V4_TREE_LG_CHUNKS]; /* [chunk][V4_TREE_CHUNK, vocab_size] FP16 */
+    float *tree_lse;    /* [V4_TREE_LG_CAP] */
+    uint8_t *tree_lg_ok;/* [V4_TREE_LG_CAP] */
 
     /* Scratch buffers */
     float *x;
@@ -418,11 +423,10 @@ struct ime_v4_ctx {
     float *last_hidden;
     float *last_logits;
     float *tmp_logits;
+    float *cur_beam_lg; /* Active parent beam unpacked FP32 logits (56 KB, L1/L2 hot) */
     int has_logits;
     char last_preedit[256];
 };
-
-#define V4_TREE_LG_CAP 2048
 
 /* =========================================================================
  * Lightweight Persistent Worker Pool (Zero Idle CPU, Fast Spin-Wake)
@@ -1807,7 +1811,158 @@ static inline float hsum256_ps(__m256 v) {
     s4 = _mm_add_ss(s4, _mm_shuffle_ps(s4, s4, 1));
     return _mm_cvtss_f32(s4);
 }
+
+static inline float hmax256_ps(__m256 v) {
+    __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+    m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+    m4 = _mm_max_ss(m4, _mm_shuffle_ps(m4, m4, 1));
+    return _mm_cvtss_f32(m4);
+}
 #endif
+
+/* IEEE-754 Half-Precision (FP16) Pack/Unpack for 50% Smaller Cached Logits */
+static inline uint16_t v4_f32_to_f16_scalar(float f) {
+    uint32_t u;
+    memcpy(&u, &f, 4);
+    uint32_t sign = (u >> 16) & 0x8000u;
+    int32_t exp = (int32_t)((u >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = u & 0x7FFFFFu;
+    if (exp <= 0) {
+        if (exp < -10) return (uint16_t)sign;
+        mant = (mant | 0x800000u) >> (1 - exp);
+        return (uint16_t)(sign | ((mant + 0x1000u) >> 13));
+    }
+    if (exp >= 31) return (uint16_t)(sign | 0x7BFFu);
+    uint32_t rounded = mant + 0x1000u;
+    if (rounded & 0x800000u) {
+        rounded = 0;
+        if (++exp >= 31) return (uint16_t)(sign | 0x7BFFu);
+    }
+    return (uint16_t)(sign | ((uint32_t)exp << 10) | (rounded >> 13));
+}
+
+static inline float v4_f16_to_f32_scalar(uint16_t h) {
+    uint32_t sign = ((uint32_t)(h & 0x8000u)) << 16;
+    uint32_t exp = (h >> 10) & 0x1Fu;
+    uint32_t mant = h & 0x03FFu;
+    uint32_t u;
+    if (exp == 0) {
+        if (mant == 0) {
+            u = sign;
+        } else {
+            exp = 1;
+            while ((mant & 0x0400u) == 0) { mant <<= 1; exp--; }
+            mant &= 0x03FFu;
+            u = sign | ((exp + 127 - 15) << 23) | (mant << 13);
+        }
+    } else if (exp == 31) {
+        u = sign | 0x7F800000u | (mant << 13);
+    } else {
+        u = sign | ((exp + 127 - 15) << 23) | (mant << 13);
+    }
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+static void v4_pack_fp16_row(uint16_t *dst, const float *src, uint32_t n) {
+    uint32_t i = 0;
+#if defined(__AVX2__) && (defined(_MSC_VER) || defined(__F16C__))
+    for (; i + 8 <= n; i += 8) {
+        __m256 vf = _mm256_loadu_ps(src + i);
+        __m128i vh = _mm256_cvtps_ph(vf, _MM_FROUND_TO_NEAREST_INT);
+        _mm_storeu_si128((__m128i *)(dst + i), vh);
+    }
+#endif
+    for (; i < n; i++) dst[i] = v4_f32_to_f16_scalar(src[i]);
+}
+
+static void v4_unpack_fp16_row(float *dst, const uint16_t *src, uint32_t n) {
+    uint32_t i = 0;
+#if defined(__AVX2__) && (defined(_MSC_VER) || defined(__F16C__))
+    for (; i + 8 <= n; i += 8) {
+        __m128i vh = _mm_loadu_si128((const __m128i *)(src + i));
+        _mm256_storeu_ps(dst + i, _mm256_cvtph_ps(vh));
+    }
+#endif
+    for (; i < n; i++) dst[i] = v4_f16_to_f32_scalar(src[i]);
+}
+
+/* Per-32-group INT8 dynamic activation quantization for 4x faster AVX2 maddubs GEMV */
+#define V4_MAX_Q8_COLS 2048
+#define V4_MT_MAC_MIN  360000ULL
+
+typedef struct {
+    int valid;
+    uint32_t cols;
+    int8_t q[V4_MAX_Q8_COLS];
+    uint8_t aq[V4_MAX_Q8_COLS];
+    int8_t q_eo[V4_MAX_Q8_COLS];
+    float sx[V4_MAX_Q8_COLS / 32];
+    int32_t sum_q[V4_MAX_Q8_COLS / 32];
+} v4_q8_vec_t;
+
+static void quantize_x_g32(v4_q8_vec_t *qx, const float *x, uint32_t cols) {
+#if defined(__AVX2__)
+    if (cols == 0 || (cols & 31u) != 0 || cols > V4_MAX_Q8_COLS) {
+        qx->valid = 0;
+        return;
+    }
+    qx->valid = 1;
+    qx->cols = cols;
+    uint32_t ng = cols >> 5;
+    const __m256 sign_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7FFFFFFF));
+    const __m256i vmin = _mm256_set1_epi32(-127);
+    const __m256i vmax = _mm256_set1_epi32(127);
+    for (uint32_t g = 0; g < ng; g++) {
+        const float *xg = x + (size_t)g * 32;
+        __m256 x0 = _mm256_loadu_ps(xg);
+        __m256 x1 = _mm256_loadu_ps(xg + 8);
+        __m256 x2 = _mm256_loadu_ps(xg + 16);
+        __m256 x3 = _mm256_loadu_ps(xg + 24);
+        __m256 m01 = _mm256_max_ps(_mm256_and_ps(x0, sign_mask), _mm256_and_ps(x1, sign_mask));
+        __m256 m23 = _mm256_max_ps(_mm256_and_ps(x2, sign_mask), _mm256_and_ps(x3, sign_mask));
+        float amax = hmax256_ps(_mm256_max_ps(m01, m23));
+        int8_t *dq = qx->q + (size_t)g * 32;
+        uint8_t *daq = qx->aq + (size_t)g * 32;
+        int8_t *deo = qx->q_eo + (size_t)g * 32;
+        if (amax < 1e-12f) {
+            qx->sx[g] = 0.0f;
+            qx->sum_q[g] = 0;
+            memset(dq, 0, 32);
+            memset(daq, 0, 32);
+            memset(deo, 0, 32);
+            continue;
+        }
+        qx->sx[g] = amax * (1.0f / 127.0f);
+        __m256 vinv = _mm256_set1_ps(127.0f / amax);
+        __m256i i0 = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(x0, vinv)), vmin), vmax);
+        __m256i i1 = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(x1, vinv)), vmin), vmax);
+        __m256i i2 = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(x2, vinv)), vmin), vmax);
+        __m256i i3 = _mm256_min_epi32(_mm256_max_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(x3, vinv)), vmin), vmax);
+        int32_t tmp[32];
+        _mm256_storeu_si256((__m256i *)(tmp), i0);
+        _mm256_storeu_si256((__m256i *)(tmp + 8), i1);
+        _mm256_storeu_si256((__m256i *)(tmp + 16), i2);
+        _mm256_storeu_si256((__m256i *)(tmp + 24), i3);
+        int32_t sq = 0;
+        for (int j = 0; j < 32; j++) {
+            int32_t v = tmp[j];
+            sq += v;
+            dq[j] = (int8_t)v;
+            daq[j] = (uint8_t)(v < 0 ? -v : v);
+        }
+        for (int k = 0; k < 16; k++) {
+            deo[k] = dq[2 * k];
+            deo[16 + k] = dq[2 * k + 1];
+        }
+        qx->sum_q[g] = sq;
+    }
+#else
+    (void)x; (void)cols;
+    qx->valid = 0;
+#endif
+}
 
 static void matvec_w8_range(float *y, const w8_mat_t *M, const float *x, uint32_t r0, uint32_t r1, const float *bias) {
     uint32_t cols = M->cols;
@@ -1959,10 +2114,163 @@ static void matvec_q4_range(float *y, const q4_mat_t *M, const float *x, uint32_
     }
 }
 
+#if defined(__AVX2__)
+static void matvec_w8_q8_range(float *y, const w8_mat_t *M, const v4_q8_vec_t *qx, uint32_t r0, uint32_t r1, const float *bias) {
+    uint32_t cols = M->cols;
+    uint32_t ng = cols >> 5;
+    uint32_t r = r0;
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    const __m256i min127 = _mm256_set1_epi8(-127);
+    for (; r + 4 <= r1; r += 4) {
+        const int8_t *row0 = M->q + (size_t)r * cols;
+        const int8_t *row1 = row0 + cols;
+        const int8_t *row2 = row1 + cols;
+        const int8_t *row3 = row2 + cols;
+        __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+        __m256 acc2 = _mm256_setzero_ps(), acc3 = _mm256_setzero_ps();
+        for (uint32_t g = 0; g < ng; g++) {
+            float sxg = qx->sx[g];
+            if (sxg == 0.0f) continue;
+            size_t off = (size_t)g * 32;
+            __m256i ax32 = _mm256_loadu_si256((const __m256i *)(qx->aq + off));
+            __m256i qx32 = _mm256_loadu_si256((const __m256i *)(qx->q  + off));
+            __m256 vsx = _mm256_set1_ps(sxg);
+
+            __m256i w0 = _mm256_max_epi8(_mm256_loadu_si256((const __m256i *)(row0 + off)), min127);
+            __m256i w1 = _mm256_max_epi8(_mm256_loadu_si256((const __m256i *)(row1 + off)), min127);
+            __m256i w2 = _mm256_max_epi8(_mm256_loadu_si256((const __m256i *)(row2 + off)), min127);
+            __m256i w3 = _mm256_max_epi8(_mm256_loadu_si256((const __m256i *)(row3 + off)), min127);
+
+            __m256i p0 = _mm256_madd_epi16(_mm256_maddubs_epi16(ax32, _mm256_sign_epi8(w0, qx32)), ones16);
+            __m256i p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(ax32, _mm256_sign_epi8(w1, qx32)), ones16);
+            __m256i p2 = _mm256_madd_epi16(_mm256_maddubs_epi16(ax32, _mm256_sign_epi8(w2, qx32)), ones16);
+            __m256i p3 = _mm256_madd_epi16(_mm256_maddubs_epi16(ax32, _mm256_sign_epi8(w3, qx32)), ones16);
+
+            acc0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p0), vsx, acc0);
+            acc1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p1), vsx, acc1);
+            acc2 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p2), vsx, acc2);
+            acc3 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p3), vsx, acc3);
+        }
+        y[r]     = hsum256_ps(acc0) * M->scales[r]     + (bias ? bias[r]     : 0.0f);
+        y[r + 1] = hsum256_ps(acc1) * M->scales[r + 1] + (bias ? bias[r + 1] : 0.0f);
+        y[r + 2] = hsum256_ps(acc2) * M->scales[r + 2] + (bias ? bias[r + 2] : 0.0f);
+        y[r + 3] = hsum256_ps(acc3) * M->scales[r + 3] + (bias ? bias[r + 3] : 0.0f);
+    }
+    for (; r < r1; r++) {
+        const int8_t *row = M->q + (size_t)r * cols;
+        __m256 acc = _mm256_setzero_ps();
+        for (uint32_t g = 0; g < ng; g++) {
+            float sxg = qx->sx[g];
+            if (sxg == 0.0f) continue;
+            size_t off = (size_t)g * 32;
+            __m256i ax32 = _mm256_loadu_si256((const __m256i *)(qx->aq + off));
+            __m256i qx32 = _mm256_loadu_si256((const __m256i *)(qx->q  + off));
+            __m256i w = _mm256_max_epi8(_mm256_loadu_si256((const __m256i *)(row + off)), min127);
+            __m256i p = _mm256_madd_epi16(_mm256_maddubs_epi16(ax32, _mm256_sign_epi8(w, qx32)), ones16);
+            acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), _mm256_set1_ps(sxg), acc);
+        }
+        y[r] = hsum256_ps(acc) * M->scales[r] + (bias ? bias[r] : 0.0f);
+    }
+}
+
+static void matvec_q4_q8_range(float *y, const q4_mat_t *M, const v4_q8_vec_t *qx, uint32_t r0, uint32_t r1) {
+    uint32_t cols = M->cols;
+    uint32_t ng = cols >> 5;
+    uint32_t half_cols = cols >> 1;
+    uint32_t r = r0;
+    const __m256i mask0f = _mm256_set1_epi8(0x0F);
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    for (; r + 4 <= r1; r += 4) {
+        const uint8_t *prow0 = M->packed + (size_t)r * half_cols;
+        const uint8_t *prow1 = prow0 + half_cols;
+        const uint8_t *prow2 = prow1 + half_cols;
+        const uint8_t *prow3 = prow2 + half_cols;
+        const float *srow0 = M->scales + (size_t)r * ng;
+        const float *srow1 = srow0 + ng;
+        const float *srow2 = srow1 + ng;
+        const float *srow3 = srow2 + ng;
+        __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+        __m256 acc2 = _mm256_setzero_ps(), acc3 = _mm256_setzero_ps();
+        for (uint32_t g = 0; g < ng; g++) {
+            float sxg = qx->sx[g];
+            if (sxg == 0.0f) continue;
+            __m256i qxeo = _mm256_loadu_si256((const __m256i *)(qx->q_eo + (size_t)g * 32));
+            __m256i vbias = _mm256_set1_epi32(-qx->sum_q[g]);
+            size_t poff = (size_t)g * 16;
+
+            __m128i b0 = _mm_loadu_si128((const __m128i *)(prow0 + poff));
+            __m128i b1 = _mm_loadu_si128((const __m128i *)(prow1 + poff));
+            __m128i b2 = _mm_loadu_si128((const __m128i *)(prow2 + poff));
+            __m128i b3 = _mm_loadu_si128((const __m128i *)(prow3 + poff));
+
+            __m256i u0 = _mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16(b0, 4), b0), mask0f);
+            __m256i u1 = _mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16(b1, 4), b1), mask0f);
+            __m256i u2 = _mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16(b2, 4), b2), mask0f);
+            __m256i u3 = _mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16(b3, 4), b3), mask0f);
+
+            __m256i p0 = _mm256_add_epi32(_mm256_madd_epi16(_mm256_maddubs_epi16(u0, qxeo), ones16), vbias);
+            __m256i p1 = _mm256_add_epi32(_mm256_madd_epi16(_mm256_maddubs_epi16(u1, qxeo), ones16), vbias);
+            __m256i p2 = _mm256_add_epi32(_mm256_madd_epi16(_mm256_maddubs_epi16(u2, qxeo), ones16), vbias);
+            __m256i p3 = _mm256_add_epi32(_mm256_madd_epi16(_mm256_maddubs_epi16(u3, qxeo), ones16), vbias);
+
+            acc0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p0), _mm256_set1_ps(srow0[g] * sxg), acc0);
+            acc1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p1), _mm256_set1_ps(srow1[g] * sxg), acc1);
+            acc2 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p2), _mm256_set1_ps(srow2[g] * sxg), acc2);
+            acc3 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p3), _mm256_set1_ps(srow3[g] * sxg), acc3);
+        }
+        y[r]     = hsum256_ps(acc0);
+        y[r + 1] = hsum256_ps(acc1);
+        y[r + 2] = hsum256_ps(acc2);
+        y[r + 3] = hsum256_ps(acc3);
+    }
+    for (; r < r1; r++) {
+        const uint8_t *prow = M->packed + (size_t)r * half_cols;
+        const float *srow = M->scales + (size_t)r * ng;
+        __m256 acc = _mm256_setzero_ps();
+        for (uint32_t g = 0; g < ng; g++) {
+            float sxg = qx->sx[g];
+            if (sxg == 0.0f) continue;
+            __m256i qxeo = _mm256_loadu_si256((const __m256i *)(qx->q_eo + (size_t)g * 32));
+            __m256i vbias = _mm256_set1_epi32(-qx->sum_q[g]);
+            __m128i b = _mm_loadu_si128((const __m128i *)(prow + (size_t)g * 16));
+            __m256i u = _mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16(b, 4), b), mask0f);
+            __m256i p = _mm256_add_epi32(_mm256_madd_epi16(_mm256_maddubs_epi16(u, qxeo), ones16), vbias);
+            acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), _mm256_set1_ps(srow[g] * sxg), acc);
+        }
+        y[r] = hsum256_ps(acc);
+    }
+}
+#endif
+
+static inline void dispatch_matvec_q4(float *y, const q4_mat_t *M, const float *x, const v4_q8_vec_t *qx, uint32_t r0, uint32_t r1) {
+#if defined(__AVX2__)
+    if (qx && qx->valid && qx->cols == M->cols) {
+        matvec_q4_q8_range(y, M, qx, r0, r1);
+        return;
+    }
+#else
+    (void)qx;
+#endif
+    matvec_q4_range(y, M, x, r0, r1);
+}
+
+static inline void dispatch_matvec_w8(float *y, const w8_mat_t *M, const float *x, const v4_q8_vec_t *qx, uint32_t r0, uint32_t r1, const float *bias) {
+#if defined(__AVX2__)
+    if (qx && qx->valid && qx->cols == M->cols) {
+        matvec_w8_q8_range(y, M, qx, r0, r1, bias);
+        return;
+    }
+#else
+    (void)qx;
+#endif
+    matvec_w8_range(y, M, x, r0, r1, bias);
+}
+
 typedef struct {
     float *y;
     const lin_mat_t *M;
     const float *x;
+    const v4_q8_vec_t *qx;
     const float *bias;
     uint32_t row_offset;
     uint32_t rows;
@@ -1978,20 +2286,22 @@ static void mv_worker(void *varg, int tid, int nth) {
         sub.scales += (size_t)j->row_offset * ng;
         sub.packed += (size_t)j->row_offset * (sub.cols / 2);
         sub.rows = j->rows;
-        matvec_q4_range(j->y, &sub, j->x, r0, r1);
+        dispatch_matvec_q4(j->y, &sub, j->x, j->qx, r0, r1);
     } else {
         w8_mat_t sub = j->M->w8;
         sub.scales += j->row_offset;
         sub.q += (size_t)j->row_offset * sub.cols;
         sub.rows = j->rows;
-        matvec_w8_range(j->y, &sub, j->x, r0, r1, j->bias);
+        dispatch_matvec_w8(j->y, &sub, j->x, j->qx, r0, r1, j->bias);
     }
 }
 
 static inline void matvec_lin_mt(v4_pool_t *pool, float *y, const lin_mat_t *M, uint32_t row_off, uint32_t rows, const float *x) {
     uint32_t cols = M->is_q4 ? M->q4.cols : M->w8.cols;
-    mv_job_t job = {y, M, x, NULL, row_off, rows};
-    if (pool->n_threads > 1 && (uint64_t)rows * cols >= 98304ULL) {
+    v4_q8_vec_t qx;
+    quantize_x_g32(&qx, x, cols);
+    mv_job_t job = {y, M, x, &qx, NULL, row_off, rows};
+    if (pool->n_threads > 1 && (uint64_t)rows * cols >= V4_MT_MAC_MIN) {
         pool_run(pool, mv_worker, &job);
     } else {
         mv_worker(&job, 0, 1);
@@ -2002,8 +2312,10 @@ static inline void matvec_w8_mt(v4_pool_t *pool, float *y, const w8_mat_t *M, co
     lin_mat_t lm;
     lm.is_q4 = 0;
     lm.w8 = *M;
-    mv_job_t job = {y, &lm, x, bias, 0, M->rows};
-    if (pool->n_threads > 1 && (uint64_t)M->rows * M->cols >= 98304ULL) {
+    v4_q8_vec_t qx;
+    quantize_x_g32(&qx, x, M->cols);
+    mv_job_t job = {y, &lm, x, &qx, bias, 0, M->rows};
+    if (pool->n_threads > 1 && (uint64_t)M->rows * M->cols >= V4_MT_MAC_MIN) {
         pool_run(pool, mv_worker, &job);
     } else {
         mv_worker(&job, 0, 1);
@@ -2016,6 +2328,7 @@ typedef struct {
     const lin_mat_t *gate;
     const lin_mat_t *up;
     const float *x;
+    const v4_q8_vec_t *qx;
     uint32_t row_off;
     uint32_t rows;
 } swiglu_job_t;
@@ -2035,16 +2348,16 @@ static void swiglu_worker(void *varg, int tid, int nth) {
             g.packed += (size_t)(j->row_off + s) * (g.cols / 2);
             u.scales += (size_t)(j->row_off + s) * ng;
             u.packed += (size_t)(j->row_off + s) * (u.cols / 2);
-            matvec_q4_range(j->hb1 + s, &g, j->x, 0, n);
-            matvec_q4_range(tmp_up, &u, j->x, 0, n);
+            dispatch_matvec_q4(j->hb1 + s, &g, j->x, j->qx, 0, n);
+            dispatch_matvec_q4(tmp_up, &u, j->x, j->qx, 0, n);
         } else {
             w8_mat_t g = j->gate->w8, u = j->up->w8;
             g.scales += j->row_off + s;
             g.q += (size_t)(j->row_off + s) * g.cols;
             u.scales += j->row_off + s;
             u.q += (size_t)(j->row_off + s) * u.cols;
-            matvec_w8_range(j->hb1 + s, &g, j->x, 0, n, NULL);
-            matvec_w8_range(tmp_up, &u, j->x, 0, n, NULL);
+            dispatch_matvec_w8(j->hb1 + s, &g, j->x, j->qx, 0, n, NULL);
+            dispatch_matvec_w8(tmp_up, &u, j->x, j->qx, 0, n, NULL);
         }
         for (uint32_t i = 0; i < n; i++) {
             float gv = j->hb1[s + i];
@@ -2059,8 +2372,10 @@ static void run_swiglu_block(
     uint32_t gate_row_off, uint32_t inter_dim, uint32_t down_row_off, uint32_t hidden_dim,
     const float *x
 ) {
-    swiglu_job_t sj = {hb1, gate, up, x, gate_row_off, inter_dim};
-    if (pool->n_threads > 1 && (uint64_t)inter_dim * hidden_dim >= 32768ULL) {
+    v4_q8_vec_t qx;
+    quantize_x_g32(&qx, x, hidden_dim);
+    swiglu_job_t sj = {hb1, gate, up, x, &qx, gate_row_off, inter_dim};
+    if (pool->n_threads > 1 && (uint64_t)inter_dim * hidden_dim * 2ULL >= V4_MT_MAC_MIN) {
         pool_run(pool, swiglu_worker, &sj);
     } else {
         swiglu_worker(&sj, 0, 1);
@@ -2074,6 +2389,7 @@ typedef struct {
     const lin_mat_t *qp, *kp, *vp;
     uint32_t q_dim, kv_dim;
     const float *x;
+    const v4_q8_vec_t *qx;
 } qkv_job_t;
 
 static void qkv_worker(void *varg, int tid, int nth) {
@@ -2084,23 +2400,23 @@ static void qkv_worker(void *varg, int tid, int nth) {
     /* Q segment [0, q_dim) */
     if (s0 < j->q_dim) {
         uint32_t e = s1 < j->q_dim ? s1 : j->q_dim;
-        if (j->qp->is_q4) matvec_q4_range(j->q, &j->qp->q4, j->x, s0, e);
-        else matvec_w8_range(j->q, &j->qp->w8, j->x, s0, e, NULL);
+        if (j->qp->is_q4) dispatch_matvec_q4(j->q, &j->qp->q4, j->x, j->qx, s0, e);
+        else dispatch_matvec_w8(j->q, &j->qp->w8, j->x, j->qx, s0, e, NULL);
     }
     /* K segment [q_dim, q_dim + kv_dim) */
     uint32_t k_start = j->q_dim, k_end = j->q_dim + j->kv_dim;
     if (s1 > k_start && s0 < k_end) {
         uint32_t a = s0 > k_start ? s0 - k_start : 0;
         uint32_t b = (s1 < k_end ? s1 : k_end) - k_start;
-        if (j->kp->is_q4) matvec_q4_range(j->k, &j->kp->q4, j->x, a, b);
-        else matvec_w8_range(j->k, &j->kp->w8, j->x, a, b, NULL);
+        if (j->kp->is_q4) dispatch_matvec_q4(j->k, &j->kp->q4, j->x, j->qx, a, b);
+        else dispatch_matvec_w8(j->k, &j->kp->w8, j->x, j->qx, a, b, NULL);
     }
     /* V segment [q_dim + kv_dim, total) */
     if (s1 > k_end) {
         uint32_t a = s0 > k_end ? s0 - k_end : 0;
         uint32_t b = s1 - k_end;
-        if (j->vp->is_q4) matvec_q4_range(j->v, &j->vp->q4, j->x, a, b);
-        else matvec_w8_range(j->v, &j->vp->w8, j->x, a, b, NULL);
+        if (j->vp->is_q4) dispatch_matvec_q4(j->v, &j->vp->q4, j->x, j->qx, a, b);
+        else dispatch_matvec_w8(j->v, &j->vp->w8, j->x, j->qx, a, b, NULL);
     }
 }
 
@@ -2108,6 +2424,7 @@ static void qkv_worker(void *varg, int tid, int nth) {
 typedef struct {
     const v4_layer_t *lv;
     const float *x;
+    const v4_q8_vec_t *qx;
     float *hb_shared;
     float *hb_exp;
     uint32_t ffn_shared, ffn_expert, top_k;
@@ -2130,14 +2447,14 @@ static void moe_gu_worker(void *varg, int tid, int nth) {
                 uint32_t ng = g.cols / V4_Q4_GROUP;
                 g.scales += (size_t)s * ng; g.packed += (size_t)s * (g.cols / 2);
                 u.scales += (size_t)s * ng; u.packed += (size_t)s * (u.cols / 2);
-                matvec_q4_range(j->hb_shared + s, &g, j->x, 0, n);
-                matvec_q4_range(tmp_up, &u, j->x, 0, n);
+                dispatch_matvec_q4(j->hb_shared + s, &g, j->x, j->qx, 0, n);
+                dispatch_matvec_q4(tmp_up, &u, j->x, j->qx, 0, n);
             } else {
                 w8_mat_t g = j->lv->shared_gate.w8, u = j->lv->shared_up.w8;
                 g.scales += s; g.q += (size_t)s * g.cols;
                 u.scales += s; u.q += (size_t)s * u.cols;
-                matvec_w8_range(j->hb_shared + s, &g, j->x, 0, n, NULL);
-                matvec_w8_range(tmp_up, &u, j->x, 0, n, NULL);
+                dispatch_matvec_w8(j->hb_shared + s, &g, j->x, j->qx, 0, n, NULL);
+                dispatch_matvec_w8(tmp_up, &u, j->x, j->qx, 0, n, NULL);
             }
             for (uint32_t i = 0; i < n; i++) {
                 float gv = j->hb_shared[s + i];
@@ -2161,14 +2478,14 @@ static void moe_gu_worker(void *varg, int tid, int nth) {
                 uint32_t ng = g.cols / V4_Q4_GROUP;
                 g.scales += (size_t)(exp_off + s) * ng; g.packed += (size_t)(exp_off + s) * (g.cols / 2);
                 u.scales += (size_t)(exp_off + s) * ng; u.packed += (size_t)(exp_off + s) * (u.cols / 2);
-                matvec_q4_range(dst + s, &g, j->x, 0, n);
-                matvec_q4_range(tmp_up, &u, j->x, 0, n);
+                dispatch_matvec_q4(dst + s, &g, j->x, j->qx, 0, n);
+                dispatch_matvec_q4(tmp_up, &u, j->x, j->qx, 0, n);
             } else {
                 w8_mat_t g = j->lv->exp_gate.w8, u = j->lv->exp_up.w8;
                 g.scales += exp_off + s; g.q += (size_t)(exp_off + s) * g.cols;
                 u.scales += exp_off + s; u.q += (size_t)(exp_off + s) * u.cols;
-                matvec_w8_range(dst + s, &g, j->x, 0, n, NULL);
-                matvec_w8_range(tmp_up, &u, j->x, 0, n, NULL);
+                dispatch_matvec_w8(dst + s, &g, j->x, j->qx, 0, n, NULL);
+                dispatch_matvec_w8(tmp_up, &u, j->x, j->qx, 0, n, NULL);
             }
             for (uint32_t i = 0; i < n; i++) {
                 float gv = dst[s + i];
@@ -2447,6 +2764,38 @@ IME_V4_API void ime_v4_model_get_info(const ime_v4_model_t *m, ime_v4_model_info
 /* =========================================================================
  * Context Lifecycle & Core Dense + DeepSeek-MoE Forward Step
  * ========================================================================= */
+static float *tree_kv_ptr(ime_v4_ctx_t *c, float **chunks, int nid, uint32_t layer, size_t kv_dim) {
+    if (nid < 0 || nid >= V4_MAX_TREE_NODES) return NULL;
+    int cid = nid / V4_TREE_CHUNK;
+    int off = nid % V4_TREE_CHUNK;
+    if (!chunks[cid]) {
+        chunks[cid] = (float *)calloc((size_t)V4_TREE_CHUNK * c->m->hdr.n_layers * kv_dim, sizeof(float));
+        if (!chunks[cid]) return NULL;
+    }
+    return chunks[cid] + ((size_t)off * c->m->hdr.n_layers + layer) * kv_dim;
+}
+
+static uint16_t *tree_lg_row_ptr(ime_v4_ctx_t *c, int nid) {
+    if (nid < 0 || nid >= V4_TREE_LG_CAP) return NULL;
+    int cid = nid / V4_TREE_CHUNK;
+    int off = nid % V4_TREE_CHUNK;
+    if (!c->tree_lg_chunks[cid]) {
+        c->tree_lg_chunks[cid] = (uint16_t *)malloc((size_t)V4_TREE_CHUNK * c->m->hdr.vocab_size * sizeof(uint16_t));
+        if (!c->tree_lg_chunks[cid]) return NULL;
+    }
+    return c->tree_lg_chunks[cid] + (size_t)off * c->m->hdr.vocab_size;
+}
+
+static void tree_trim_excess_chunks(ime_v4_ctx_t *c) {
+    for (int ci = 2; ci < V4_TREE_KV_CHUNKS; ci++) {
+        if (c->tree_k_chunks[ci]) { free(c->tree_k_chunks[ci]); c->tree_k_chunks[ci] = NULL; }
+        if (c->tree_v_chunks[ci]) { free(c->tree_v_chunks[ci]); c->tree_v_chunks[ci] = NULL; }
+    }
+    for (int ci = 2; ci < V4_TREE_LG_CHUNKS; ci++) {
+        if (c->tree_lg_chunks[ci]) { free(c->tree_lg_chunks[ci]); c->tree_lg_chunks[ci] = NULL; }
+    }
+}
+
 IME_V4_API ime_v4_ctx_t *ime_v4_ctx_create(const ime_v4_model_t *m, int n_threads) {
     if (!m) return NULL;
     ime_v4_ctx_t *c = (ime_v4_ctx_t *)calloc(1, sizeof(ime_v4_ctx_t));
@@ -2457,7 +2806,7 @@ IME_V4_API ime_v4_ctx_t *ime_v4_ctx_create(const ime_v4_model_t *m, int n_thread
     const v4_header_t *h = &m->hdr;
     size_t kv_dim = (size_t)h->n_kv_heads * h->head_dim;
     size_t kv_tot = (size_t)h->n_layers * h->max_seq_len * kv_dim;
-    size_t tree_tot = (size_t)V4_MAX_TREE_NODES * h->n_layers * kv_dim;
+    size_t chunk_kv_tot = (size_t)V4_TREE_CHUNK * h->n_layers * kv_dim;
 
     uint32_t max_ffn = h->ffn_dim;
     if (h->ffn_shared > max_ffn) max_ffn = h->ffn_shared;
@@ -2467,9 +2816,10 @@ IME_V4_API ime_v4_ctx_t *ime_v4_ctx_create(const ime_v4_model_t *m, int n_thread
     c->history = (uint16_t *)calloc(h->max_seq_len, sizeof(uint16_t));
     c->k_cache = (float *)calloc(kv_tot, sizeof(float));
     c->v_cache = (float *)calloc(kv_tot, sizeof(float));
-    c->tree_k = (float *)calloc(tree_tot, sizeof(float));
-    c->tree_v = (float *)calloc(tree_tot, sizeof(float));
-    c->tree_lg = (float *)malloc((size_t)V4_TREE_LG_CAP * h->vocab_size * sizeof(float));
+    /* Allocate only chunk 0 (128 nodes = 1.25 MB KV + 3.5 MB FP16 logits) upfront; grow on demand! */
+    c->tree_k_chunks[0] = (float *)calloc(chunk_kv_tot, sizeof(float));
+    c->tree_v_chunks[0] = (float *)calloc(chunk_kv_tot, sizeof(float));
+    c->tree_lg_chunks[0] = (uint16_t *)malloc((size_t)V4_TREE_CHUNK * h->vocab_size * sizeof(uint16_t));
     c->tree_lse = (float *)malloc((size_t)V4_TREE_LG_CAP * sizeof(float));
     c->tree_lg_ok = (uint8_t *)calloc(V4_TREE_LG_CAP, 1);
     c->tree_base_len = -1;
@@ -2489,6 +2839,7 @@ IME_V4_API ime_v4_ctx_t *ime_v4_ctx_create(const ime_v4_model_t *m, int n_thread
     c->last_hidden = (float *)malloc(h->hidden_dim * sizeof(float));
     c->last_logits = (float *)malloc(h->vocab_size * sizeof(float));
     c->tmp_logits = (float *)malloc(h->vocab_size * sizeof(float));
+    c->cur_beam_lg = (float *)malloc(h->vocab_size * sizeof(float));
     return c;
 }
 
@@ -2496,12 +2847,19 @@ IME_V4_API void ime_v4_ctx_free(ime_v4_ctx_t *c) {
     if (!c) return;
     pool_destroy(&c->pool);
     free(c->history); free(c->k_cache); free(c->v_cache);
-    free(c->tree_k); free(c->tree_v);
-    free(c->tree_lg); free(c->tree_lse); free(c->tree_lg_ok);
+    for (int ci = 0; ci < V4_TREE_KV_CHUNKS; ci++) {
+        free(c->tree_k_chunks[ci]);
+        free(c->tree_v_chunks[ci]);
+    }
+    for (int ci = 0; ci < V4_TREE_LG_CHUNKS; ci++) {
+        free(c->tree_lg_chunks[ci]);
+    }
+    free(c->tree_lse); free(c->tree_lg_ok);
     free(c->x); free(c->xb); free(c->q); free(c->k); free(c->v);
     free(c->att_out); free(c->att_scores); free(c->hb1); free(c->hb2);
     free(c->ffn_acc); free(c->ffn_tmp); free(c->z_emb);
     free(c->last_hidden); free(c->last_logits); free(c->tmp_logits);
+    free(c->cur_beam_lg);
     free(c);
 }
 
@@ -2512,6 +2870,8 @@ IME_V4_API void ime_v4_ctx_reset(ime_v4_ctx_t *c) {
     c->tree_n = 0;
     c->tree_base_len = -1;
     c->ctx_left_tail[0] = '\0';
+    memset(c->tree_lg_ok, 0, V4_TREE_LG_CAP);
+    tree_trim_excess_chunks(c);
 }
 
 IME_V4_API int ime_v4_ctx_len(const ime_v4_ctx_t *c) { return c ? c->cur_len : 0; }
@@ -2586,13 +2946,11 @@ static void forward_step_core(ime_v4_ctx_t *c, uint16_t tok_id, int pos, int tre
         v4_engram_pq_lookup(m, r2, efeat);
         v4_engram_pq_lookup(m, r3, efeat + edim);
         rms_norm(enorm, efeat, m->engram_norm, 2u * edim, h->rms_norm_eps);
-        /* Tiny [D, 2*edim] W8 matvec -> single-thread inline is faster than thread-pool wake! */
-        for (uint32_t r = 0; r < D; r++) {
-            const int8_t *qr = m->engram_proj.q + (size_t)r * (2u * edim);
-            float acc = 0.0f;
-            for (uint32_t j = 0; j < 2u * edim; j++) acc += (float)qr[j] * enorm[j];
-            c->x[r] += acc * m->engram_proj.scales[r];
-        }
+        /* Vectorized single-thread INT8 maddubs W8 projection (0 thread-pool wake!) */
+        v4_q8_vec_t qen;
+        quantize_x_g32(&qen, enorm, 2u * edim);
+        dispatch_matvec_w8(c->xb, &m->engram_proj, enorm, &qen, 0, D, NULL);
+        for (uint32_t r = 0; r < D; r++) c->x[r] += c->xb[r];
     }
 
     const float *cos_row = m->rope_cos + (size_t)pos * d2;
@@ -2602,8 +2960,11 @@ static void forward_step_core(ime_v4_ctx_t *c, uint16_t tok_id, int pos, int tre
         const v4_layer_t *lv = &m->layers[l];
         rms_norm(c->xb, c->x, lv->attn_norm, D, h->rms_norm_eps);
 
-        qkv_job_t qj = {c->q, c->k, c->v, &lv->q_proj, &lv->k_proj, &lv->v_proj, nh * hd, kv_dim, c->xb};
-        if (c->pool.n_threads > 1) pool_run(&c->pool, qkv_worker, &qj);
+        v4_q8_vec_t qxb;
+        quantize_x_g32(&qxb, c->xb, D);
+        qkv_job_t qj = {c->q, c->k, c->v, &lv->q_proj, &lv->k_proj, &lv->v_proj, nh * hd, kv_dim, c->xb, &qxb};
+        uint64_t qkv_macs = (uint64_t)(nh * hd + 2u * kv_dim) * (uint64_t)D;
+        if (c->pool.n_threads > 1 && qkv_macs >= V4_MT_MAC_MIN) pool_run(&c->pool, qkv_worker, &qj);
         else qkv_worker(&qj, 0, 1);
 
         for (uint32_t hi = 0; hi < nh; hi++) {
@@ -2617,16 +2978,19 @@ static void forward_step_core(ime_v4_ctx_t *c, uint16_t tok_id, int pos, int tre
             apply_rope_vec(kh, cos_row, sin_row, hd);
         }
 
-        /* Store K, V into base cache or tree node cache */
+        /* Store K, V into base cache or on-demand chunked tree node cache */
         float *k_layer = c->k_cache + (size_t)l * h->max_seq_len * kv_dim;
         float *v_layer = c->v_cache + (size_t)l * h->max_seq_len * kv_dim;
         if (tree_node < 0) {
             memcpy(k_layer + (size_t)pos * kv_dim, c->k, kv_dim * sizeof(float));
             memcpy(v_layer + (size_t)pos * kv_dim, c->v, kv_dim * sizeof(float));
         } else {
-            size_t toff = ((size_t)tree_node * h->n_layers + l) * kv_dim;
-            memcpy(c->tree_k + toff, c->k, kv_dim * sizeof(float));
-            memcpy(c->tree_v + toff, c->v, kv_dim * sizeof(float));
+            float *tk_dst = tree_kv_ptr(c, c->tree_k_chunks, tree_node, l, kv_dim);
+            float *tv_dst = tree_kv_ptr(c, c->tree_v_chunks, tree_node, l, kv_dim);
+            if (tk_dst && tv_dst) {
+                memcpy(tk_dst, c->k, kv_dim * sizeof(float));
+                memcpy(tv_dst, c->v, kv_dim * sizeof(float));
+            }
         }
 
         /* GQA Attention over [0..pos] */
@@ -2640,7 +3004,13 @@ static void forward_step_core(ime_v4_ctx_t *c, uint16_t tok_id, int pos, int tre
             for (int t = 0; t < n_base; t++) {
                 const float *kt = k_layer + (size_t)t * kv_dim + kvh * hd;
                 float dot = 0.0f;
-                for (uint32_t j = 0; j < hd; j++) dot += qh[j] * kt[j];
+                uint32_t j = 0;
+#if defined(__AVX2__)
+                __m256 vdot = _mm256_setzero_ps();
+                for (; j + 8 <= hd; j += 8) vdot = _mm256_fmadd_ps(_mm256_loadu_ps(qh + j), _mm256_loadu_ps(kt + j), vdot);
+                dot = hsum256_ps(vdot);
+#endif
+                for (; j < hd; j++) dot += qh[j] * kt[j];
                 float sc = dot * inv_sqrt_hd;
                 c->att_scores[t] = sc;
                 if (sc > max_s) max_s = sc;
@@ -2648,9 +3018,16 @@ static void forward_step_core(ime_v4_ctx_t *c, uint16_t tok_id, int pos, int tre
             if (tree_node >= 0) {
                 for (int ci = 0; ci < chain_len; ci++) {
                     int nid = chain_nodes[ci];
-                    const float *kt = c->tree_k + ((size_t)nid * h->n_layers + l) * kv_dim + kvh * hd;
+                    const float *kchunk = c->tree_k_chunks[nid / V4_TREE_CHUNK];
+                    const float *kt = kchunk + ((size_t)(nid % V4_TREE_CHUNK) * h->n_layers + l) * kv_dim + kvh * hd;
                     float dot = 0.0f;
-                    for (uint32_t j = 0; j < hd; j++) dot += qh[j] * kt[j];
+                    uint32_t j = 0;
+#if defined(__AVX2__)
+                    __m256 vdot = _mm256_setzero_ps();
+                    for (; j + 8 <= hd; j += 8) vdot = _mm256_fmadd_ps(_mm256_loadu_ps(qh + j), _mm256_loadu_ps(kt + j), vdot);
+                    dot = hsum256_ps(vdot);
+#endif
+                    for (; j < hd; j++) dot += qh[j] * kt[j];
                     float sc = dot * inv_sqrt_hd;
                     c->att_scores[n_base + ci] = sc;
                     if (sc > max_s) max_s = sc;
@@ -2669,14 +3046,29 @@ static void forward_step_core(ime_v4_ctx_t *c, uint16_t tok_id, int pos, int tre
             for (int t = 0; t < n_base; t++) {
                 float w = c->att_scores[t] * inv_e;
                 const float *vt = v_layer + (size_t)t * kv_dim + kvh * hd;
-                for (uint32_t j = 0; j < hd; j++) oh[j] += w * vt[j];
+                uint32_t j = 0;
+#if defined(__AVX2__)
+                __m256 vw = _mm256_set1_ps(w);
+                for (; j + 8 <= hd; j += 8) {
+                    _mm256_storeu_ps(oh + j, _mm256_fmadd_ps(vw, _mm256_loadu_ps(vt + j), _mm256_loadu_ps(oh + j)));
+                }
+#endif
+                for (; j < hd; j++) oh[j] += w * vt[j];
             }
             if (tree_node >= 0) {
                 for (int ci = 0; ci < chain_len; ci++) {
                     float w = c->att_scores[n_base + ci] * inv_e;
                     int nid = chain_nodes[ci];
-                    const float *vt = c->tree_v + ((size_t)nid * h->n_layers + l) * kv_dim + kvh * hd;
-                    for (uint32_t j = 0; j < hd; j++) oh[j] += w * vt[j];
+                    const float *vchunk = c->tree_v_chunks[nid / V4_TREE_CHUNK];
+                    const float *vt = vchunk + ((size_t)(nid % V4_TREE_CHUNK) * h->n_layers + l) * kv_dim + kvh * hd;
+                    uint32_t j = 0;
+#if defined(__AVX2__)
+                    __m256 vw = _mm256_set1_ps(w);
+                    for (; j + 8 <= hd; j += 8) {
+                        _mm256_storeu_ps(oh + j, _mm256_fmadd_ps(vw, _mm256_loadu_ps(vt + j), _mm256_loadu_ps(oh + j)));
+                    }
+#endif
+                    for (; j < hd; j++) oh[j] += w * vt[j];
                 }
             }
         }
@@ -2723,11 +3115,14 @@ static void forward_step_core(ime_v4_ctx_t *c, uint16_t tok_id, int pos, int tre
             for (uint32_t k = 0; k < tk; k++) top_w[k] /= (wsum + 1e-12f);
 
             /* 2. Fused parallel Gate+Up across Shared + Top-K Routed Experts (1 barrier!) */
+            v4_q8_vec_t qxb_ffn;
+            quantize_x_g32(&qxb_ffn, c->xb, D);
             moe_gu_job_t guj;
-            guj.lv = lv; guj.x = c->xb; guj.hb_shared = c->hb1; guj.hb_exp = c->hb2;
+            guj.lv = lv; guj.x = c->xb; guj.qx = &qxb_ffn; guj.hb_shared = c->hb1; guj.hb_exp = c->hb2;
             guj.ffn_shared = h->ffn_shared; guj.ffn_expert = h->ffn_expert; guj.top_k = tk;
             for (uint32_t k = 0; k < tk; k++) guj.top_idx[k] = top_idx[k];
-            if (c->pool.n_threads > 1) pool_run(&c->pool, moe_gu_worker, &guj);
+            uint64_t gu_macs = (uint64_t)(h->ffn_shared + tk * h->ffn_expert) * (uint64_t)D * 2ULL;
+            if (c->pool.n_threads > 1 && gu_macs >= V4_MT_MAC_MIN) pool_run(&c->pool, moe_gu_worker, &guj);
             else moe_gu_worker(&guj, 0, 1);
 
             /* 3. Fused parallel Down across Shared + Top-K Routed Experts (1 barrier!) */
@@ -2735,7 +3130,8 @@ static void forward_step_core(ime_v4_ctx_t *c, uint16_t tok_id, int pos, int tre
             dj.lv = lv; dj.hb_shared = c->hb1; dj.hb_exp = c->hb2; dj.out = c->ffn_acc;
             dj.D = D; dj.ffn_expert = h->ffn_expert; dj.top_k = tk;
             for (uint32_t k = 0; k < tk; k++) { dj.top_idx[k] = top_idx[k]; dj.top_w[k] = top_w[k]; }
-            if (c->pool.n_threads > 1) pool_run(&c->pool, moe_down_worker, &dj);
+            uint64_t down_macs = (uint64_t)(h->ffn_shared + tk * h->ffn_expert) * (uint64_t)D;
+            if (c->pool.n_threads > 1 && down_macs >= V4_MT_MAC_MIN) pool_run(&c->pool, moe_down_worker, &dj);
             else moe_down_worker(&dj, 0, 1);
 
             for (uint32_t i = 0; i < D; i++) c->x[i] += c->ffn_acc[i];
@@ -2889,18 +3285,25 @@ static void tree_sync_base(ime_v4_ctx_t *c) {
     if (c->tree_base_len != c->cur_len || c->tree_base_hash != h) {
         c->tree_n = 0;
         memset(c->tree_lg_ok, 0, V4_TREE_LG_CAP);
+        tree_trim_excess_chunks(c);
         c->tree_base_len = c->cur_len;
         c->tree_base_hash = h;
     }
 }
 
-/* Lookup or lazily compute a prefix-tree node; caches logits & LSE persistently across keystrokes! */
+/* Lookup or lazily compute a prefix-tree node; caches FP16 logits & LSE persistently across keystrokes! */
 static int tree_ensure_node(ime_v4_ctx_t *c, int parent, uint16_t tok, const float **out_lg, float *out_lse) {
     uint32_t V = c->m->hdr.vocab_size;
     for (int i = 0; i < c->tree_n; i++) {
         if (c->tree_parent[i] == parent && c->tree_tok[i] == tok) {
             if (i < V4_TREE_LG_CAP && c->tree_lg_ok[i]) {
-                if (out_lg) *out_lg = c->tree_lg + (size_t)i * V;
+                if (out_lg) {
+                    const uint16_t *hrow = c->tree_lg_chunks[i / V4_TREE_CHUNK];
+                    if (hrow) {
+                        v4_unpack_fp16_row(c->tmp_logits, hrow + (size_t)(i % V4_TREE_CHUNK) * V, V);
+                        *out_lg = c->tmp_logits;
+                    }
+                }
                 if (out_lse) *out_lse = c->tree_lse[i];
                 return i;
             }
@@ -2908,11 +3311,17 @@ static int tree_ensure_node(ime_v4_ctx_t *c, int parent, uint16_t tok, const flo
             int chain[128], clen = 0, cur = i;
             while (cur >= 0 && clen < 128) { chain[clen++] = cur; cur = c->tree_parent[cur]; }
             for (int a = 0; a < clen / 2; a++) { int t = chain[a]; chain[a] = chain[clen - 1 - a]; chain[clen - 1 - a] = t; }
-            float *dst = (i < V4_TREE_LG_CAP) ? (c->tree_lg + (size_t)i * V) : c->tmp_logits;
-            forward_step_core(c, tok, c->cur_len + c->tree_depth[i], i, chain, clen, dst);
-            float lse = compute_log_partition(dst, V);
-            if (i < V4_TREE_LG_CAP) { c->tree_lse[i] = lse; c->tree_lg_ok[i] = 1; }
-            if (out_lg) *out_lg = dst;
+            forward_step_core(c, tok, c->cur_len + c->tree_depth[i], i, chain, clen, c->tmp_logits);
+            float lse = compute_log_partition(c->tmp_logits, V);
+            if (i < V4_TREE_LG_CAP) {
+                uint16_t *hrow = tree_lg_row_ptr(c, i);
+                if (hrow) {
+                    v4_pack_fp16_row(hrow, c->tmp_logits, V);
+                    c->tree_lse[i] = lse;
+                    c->tree_lg_ok[i] = 1;
+                }
+            }
+            if (out_lg) *out_lg = c->tmp_logits;
             if (out_lse) *out_lse = lse;
             return i;
         }
@@ -2931,15 +3340,20 @@ static int tree_ensure_node(ime_v4_ctx_t *c, int parent, uint16_t tok, const flo
     while (cur >= 0 && clen < 128) { chain[clen++] = cur; cur = c->tree_parent[cur]; }
     for (int a = 0; a < clen / 2; a++) { int t = chain[a]; chain[a] = chain[clen - 1 - a]; chain[clen - 1 - a] = t; }
 
-    float *dst = (nid < V4_TREE_LG_CAP) ? (c->tree_lg + (size_t)nid * V) : c->tmp_logits;
-    forward_step_core(c, tok, pos, nid, chain, clen, dst);
-    float lse = compute_log_partition(dst, V);
-    if (nid < V4_TREE_LG_CAP) { c->tree_lse[nid] = lse; c->tree_lg_ok[nid] = 1; }
-    if (out_lg) *out_lg = dst;
+    forward_step_core(c, tok, pos, nid, chain, clen, c->tmp_logits);
+    float lse = compute_log_partition(c->tmp_logits, V);
+    if (nid < V4_TREE_LG_CAP) {
+        uint16_t *hrow = tree_lg_row_ptr(c, nid);
+        if (hrow) {
+            v4_pack_fp16_row(hrow, c->tmp_logits, V);
+            c->tree_lse[nid] = lse;
+            c->tree_lg_ok[nid] = 1;
+        }
+    }
+    if (out_lg) *out_lg = c->tmp_logits;
     if (out_lse) *out_lse = lse;
     return nid;
 }
-
 /* =========================================================================
  * Per-User Dynamic Dictionary & Real-Time Habit Learning Implementation
  * ========================================================================= */
@@ -3453,6 +3867,13 @@ IME_V4_API int ime_v4_user_dict_record_commit(
     const char *prev_context_utf8
 ) {
     if (!ud || !keys || !text_utf8 || !text_utf8[0]) return -1;
+    /* Never pollute pure-Pinyin user_dict keys with inline-digit or inline-punct
+     * commits (e.g. "nihao0" -> "你好0" must NOT be indexed under "nihao"). */
+    for (const unsigned char *p = (const unsigned char *)keys; *p; p++) {
+        if (!((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') || *p == '\'')) {
+            return -1;
+        }
+    }
     char norm[48];
     if (ud_norm_keys(keys, norm, sizeof(norm)) < 1) return -1;
     if (strlen(text_utf8) >= 95) return -1;
@@ -4226,6 +4647,18 @@ static float match_en_typo(const char *ekey, int el, const char *cand_low) {
     return 0.0f;
 }
 
+static inline int is_clean_alpha(char c) {
+    return c >= 'a' && c <= 'z';
+}
+
+static inline int is_clean_alnum(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9');
+}
+
+static inline int is_clean_literal_byte(unsigned char c) {
+    return c > 0x20 && c != '\'' && !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z');
+}
+
 /* Lazy beam item: pending tokens are ONLY forwarded if this item survives top-K pruning at `pos`! */
 typedef struct {
     int pos;
@@ -4246,9 +4679,8 @@ typedef struct {
     float lm_sum;          /* Pure neural LM logp sum (excluding lexicon/user bonuses) */
     float first_lp;        /* Neural LM logp of token 0 */
     float min_trans_lp;    /* Worst mid-sentence span transition logp */
-    uint64_t seg_lo;       /* Bitmask of syllable/word cut offsets in clean[1..63] */
-    uint32_t seg_hi;       /* Bitmask of syllable/word cut offsets in clean[64..95] */
-    char text[128];
+    uint64_t seg_cuts[3];  /* 192-bit bitmask of syllable/word cut offsets in clean[1..191] */
+    char text[192];
     int n_toks;
 } beam_item_t;
 
@@ -4285,20 +4717,25 @@ static inline void beam_record_span(
     }
 }
 
+static inline void beam_copy_cuts(beam_item_t *dst, const beam_item_t *src) {
+    dst->seg_cuts[0] = src->seg_cuts[0];
+    dst->seg_cuts[1] = src->seg_cuts[1];
+    dst->seg_cuts[2] = src->seg_cuts[2];
+}
+
 static inline void beam_set_cut(beam_item_t *b, int cpos) {
-    if (cpos <= 0 || cpos >= 96) return;
-    if (cpos < 64) b->seg_lo |= (1ULL << cpos);
-    else           b->seg_hi |= (1U << (cpos - 64));
+    if (cpos <= 0 || cpos >= 192) return;
+    b->seg_cuts[cpos >> 6] |= (1ULL << (cpos & 63));
 }
 
 static inline int beam_has_cut(const beam_item_t *b, int cpos) {
-    if (cpos <= 0 || cpos >= 96) return 0;
-    if (cpos < 64) return (int)((b->seg_lo >> cpos) & 1ULL);
-    return (int)((b->seg_hi >> (cpos - 64)) & 1U);
+    if (cpos <= 0 || cpos >= 192) return 0;
+    return (int)((b->seg_cuts[cpos >> 6] >> (cpos & 63)) & 1ULL);
 }
 
 static int is_syl_prefix_v4(const ime_v4_model_t *m, const char *s, int sl) {
     if (sl <= 0 || sl > 6) return 0;
+    for (int k = 0; k < sl; k++) if (!is_clean_alpha(s[k])) return 0;
     uint32_t lo = 0, hi = m->n_valid_syls;
     while (lo < hi) {
         uint32_t mid = (lo + hi) >> 1;
@@ -4308,17 +4745,18 @@ static int is_syl_prefix_v4(const ime_v4_model_t *m, const char *s, int sl) {
     return (lo < m->n_valid_syls && strncmp(m->valid_syls[lo], s, (size_t)sl) == 0) ? 1 : 0;
 }
 
-/* Mark standard Pinyin + Jianpin syllable boundaries inside clean[start_pos..end_pos) */
+/* Mark standard Pinyin + Jianpin + inline literal boundaries inside clean[start_pos..end_pos) */
 static void mark_pinyin_cuts_in_span(
     beam_item_t *b, const ime_v4_model_t *m, const char *clean, int start_pos, int end_pos
 ) {
     if (start_pos >= end_pos) return;
-    uint8_t complete_from[98] = {0};
+    if (end_pos > 160) end_pos = 160;
+    uint8_t complete_from[164] = {0};
     complete_from[end_pos] = 1;
     for (int p = end_pos - 1; p >= start_pos; p--) {
-        if (clean[p] == '\'') { complete_from[p] = complete_from[p + 1]; continue; }
+        if (!is_clean_alpha(clean[p])) { complete_from[p] = complete_from[p + 1]; continue; }
         for (int sl = 1; sl <= 6 && p + sl <= end_pos; sl++) {
-            if (clean[p + sl - 1] == '\'') break;
+            if (!is_clean_alpha(clean[p + sl - 1])) break;
             char tmp[8];
             memcpy(tmp, clean + p, (size_t)sl); tmp[sl] = '\0';
             if (is_valid_syl(m, tmp) && complete_from[p + sl]) {
@@ -4330,14 +4768,19 @@ static void mark_pinyin_cuts_in_span(
     int p = start_pos;
     while (p < end_pos) {
         if (clean[p] == '\'') { p++; continue; }
+        if (!is_clean_alpha(clean[p])) {
+            while (p < end_pos && !is_clean_alpha(clean[p]) && clean[p] != '\'') p++;
+            beam_set_cut(b, p);
+            continue;
+        }
         int best = 0;
         int lim = end_pos - p;
         if (lim > 6) lim = 6;
         if (complete_from[p]) {
             for (int sl = lim; sl >= 1; sl--) {
-                int ap = 0;
-                for (int k = 0; k < sl; k++) if (clean[p + k] == '\'') { ap = 1; break; }
-                if (ap) continue;
+                int non_alpha = 0;
+                for (int k = 0; k < sl; k++) if (!is_clean_alpha(clean[p + k])) { non_alpha = 1; break; }
+                if (non_alpha) continue;
                 char tmp[8];
                 memcpy(tmp, clean + p, (size_t)sl); tmp[sl] = '\0';
                 if (is_valid_syl(m, tmp) && complete_from[p + sl]) { best = sl; break; }
@@ -4345,26 +4788,22 @@ static void mark_pinyin_cuts_in_span(
         }
         if (best == 0) {
             for (int sl = lim; sl >= 1; sl--) {
-                int ap = 0;
-                for (int k = 0; k < sl; k++) if (clean[p + k] == '\'') { ap = 1; break; }
-                if (ap) continue;
+                int non_alpha = 0;
+                for (int k = 0; k < sl; k++) if (!is_clean_alpha(clean[p + k])) { non_alpha = 1; break; }
+                if (non_alpha) continue;
                 char tmp[8];
                 memcpy(tmp, clean + p, (size_t)sl); tmp[sl] = '\0';
                 if (is_valid_syl(m, tmp)) { best = sl; break; }
             }
         }
         if (best == 0) {
-            /* Digraph initial (zh/ch/sh) or trailing incomplete syllable prefix */
             if (p + 2 <= end_pos && clean[p + 1] == 'h' &&
                 (clean[p] == 'z' || clean[p] == 'c' || clean[p] == 's')) {
                 best = 2;
             } else {
-                int rest = end_pos - p;
-                if (rest <= 5) {
-                    int ap = 0;
-                    for (int k = 0; k < rest; k++) if (clean[p + k] == '\'') { ap = 1; break; }
-                    if (!ap && is_syl_prefix_v4(m, clean + p, rest)) best = rest;
-                }
+                int rest = 0;
+                while (p + rest < end_pos && is_clean_alpha(clean[p + rest]) && rest < 6) rest++;
+                if (rest >= 1 && rest <= 5 && is_syl_prefix_v4(m, clean + p, rest)) best = rest;
                 if (best == 0) best = 1;
             }
         }
@@ -4448,24 +4887,24 @@ static void add_lex_arc(
 }
 
 static void pdict_dfs_syls(
-    const ime_v4_model_t *m, const char *clean, int clen,
+    const ime_v4_model_t *m, const char *clean, int clen, const uint8_t *has_full2_at,
     int cur_pos, int depth, const char *key_buf, uint32_t key_len,
     uint8_t *cur_ends, v4_lex_arc_t *arcs, int *n_arcs, int max_arcs, int *dfs_steps
 ) {
-    if (*dfs_steps >= 48 || depth >= 11) return;
+    if (*dfs_steps >= 56 || depth >= 11) return;
     if (depth > 0 && cur_pos < clen && clean[cur_pos] == '\'') cur_pos++;
-    if (cur_pos >= clen) return;
+    if (cur_pos >= clen || !is_clean_alpha(clean[cur_pos])) return;
 
     for (int sl = 6; sl >= 1; sl--) {
         if (cur_pos + sl > clen) continue;
-        int has_ap = 0;
-        for (int k = 0; k < sl; k++) if (clean[cur_pos + k] == '\'') { has_ap = 1; break; }
-        if (has_ap) continue;
+        int non_alpha = 0;
+        for (int k = 0; k < sl; k++) if (!is_clean_alpha(clean[cur_pos + k])) { non_alpha = 1; break; }
+        if (non_alpha) continue;
         char sub[8];
         memcpy(sub, clean + cur_pos, (size_t)sl);
         sub[sl] = '\0';
         if (!is_valid_syl(m, sub)) continue;
-        if (++(*dfs_steps) > 48) return;
+        if (++(*dfs_steps) > 56) return;
 
         char next_key[64];
         uint32_t next_klen = 0;
@@ -4484,9 +4923,9 @@ static void pdict_dfs_syls(
         cur_ends[depth] = (uint8_t)npos;
         int has_child = 1;
         if (depth >= 1) {
-            /* Fetch up to 12 homophone words when covering the full input (e.g. qishi -> 启事/启示/气势/骑士/歧视),
-             * keeping 5 for intermediate mid-sentence spans to preserve streaming speed. */
-            int hit_lim = (npos == clen) ? 12 : 5;
+            /* Fetch up to 12 homophone words when covering full input or before inline punctuation */
+            int at_seg_end = (npos == clen) || is_clean_literal_byte((unsigned char)clean[npos]);
+            int hit_lim = at_seg_end ? 12 : 5;
             pdict_hit_t hits[12];
             int nh = pdict_lookup_exact_and_child_all(m, next_key, next_klen, hit_lim, hits, &has_child);
             for (int hi = 0; hi < nh; hi++) {
@@ -4496,68 +4935,205 @@ static void pdict_dfs_syls(
         }
 
         if (has_child && npos < clen && depth + 1 < 8) {
-            /* End-of-input trailing syllable prefix completion (e.g. "luo b" -> 萝卜, "luo bo kuai p" -> 萝卜快跑) */
             int tpos = npos;
             if (clean[tpos] == '\'') tpos++;
-            int tlen = clen - tpos;
-            if (tlen >= 1 && tlen <= 5) {
-                int tail_ap = 0;
-                for (int k = 0; k < tlen; k++) if (clean[tpos + k] == '\'') { tail_ap = 1; break; }
-                if (!tail_ap && next_klen + 1u + (uint32_t)tlen <= 62u) {
-                    char tail[8];
-                    memcpy(tail, clean + tpos, (size_t)tlen);
-                    tail[tlen] = '\0';
-                    if (!is_valid_syl(m, tail)) {
+            if (tpos < clen && is_clean_alpha(clean[tpos])) {
+                int tend = tpos;
+                while (tend < clen && is_clean_alpha(clean[tend])) tend++;
+                /* (1) Trailing incomplete syllable at end of input or right before inline punctuation
+                 *     (e.g. "luo b" -> 萝卜, "luobokuaip，" -> 萝卜快跑，) */
+                if (tend == clen || is_clean_literal_byte((unsigned char)clean[tend])) {
+                    int tlen = tend - tpos;
+                    if (tlen >= 1 && tlen <= 5 && next_klen + 1u + (uint32_t)tlen <= 62u) {
+                        char tail[8];
+                        memcpy(tail, clean + tpos, (size_t)tlen);
+                        tail[tlen] = '\0';
+                        if (!is_valid_syl(m, tail)) {
+                            char pkey[64];
+                            memcpy(pkey, next_key, next_klen);
+                            pkey[next_klen] = ' ';
+                            memcpy(pkey + next_klen + 1, tail, (size_t)tlen + 1);
+                            pdict_hit_t phits[3];
+                            int nph = pdict_lookup_same_syl_prefix_all(m, pkey, next_klen + 1u + (uint32_t)tlen, 3, phits);
+                            cur_ends[depth + 1] = (uint8_t)tend;
+                            for (int hi = 0; hi < nph; hi++) {
+                                add_lex_arc(arcs, n_arcs, max_arcs, tend, (uint8_t)(depth + 2), 0, 0,
+                                            phits[hi].is_ext, cur_ends, phits[hi].freq, phits[hi].text);
+                            }
+                        }
+                    }
+                }
+                /* (2) Mid-sentence Mixed Quanpin + Jianpin (e.g. jint+tianqi->今天, mingt+jian->明天,
+                 *     xianz+kaishi->现在, zenm+huishi->怎么, shenm+shihou->什么, weishenm+bu->为什么,
+                 *     jius+zheyang->就是, dans+women->但是, meiy+wenti->没有, zhid+ma->知道) */
+                if (depth <= 2 && is_consonant_initial(clean[tpos])) {
+                    int max_il = (tpos + 2 <= clen && clean[tpos + 1] == 'h' &&
+                                  (clean[tpos] == 'z' || clean[tpos] == 'c' || clean[tpos] == 's')) ? 2 : 1;
+                    for (int ilen = 1; ilen <= max_il; ilen++) {
+                        int ipos_end = tpos + ilen;
+                        if (ipos_end >= clen) break;
+                        /* Only fire when tpos is at a consonant cluster (!has_full2_at[tpos]) or explicit '\'' */
+                        if (clean[ipos_end] != '\'' && has_full2_at && has_full2_at[tpos]) continue;
+                        if (ipos_end == tend && (tend == clen || is_clean_literal_byte((unsigned char)clean[tend]))) continue;
+                        if (next_klen + 1u + (uint32_t)ilen > 62u) continue;
                         char pkey[64];
                         memcpy(pkey, next_key, next_klen);
                         pkey[next_klen] = ' ';
-                        memcpy(pkey + next_klen + 1, tail, (size_t)tlen + 1);
-                        pdict_hit_t phits[3];
-                        int nph = pdict_lookup_same_syl_prefix_all(m, pkey, next_klen + 1u + (uint32_t)tlen, 3, phits);
-                        cur_ends[depth + 1] = (uint8_t)clen;
+                        memcpy(pkey + next_klen + 1, clean + tpos, (size_t)ilen);
+                        pkey[next_klen + 1u + (uint32_t)ilen] = '\0';
+                        pdict_hit_t phits[4];
+                        int nph = pdict_lookup_same_syl_prefix_all(m, pkey, next_klen + 1u + (uint32_t)ilen, 4, phits);
+                        cur_ends[depth + 1] = (uint8_t)ipos_end;
                         for (int hi = 0; hi < nph; hi++) {
-                            add_lex_arc(arcs, n_arcs, max_arcs, clen, (uint8_t)(depth + 2), 0, 0,
+                            add_lex_arc(arcs, n_arcs, max_arcs, ipos_end, (uint8_t)(depth + 2), 0, 0,
                                         phits[hi].is_ext, cur_ends, phits[hi].freq, phits[hi].text);
                         }
                     }
                 }
             }
-            pdict_dfs_syls(m, clean, clen, npos, depth + 1, next_key, next_klen,
+            pdict_dfs_syls(m, clean, clen, has_full2_at, npos, depth + 1, next_key, next_klen,
                            cur_ends, arcs, n_arcs, max_arcs, dfs_steps);
         }
     }
 }
 
-static int collect_pdict_spans_at(
+/* Built-in colloquial mixed-Pinyin, zhiyi_ime letter-CJK/alphanumeric units, & doubaoime common misreadings */
+static void collect_builtin_special_spans_at(
     const ime_v4_model_t *m, const char *clean, int clen,
+    int pos, int allow_init, v4_lex_arc_t *arcs, int *n_arcs, int max_arcs
+) {
+    static const struct {
+        const char *key;
+        const char *text;
+        uint8_t n_syls;
+        uint8_t is_init;
+        int32_t freq;
+    } kSpecials[] = {
+        /* High-frequency colloquial Jianpin & mixed Quanpin+Jianpin phrases */
+        {"wm", "\xE6\x88\x91\xE4\xBB\xAC", 2, 1, 360000},               /* 我们 */
+        {"nm", "\xE4\xBD\xA0\xE4\xBB\xAC", 2, 1, 240000},               /* 你们 */
+        {"tm", "\xE4\xBB\x96\xE4\xBB\xAC", 2, 1, 240000},               /* 他们 */
+        {"zm", "\xE6\x80\x8E\xE4\xB9\x88", 2, 1, 350000},               /* 怎么 */
+        {"sm", "\xE4\xBB\x80\xE4\xB9\x88", 2, 1, 380000},               /* 什么 */
+        {"wsm", "\xE4\xB8\xBA\xE4\xBB\x80\xE4\xB9\x88", 3, 1, 420000},  /* 为什么 */
+        {"weishenm", "\xE4\xB8\xBA\xE4\xBB\x80\xE4\xB9\x88", 3, 0, 420000},
+        {"zmy", "\xE6\x80\x8E\xE4\xB9\x88\xE6\xA0\xB7", 3, 1, 360000},  /* 怎么样 */
+        {"zmb", "\xE6\x80\x8E\xE4\xB9\x88\xE5\x8A\x9E", 3, 1, 360000},  /* 怎么办 */
+        {"zenmb", "\xE6\x80\x8E\xE4\xB9\x88\xE5\x8A\x9E", 3, 0, 380000},
+        {"bzd", "\xE4\xB8\x8D\xE7\x9F\xA5\xE9\x81\x93", 3, 1, 380000},  /* 不知道 */
+        {"mwt", "\xE6\xB2\xA1\xE9\x97\xAE\xE9\xA2\x98", 3, 1, 360000},  /* 没问题 */
+        {"kyx", "\xE7\x9C\x8B\xE4\xB8\x80\xE4\xB8\x8B", 3, 1, 320000},  /* 看一下 */
+        {"kanyx", "\xE7\x9C\x8B\xE4\xB8\x80\xE4\xB8\x8B", 3, 0, 360000},
+        {"qk", "\xE6\x83\x85\xE5\x86\xB5", 2, 1, 220000},               /* 情况 */
+        {"wt", "\xE9\x97\xAE\xE9\xA2\x98", 2, 1, 260000},               /* 问题 */
+        {"sj", "\xE6\x97\xB6\xE9\x97\xB4", 2, 1, 250000},               /* 时间 */
+        {"gz", "\xE5\xB7\xA5\xE4\xBD\x9C", 2, 1, 250000},               /* 工作 */
+        {"srf", "\xE8\xBE\x93\xE5\x85\xA5\xE6\xB3\x95", 3, 1, 380000},  /* 输入法 */
+        {"wx", "\xE5\xBE\xAE\xE4\xBF\xA1", 2, 1, 340000},               /* 微信 */
+        {"zfb", "\xE6\x94\xAF\xE4\xBB\x98\xE5\xAE\x9D", 3, 1, 340000},  /* 支付宝 */
+        {"rgzn", "\xE4\xBA\xBA\xE5\xB7\xA5\xE6\x99\xBA\xE8\x83\xBD", 4, 1, 400000}, /* 人工智能 */
+        {"dmx", "\xE5\xA4\xA7\xE6\xA8\xA1\xE5\x9E\x8B", 3, 1, 320000},  /* 大模型 */
+
+        /* zhiyi_ime letter-CJK & alphanumeric compound words */
+        {"upan", "U\xE7\x9B\x98", 2, 0, 480000},                        /* U盘 */
+        {"bzhan", "B\xE7\xAB\x99", 2, 0, 460000},                       /* B站 */
+        {"agu", "A\xE8\x82\xA1", 2, 0, 460000},                         /* A股 */
+        {"txu", "T\xE6\x81\xA4", 2, 0, 450000},                         /* T恤 */
+        {"xguang", "X\xE5\x85\x89", 2, 0, 450000},                      /* X光 */
+        {"kge", "K\xE6\xAD\x8C", 2, 0, 420000},                         /* K歌 */
+        {"ktv", "KTV", 3, 1, 440000},                                   /* KTV */
+        {"aazhi", "AA\xE5\x88\xB6", 3, 0, 420000},                      /* AA制 */
+        {"kalaok", "\xE5\x8D\xA1\xE6\x8B\x89OK", 4, 0, 440000},         /* 卡拉OK */
+        {"simka", "SIM\xE5\x8D\xA1", 2, 0, 420000},                     /* SIM卡 */
+        {"ipdizhi", "IP\xE5\x9C\xB0\xE5\x9D\x80", 3, 0, 440000},        /* IP地址 */
+        {"shuang11", "\xE5\x8F\x8C" "11", 2, 0, 480000},                /* 双11 */
+        {"win11", "Win11", 2, 0, 480000},
+        {"win10", "Win10", 2, 0, 460000},
+        {"mp3", "MP3", 2, 0, 450000},
+        {"mp4", "MP4", 2, 0, 450000},
+        {"ipv4", "IPv4", 2, 0, 450000},
+        {"ipv6", "IPv6", 2, 0, 460000},
+        {"base64", "Base64", 2, 0, 460000},
+        {"utf8", "UTF-8", 2, 0, 460000},
+        {"int8", "INT8", 2, 0, 450000},
+        {"int4", "INT4", 2, 0, 450000},
+        {"fp16", "FP16", 2, 0, 450000},
+        {"bf16", "BF16", 2, 0, 450000},
+        {"arm64", "ARM64", 2, 0, 450000},
+
+        /* doubaoime common colloquial misreadings / variant readings */
+        {"shuifu", "\xE8\xAF\xB4\xE6\x9C\x8D", 2, 0, 180000},           /* 说服 */
+        {"jiaose", "\xE8\xA7\x92\xE8\x89\xB2", 2, 0, 180000},           /* 角色 */
+        {"geiyu", "\xE7\xBB\x99\xE4\xBA\x88", 2, 0, 180000},            /* 给予 */
+        {"puguang", "\xE6\x9B\x9D\xE5\x85\x89", 2, 0, 180000},          /* 曝光 */
+        {"xinxinxuezi", "\xE8\x8E\x98\xE8\x8E\x98\xE5\xAD\xA6\xE5\xAD\x90", 4, 0, 260000}, /* 莘莘学子 */
+        {"niantie", "\xE7\xB2\x98\xE8\xB4\xB4", 2, 0, 170000}           /* 粘贴 */
+    };
+    (void)m;
+    char c0 = clean[pos];
+    for (size_t i = 0; i < sizeof(kSpecials) / sizeof(kSpecials[0]); i++) {
+        const char *k = kSpecials[i].key;
+        if (k[0] != c0) continue;
+        int kl = (int)strlen(k);
+        if (pos + kl > clen) continue;
+        if (memcmp(clean + pos, k, (size_t)kl) != 0) continue;
+        int end_p = pos + kl;
+        int at_bound = (end_p == clen) || !is_clean_alpha(clean[end_p]);
+        if (kSpecials[i].is_init && !allow_init && !at_bound) continue;
+        /* Prevent matching a prefix of a longer syllable (e.g. "upan" inside "upang" or "agu" inside "aguan") */
+        if (!at_bound && is_clean_alpha(k[kl - 1])) {
+            char last_c = k[kl - 1];
+            char next_c = clean[end_p];
+            if ((last_c == 'n' && next_c == 'g') ||
+                (!kSpecials[i].is_init && is_pinyin_vowel(last_c) && (next_c == 'n' || next_c == 'o' || next_c == 'i' || next_c == 'u'))) {
+                /* Only skip if next_c doesn't start a clean valid 2+ char syllable after end_p */
+                if (end_p + 1 == clen || !is_pinyin_vowel(clean[end_p + 1])) continue;
+            }
+            if (!kSpecials[i].is_init && is_consonant_initial(last_c) && is_pinyin_vowel(next_c)) continue;
+        }
+        uint8_t ends[12] = {0};
+        if (kSpecials[i].is_init) {
+            for (int s = 0; s < kl && s < 12; s++) ends[s] = (uint8_t)(pos + s + 1);
+        } else {
+            ends[0] = (uint8_t)end_p;
+        }
+        add_lex_arc(arcs, n_arcs, max_arcs, end_p, kSpecials[i].n_syls, 1, kSpecials[i].is_init,
+                    0, ends, kSpecials[i].freq, kSpecials[i].text);
+    }
+}
+
+static int collect_pdict_spans_at(
+    const ime_v4_model_t *m, const char *clean, int clen, const uint8_t *has_full2_at,
     int pos, int allow_init, v4_lex_arc_t *arcs, int max_arcs
 ) {
-    if (!m || m->n_pdicts == 0 || pos >= clen || clean[pos] == '\'') return 0;
+    if (!m || pos >= clen || !is_clean_alpha(clean[pos])) return 0;
     int n_arcs = 0;
-    int dfs_steps = 0;
-    uint8_t cur_ends[12] = {0};
-    pdict_dfs_syls(m, clean, clen, pos, 0, "", 0, cur_ends, arcs, &n_arcs, max_arcs, &dfs_steps);
+    if (m->n_pdicts > 0) {
+        int dfs_steps = 0;
+        uint8_t cur_ends[12] = {0};
+        pdict_dfs_syls(m, clean, clen, has_full2_at, pos, 0, "", 0, cur_ends, arcs, &n_arcs, max_arcs, &dfs_steps);
 
-    if (allow_init) {
-        for (int pl = 2; pl <= 8 && pos + pl <= clen; pl++) {
-            if (clean[pos + pl - 1] == '\'') break;
-            char pref[16];
-            memcpy(pref, clean + pos, (size_t)pl);
-            pref[pl] = '\0';
-            if (pl <= 6 && is_valid_syl(m, pref)) continue;
-            if (pl >= 3 && can_split_two_valid_syls(m, pref, pl)) continue;
-            uint8_t init_ends[12] = {0};
-            for (int k = 0; k < pl && k < 12; k++) init_ends[k] = (uint8_t)(pos + k + 1);
-            /* Full-input Jianpin queries (e.g. "tj"->提交, "srf"->输入法) recall up to 28 real words! */
-            pdict_hit_t ihits[28];
-            int lim = (pos == 0 && pos + pl == clen) ? 28 : ((pl >= 4) ? 5 : 3);
-            int nih = pdict_lookup_initials_all(m, pref, (uint32_t)pl, lim, ihits);
-            for (int hi = 0; hi < nih; hi++) {
-                add_lex_arc(arcs, &n_arcs, max_arcs, pos + pl, (uint8_t)pl, 1, 1,
-                            ihits[hi].is_ext, init_ends, ihits[hi].freq, ihits[hi].text);
+        if (allow_init) {
+            for (int pl = 2; pl <= 8 && pos + pl <= clen; pl++) {
+                if (!is_clean_alpha(clean[pos + pl - 1])) break;
+                char pref[16];
+                memcpy(pref, clean + pos, (size_t)pl);
+                pref[pl] = '\0';
+                if (pl <= 6 && is_valid_syl(m, pref)) continue;
+                if (pl >= 3 && can_split_two_valid_syls(m, pref, pl)) continue;
+                uint8_t init_ends[12] = {0};
+                for (int k = 0; k < pl && k < 12; k++) init_ends[k] = (uint8_t)(pos + k + 1);
+                pdict_hit_t ihits[28];
+                int lim = (pos == 0 && pos + pl == clen) ? 28 : ((pl >= 4) ? 6 : 8);
+                int nih = pdict_lookup_initials_all(m, pref, (uint32_t)pl, lim, ihits);
+                for (int hi = 0; hi < nih; hi++) {
+                    add_lex_arc(arcs, &n_arcs, max_arcs, pos + pl, (uint8_t)pl, 1, 1,
+                                ihits[hi].is_ext, init_ends, ihits[hi].freq, ihits[hi].text);
+                }
             }
         }
     }
+    collect_builtin_special_spans_at(m, clean, clen, pos, allow_init, arcs, &n_arcs, max_arcs);
     return n_arcs;
 }
 
@@ -4566,35 +5142,33 @@ static int count_min_pinyin_units(const ime_v4_model_t *m, const char *clean, in
     int p = 0, units = 0;
     while (p < clen) {
         if (clean[p] == '\'') { p++; continue; }
+        if (!is_clean_alpha(clean[p])) {
+            int s0 = p;
+            while (p < clen && !is_clean_alpha(clean[p]) && clean[p] != '\'') p++;
+            if (units == 0 && first_syl_end) *first_syl_end = p;
+            (void)s0;
+            units++;
+            continue;
+        }
         int best_sl = 0;
         for (int sl = 6; sl >= 1; sl--) {
             if (p + sl > clen) continue;
-            int ap = 0;
-            for (int k = 0; k < sl; k++) if (clean[p + k] == '\'') { ap = 1; break; }
-            if (ap) continue;
+            int non_alpha = 0;
+            for (int k = 0; k < sl; k++) if (!is_clean_alpha(clean[p + k])) { non_alpha = 1; break; }
+            if (non_alpha) continue;
             char tmp[8];
             memcpy(tmp, clean + p, (size_t)sl);
             tmp[sl] = '\0';
             if (is_valid_syl(m, tmp)) { best_sl = sl; break; }
         }
         if (best_sl == 0) {
-            /* Partial syllable prefix or single initial */
             best_sl = 1;
             for (int sl = 5; sl >= 2; sl--) {
                 if (p + sl > clen) continue;
-                int ap = 0;
-                for (int k = 0; k < sl; k++) if (clean[p + k] == '\'') { ap = 1; break; }
-                if (ap) continue;
-                char tmp[8];
-                memcpy(tmp, clean + p, (size_t)sl);
-                tmp[sl] = '\0';
-                uint32_t lo = 0, hi = m->n_valid_syls;
-                while (lo < hi) {
-                    uint32_t mid = (lo + hi) >> 1;
-                    if (strncmp(m->valid_syls[mid], tmp, (size_t)sl) < 0) lo = mid + 1;
-                    else hi = mid;
-                }
-                if (lo < m->n_valid_syls && strncmp(m->valid_syls[lo], tmp, (size_t)sl) == 0) {
+                int non_alpha = 0;
+                for (int k = 0; k < sl; k++) if (!is_clean_alpha(clean[p + k])) { non_alpha = 1; break; }
+                if (non_alpha) continue;
+                if (is_syl_prefix_v4(m, clean + p, sl)) {
                     best_sl = sl;
                     break;
                 }
@@ -4657,8 +5231,6 @@ static int is_all_ascii_word_text(const char *s) {
     return has_alpha;
 }
 
-/* True iff `s` contains an English word of >=4 ASCII letters that does NOT collide with a Mandarin syllable
- * (e.g. "like" in "我like你" -> true; "GAN" in "反GAN", "Chang" in "Chang an", "ping" in "ping安" -> false). */
 static int has_real_non_pinyin_en_word(const ime_v4_model_t *m, const char *s) {
     if (!s) return 0;
     const uint8_t *p = (const uint8_t *)s;
@@ -4707,6 +5279,41 @@ static int append_unique_cand(
     return 1;
 }
 
+/* Unpack or materialize parent beam state `st` into `c->cur_beam_lg` so nested `tree_ensure_node`
+ * calls into `c->tmp_logits` NEVER clobber the active parent beam's logits! */
+static int materialize_beam_logits(
+    ime_v4_ctx_t *c, const beam_item_t *st, float root_lse,
+    int *out_node, const float **out_lg, float *out_lse
+) {
+    uint32_t V = c->m->hdr.vocab_size;
+    int node = st->parent_node;
+    const float *lg = c->last_logits;
+    float lse = root_lse;
+    for (int pi = 0; pi < st->n_pending; pi++) {
+        int nn = tree_ensure_node(c, node, st->pending[pi], &lg, &lse);
+        if (nn < 0) return 0;
+        node = nn;
+    }
+    if (node >= 0) {
+        if (st->n_pending == 0) {
+            if (node < V4_TREE_LG_CAP && c->tree_lg_ok[node] && c->tree_lg_chunks[node / V4_TREE_CHUNK]) {
+                v4_unpack_fp16_row(c->cur_beam_lg,
+                                   c->tree_lg_chunks[node / V4_TREE_CHUNK] + (size_t)(node % V4_TREE_CHUNK) * V, V);
+                lse = c->tree_lse[node];
+            } else {
+                return 0;
+            }
+        } else {
+            memcpy(c->cur_beam_lg, lg, V * sizeof(float));
+        }
+        lg = c->cur_beam_lg;
+    }
+    *out_node = node;
+    *out_lg = lg;
+    *out_lse = lse;
+    return 1;
+}
+
 IME_V4_API int ime_v4_decode_stream(
     ime_v4_ctx_t *c,
     const char *raw_keys,
@@ -4739,15 +5346,32 @@ IME_V4_API int ime_v4_decode_stream(
     }
 
     int raw_total_len = (int)strlen(raw_keys);
-    char clean[96];
-    uint16_t raw_end_map[96];
+    char clean[160];
+    uint16_t raw_end_map[160];
     raw_end_map[0] = 0;
     int clen = 0;
-    for (int i = 0; raw_keys[i] && clen < 90; i++) {
+    int alpha_len = 0;
+    int has_literal = 0;
+    for (int i = 0; i < raw_total_len && clen < 152;) {
         unsigned char ch = (unsigned char)raw_keys[i];
         if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '\'') {
             clean[clen++] = (char)tolower(ch);
             raw_end_map[clen] = (uint16_t)(i + 1);
+            if (ch != '\'') alpha_len++;
+            i++;
+        } else if (ch > 0x20) {
+            size_t ulen = 0;
+            utf8_decode_cp((const uint8_t *)(raw_keys + i), (size_t)(raw_total_len - i), &ulen);
+            if (ulen == 0) ulen = 1;
+            if (clen + (int)ulen > 152) break;
+            for (size_t b = 0; b < ulen; b++) {
+                clean[clen++] = raw_keys[i + (int)b];
+                raw_end_map[clen] = (uint16_t)(i + (int)b + 1);
+            }
+            has_literal = 1;
+            i += (int)ulen;
+        } else {
+            i++;
         }
     }
     clean[clen] = '\0';
@@ -4756,6 +5380,15 @@ IME_V4_API int ime_v4_decode_stream(
         return 0;
     }
     raw_end_map[clen] = (uint16_t)raw_total_len;
+
+    /* Pure literal digits/punctuation buffer (0 letters): return literal directly in 0 forward passes */
+    if (alpha_len == 0) {
+        snprintf(c->last_preedit, sizeof(c->last_preedit), "%s", raw_keys);
+        int out_n = 0;
+        append_unique_cand(out_cands, &out_n, top_k, clean, 0.0f, 1, 1, 0, raw_total_len, 0);
+        if (out_n > 0) out_cands[0].prob = 1.0f;
+        return out_n;
+    }
 
     uint32_t V = c->m->hdr.vocab_size;
     uint32_t opts = c->opt_flags;
@@ -4766,22 +5399,40 @@ IME_V4_API int ime_v4_decode_stream(
     if (c->tree_n > V4_TREE_LG_CAP - 768) {
         c->tree_n = 0;
         memset(c->tree_lg_ok, 0, V4_TREE_LG_CAP);
+        tree_trim_excess_chunks(c);
     }
     float root_lse = compute_log_partition(c->last_logits, V);
 
-    const int MAX_PER_POS = 28;
+    /* Detect exact single Pinyin syllable upfront so we can skip heavy typo/prefix forward passes! */
+    char clean_single[8] = {0};
+    int is_single_exact_syl = 0;
+    if (!has_literal) {
+        int slen = clen;
+        while (slen > 0 && clean[slen - 1] == '\'') slen--;
+        if (slen >= 1 && slen <= 6) {
+            int inner_ap = 0;
+            for (int i = 0; i < slen; i++) if (!is_clean_alpha(clean[i])) { inner_ap = 1; break; }
+            if (!inner_ap) {
+                memcpy(clean_single, clean, (size_t)slen);
+                clean_single[slen] = '\0';
+                is_single_exact_syl = is_valid_syl(c->m, clean_single);
+            }
+        }
+    }
+
+    const int MAX_PER_POS = 32;
     beam_item_t *buckets = (beam_item_t *)calloc((size_t)(clen + 1) * MAX_PER_POS, sizeof(beam_item_t));
     int *bcounts = (int *)calloc((size_t)(clen + 1), sizeof(int));
 
-    /* Precompute whether an exact full syllable (1+ or 2+ chars) starts at each position (O(clen*6), <1 us) */
-    uint8_t has_full_at[96];
-    uint8_t has_full2_at[96];
+    /* Precompute whether an exact full syllable (1+ or 2+ chars) starts at each position */
+    uint8_t has_full_at[160];
+    uint8_t has_full2_at[160];
     memset(has_full_at, 0, sizeof(has_full_at));
     memset(has_full2_at, 0, sizeof(has_full2_at));
     for (int p = 0; p < clen; p++) {
-        if (clean[p] == '\'') continue;
+        if (!is_clean_alpha(clean[p])) continue;
         for (int sl = 1; sl <= 6 && p + sl <= clen; sl++) {
-            if (clean[p + sl - 1] == '\'') break;
+            if (!is_clean_alpha(clean[p + sl - 1])) break;
             char tmp[8];
             memcpy(tmp, clean + p, (size_t)sl); tmp[sl] = '\0';
             if (is_valid_syl(c->m, tmp)) {
@@ -4791,7 +5442,6 @@ IME_V4_API int ime_v4_decode_stream(
         }
     }
 
-    /* Cache pos=0 lexicon arcs so prefix partial-selection candidates can reuse them directly! */
     v4_lex_arc_t pos0_lex_arcs[96];
     int n_pos0_lex_arcs = 0;
 
@@ -4813,19 +5463,47 @@ IME_V4_API int ime_v4_decode_stream(
         beam_item_t *cur_b = buckets + pos * MAX_PER_POS;
         if (nb_all > 1) qsort(cur_b, (size_t)nb_all, sizeof(beam_item_t), cmp_beam_desc);
 
-        /* Guaranteed Clean-Beam Reservation: transient mid-word typos NEVER evict zero-typo beams! */
-        int sel_idx[28];
+        /* Stem-Diverse Clean-Beam Selection: cap same-stem siblings (differing only in last char)
+         * to <= 2 in primary pass so multiple distinct sentence interpretations stay alive! */
+        int sel_idx[32];
+        int deferred_clean[32];
+        int n_def_clean = 0;
         int nb = 0, n_clean_sel = 0, n_typo_sel = 0;
+        int pos_beam_cap = beam_width;
+        if (pos >= 6 && pos_beam_cap > 4) pos_beam_cap = 4;
+        else if (pos >= 2 && pos_beam_cap > 6) pos_beam_cap = 6;
         float best_clean_sc = -1e30f;
         for (int i = 0; i < nb_all; i++) {
             if (cur_b[i].n_typos == 0) {
                 if (cur_b[i].score > best_clean_sc) best_clean_sc = cur_b[i].score;
-                if (n_clean_sel < beam_width) {
-                    sel_idx[nb++] = i;
-                    n_clean_sel++;
+                if (n_clean_sel < pos_beam_cap) {
+                    int same_stem = 0;
+                    if (cur_b[i].n_toks >= 3 && !cur_b[i].is_en) {
+                        size_t st_len = utf8_trim_last_char_len(cur_b[i].text);
+                        if (st_len > 0) {
+                            for (int s = 0; s < nb; s++) {
+                                const beam_item_t *eb = &cur_b[sel_idx[s]];
+                                if (eb->n_toks >= 3 && utf8_trim_last_char_len(eb->text) == st_len &&
+                                    memcmp(eb->text, cur_b[i].text, st_len) == 0) {
+                                    same_stem++;
+                                }
+                            }
+                        }
+                    }
+                    if (same_stem >= 2 && n_def_clean < 32) {
+                        deferred_clean[n_def_clean++] = i;
+                    } else {
+                        sel_idx[nb++] = i;
+                        n_clean_sel++;
+                    }
                 }
             }
         }
+        for (int di = 0; di < n_def_clean && n_clean_sel < pos_beam_cap; di++) {
+            sel_idx[nb++] = deferred_clean[di];
+            n_clean_sel++;
+        }
+
         int typo_cap = (n_clean_sel > 0) ? 2 : beam_width;
         for (int i = 0; i < nb_all && n_typo_sel < typo_cap; i++) {
             if (cur_b[i].n_typos > 0) {
@@ -4834,8 +5512,6 @@ IME_V4_API int ime_v4_decode_stream(
                 n_typo_sel++;
             }
         }
-        /* Lexicon/Jianpin Phrase Beam Reservation: prevent 8 single-char Jianpin siblings ("这是我想/现/小/心...")
-         * from suffocating a clean multi-char phrase beam ("这是微信") before the next phrase ("输入法") arrives! */
         int has_lex_sel = 0;
         for (int i = 0; i < nb; i++) if (cur_b[sel_idx[i]].is_lex && cur_b[sel_idx[i]].n_typos == 0) { has_lex_sel = 1; break; }
         if (!has_lex_sel && nb < MAX_PER_POS - 2) {
@@ -4846,7 +5522,6 @@ IME_V4_API int ime_v4_decode_stream(
                 }
             }
         }
-        /* Mixed-EN Beam Reservation: keep top clean mixed-EN path alive across ambiguous CN-EN spans (e.g. w+like+ni)! */
         int has_en_sel = 0;
         for (int i = 0; i < nb; i++) if (cur_b[sel_idx[i]].is_en && cur_b[sel_idx[i]].n_typos == 0) { has_en_sel = 1; break; }
         if (!has_en_sel && nb < MAX_PER_POS - 1) {
@@ -4870,34 +5545,138 @@ IME_V4_API int ime_v4_decode_stream(
             continue;
         }
 
-        /* Precompute PDI1 multi-syllable lexicon arcs ONCE across all beams at `pos`! */
+        /* Inline Literal Digits & Smart Punctuation Span Advancement (e.g. "3", "3.14", "，", "！", "5G", "4K", "3D") */
+        if (is_clean_literal_byte((unsigned char)clean[pos])) {
+            /* 1. Check compact digit+unit tokens (5G, 4K, 3D, 2D, 6G, 8K, 1080P, 720P) */
+            if (clean[pos] >= '0' && clean[pos] <= '9') {
+                static const struct { const char *low; const char *disp; } kNumUnits[] = {
+                    {"5g", "5G"}, {"4k", "4K"}, {"3d", "3D"}, {"2d", "2D"},
+                    {"6g", "6G"}, {"8k", "8K"}, {"1080p", "1080P"}, {"720p", "720P"}
+                };
+                for (size_t ui = 0; ui < sizeof(kNumUnits) / sizeof(kNumUnits[0]); ui++) {
+                    int ulen = (int)strlen(kNumUnits[ui].low);
+                    if (pos + ulen <= clen && memcmp(clean + pos, kNumUnits[ui].low, (size_t)ulen) == 0 &&
+                        (pos + ulen == clen || !is_pinyin_vowel(clean[pos + ulen]))) {
+                        uint16_t utoks[8];
+                        int nut = ime_v4_tokenize(c->m, kNumUnits[ui].disp, utoks, 8);
+                        if (nut > 0) {
+                            for (int bi = 0; bi < nb; bi++) {
+                                beam_item_t *st = &cur_b[sel_idx[bi]];
+                                int node = -1; const float *lg = NULL; float lse = 0.0f;
+                                if (!materialize_beam_logits(c, st, root_lse, &node, &lg, &lse)) continue;
+                                float flp = (!is_tok_byte_fallback(c->m, utoks[0])) ? (lg[utoks[0]] - lse) : -4.0f;
+                                if (flp < -8.0f) flp = -8.0f;
+                                int pnode = node, uok = 1;
+                                for (int ti = 0; ti < nut - 1; ti++) {
+                                    const float *nlg = NULL; float nlse = 0.0f;
+                                    int nn = tree_ensure_node(c, pnode, utoks[ti], &nlg, &nlse);
+                                    if (nn < 0) { uok = 0; break; }
+                                    pnode = nn;
+                                }
+                                if (!uok) continue;
+                                beam_item_t nb_item = *st;
+                                nb_item.pos = pos + ulen;
+                                nb_item.parent_node = pnode;
+                                nb_item.pending[0] = utoks[nut - 1];
+                                nb_item.n_pending = 1;
+                                nb_item.score = st->score + 0.35f * flp + 0.90f;
+                                nb_item.is_lex = 1;
+                                nb_item.prev_jianpin = 0;
+                                nb_item.jp_run = 0;
+                                beam_set_cut(&nb_item, pos);
+                                beam_set_cut(&nb_item, pos + ulen);
+                                snprintf(nb_item.text, sizeof(nb_item.text), "%s%s", st->text, kNumUnits[ui].disp);
+                                insert_beam(buckets + (pos + ulen) * MAX_PER_POS, &bcounts[pos + ulen], MAX_PER_POS, &nb_item);
+                            }
+                        }
+                    }
+                }
+            }
+
+            /* 2. Contiguous literal span passthrough + neural context advancement */
+            int lit_len = 0;
+            while (pos + lit_len < clen && is_clean_literal_byte((unsigned char)clean[pos + lit_len])) {
+                size_t cl = 0;
+                utf8_decode_cp((const uint8_t *)(clean + pos + lit_len), (size_t)(clen - (pos + lit_len)), &cl);
+                if (cl == 0) cl = 1;
+                if (lit_len + (int)cl > 32) break;
+                lit_len += (int)cl;
+            }
+            if (lit_len <= 0) lit_len = 1;
+            char lit_str[36];
+            memcpy(lit_str, clean + pos, (size_t)lit_len);
+            lit_str[lit_len] = '\0';
+            uint16_t ltoks[16];
+            int nlt = ime_v4_tokenize(c->m, lit_str, ltoks, 16);
+            int npos = pos + lit_len;
+            for (int bi = 0; bi < nb; bi++) {
+                beam_item_t *st = &cur_b[sel_idx[bi]];
+                int node = -1; const float *lg = NULL; float lse = 0.0f;
+                if (!materialize_beam_logits(c, st, root_lse, &node, &lg, &lse)) continue;
+                float lit_bonus = 0.0f;
+                int pnode = node, lok = 1;
+                if (nlt > 0) {
+                    if (!is_tok_byte_fallback(c->m, ltoks[0])) {
+                        float flp = lg[ltoks[0]] - lse;
+                        if (flp < -9.0f) flp = -9.0f;
+                        lit_bonus = 0.35f * flp;
+                    }
+                    for (int ti = 0; ti < nlt - 1; ti++) {
+                        const float *nlg = NULL; float nlse = 0.0f;
+                        int nn = tree_ensure_node(c, pnode, ltoks[ti], &nlg, &nlse);
+                        if (nn < 0) { lok = 0; break; }
+                        pnode = nn;
+                    }
+                }
+                if (!lok) continue;
+                beam_item_t nb_item = *st;
+                nb_item.pos = npos;
+                nb_item.parent_node = pnode;
+                if (nlt > 0) {
+                    nb_item.pending[0] = ltoks[nlt - 1];
+                    nb_item.n_pending = 1;
+                } else {
+                    nb_item.n_pending = 0;
+                }
+                nb_item.score = st->score + lit_bonus;
+                nb_item.prev_jianpin = 0;
+                nb_item.jp_run = 0;
+                beam_set_cut(&nb_item, pos);
+                beam_set_cut(&nb_item, npos);
+                snprintf(nb_item.text, sizeof(nb_item.text), "%s%s", st->text, lit_str);
+                insert_beam(buckets + npos * MAX_PER_POS, &bcounts[npos], MAX_PER_POS, &nb_item);
+            }
+            continue;
+        }
+
+        /* Precompute PDI1 + built-in special multi-syllable lexicon arcs ONCE across all beams at `pos`! */
         v4_lex_arc_t lex_arcs_local[64];
         v4_lex_arc_t *lex_arcs = (pos == 0) ? pos0_lex_arcs : lex_arcs_local;
         int n_lex_arcs = 0;
-        if (n_clean_sel > 0 && c->m->n_pdicts > 0) {
+        if (n_clean_sel > 0) {
             int arc_cap = (pos == 0) ? 96 : 64;
-            n_lex_arcs = collect_pdict_spans_at(c->m, clean, clen, pos, !has_full2_at[pos], lex_arcs, arc_cap);
+            n_lex_arcs = collect_pdict_spans_at(c->m, clean, clen, has_full2_at, pos, !has_full2_at[pos], lex_arcs, arc_cap);
             if (pos == 0) n_pos0_lex_arcs = n_lex_arcs;
         }
 
-        /* Precompute (pos, sl) typo & fuzzy syllable matches ONCE across all beams at `pos`! */
+        /* Precompute (pos, sl) typo & fuzzy syllable matches ONCE across all beams at `pos`!
+         * Fast-path skip when `is_single_exact_syl` is true (0 wasted typo forward passes on 1-syllable queries!). */
         syl_match_t sl_matches[8][32];
         int sl_mcount[8];
         int sl_valid[8];
         memset(sl_mcount, 0, sizeof(sl_mcount));
         memset(sl_valid, 0, sizeof(sl_valid));
-        if (opts & (IME_V4_OPT_TYPO_CORRECTION | IME_V4_OPT_FUZZY_ALL)) {
+        if (!is_single_exact_syl && (opts & (IME_V4_OPT_TYPO_CORRECTION | IME_V4_OPT_FUZZY_ALL))) {
             for (int sl = 2; sl <= 7 && pos + sl <= clen; sl++) {
-                if (clean[pos + sl - 1] == '\'') break;
+                if (!is_clean_alpha(clean[pos + sl - 1])) break;
                 char sub[8];
                 memcpy(sub, clean + pos, (size_t)sl); sub[sl] = '\0';
                 int sv = (sl <= 6) ? is_valid_syl(c->m, sub) : 0;
                 int is_en_exact = (!sv && sl >= 3) ? is_priority_en_word(c->m, sub) : 0;
-                /* Guard: never let trailing double-tap deletion swallow the first letter of an exact priority EN word */
                 if (!sv && !is_en_exact && sl >= 3 && sub[sl - 1] == sub[sl - 2] && pos + sl < clen) {
                     int rem_pos = pos + sl - 1;
                     for (int el = 3; el <= 14 && rem_pos + el <= clen; el++) {
-                        if (clean[rem_pos + el - 1] == '\'') break;
+                        if (!is_clean_alpha(clean[rem_pos + el - 1])) break;
                         char ew[16];
                         memcpy(ew, clean + rem_pos, (size_t)el); ew[el] = '\0';
                         if (is_priority_en_word(c->m, ew)) { is_en_exact = 1; break; }
@@ -4908,9 +5687,9 @@ IME_V4_API int ime_v4_decode_stream(
                     int is_digraph = ((sub[0] == 'z' || sub[0] == 'c' || sub[0] == 's') && sub[1] == 'h');
                     int ends_n = (is_consonant_initial(sub[0]) && sub[1] == 'n');
                     int adj_full = (pos + 2 < clen && has_full2_at[pos + 2]) ||
-                                   (pos >= 2 && has_full2_at[pos] == 0 && (pos + 2 == clen || clean[pos + 2] == '\''));
+                                   (pos >= 2 && has_full2_at[pos] == 0 && (pos + 2 == clen || !is_clean_alpha(clean[pos + 2])));
                     if ((is_digraph || ends_n) && adj_full) stwo = 2;
-                } else if (sv && sl == 2 && clen >= 5 && is_consonant_initial(sub[0]) && is_pinyin_vowel(sub[1])) {
+                } else if (sv && sl == 2 && alpha_len >= 5 && is_consonant_initial(sub[0]) && is_pinyin_vowel(sub[1])) {
                     stwo = 3;
                 }
                 sl_valid[sl] = sv;
@@ -4939,39 +5718,25 @@ IME_V4_API int ime_v4_decode_stream(
             }
         }
 
-        const int pure_cons_smash = (clen >= 7 && !has_pinyin_vowel(clean, clen));
+        const int pure_cons_smash = (!has_literal && alpha_len >= 7 && !has_pinyin_vowel(clean, clen));
         for (int bi = 0; bi < nb; bi++) {
             beam_item_t *st = &cur_b[sel_idx[bi]];
             if (pure_cons_smash && !st->is_en && st->span_cnt >= 2) continue;
-            const float *lg = c->last_logits;
-            float lse = root_lse;
-            int node = st->parent_node;
 
-            /* LAZY MATERIALIZATION: only surviving top-beam states run Transformer steps! */
-            int ok = 1;
-            for (int pi = 0; pi < st->n_pending; pi++) {
-                int nn = tree_ensure_node(c, node, st->pending[pi], &lg, &lse);
-                if (nn < 0) { ok = 0; break; }
-                node = nn;
-            }
-            if (!ok) continue;
-            if (node >= 0 && st->n_pending == 0) {
-                if (node < V4_TREE_LG_CAP && c->tree_lg_ok[node]) {
-                    lg = c->tree_lg + (size_t)node * V;
-                    lse = c->tree_lse[node];
-                } else {
-                    continue;
-                }
-            }
+            int node = -1;
+            const float *lg = NULL;
+            float lse = 0.0f;
+            if (!materialize_beam_logits(c, st, root_lse, &node, &lg, &lse)) continue;
 
-            /* (A0) Multi-Syllable PDI1 Lexicon Span Arcs (Neural Context + Lexicon Cohesion Fusion!) */
-            if (n_lex_arcs > 0 && st->n_typos == 0 && (bi < 3 || st->is_lex)) {
+            /* (A0) Multi-Syllable PDI1 & Special Lexicon Span Arcs (Neural Context + Lexicon Cohesion Fusion!) */
+            if (n_lex_arcs > 0 && st->n_typos == 0 && (bi < 4 || st->is_lex)) {
                 const int has_ctx = (pos > 0 || c->ctx_left_tail[0] != '\0' ||
                                      (c->cur_len > 0 && c->history[c->cur_len - 1] == IME_V4_TOK_MID));
-                /* O(1) upper-bound pre-scan using already-computed `lg` (0 forward passes!) so dead
-                 * low-probability lexicon arcs never waste Transformer forward steps! */
                 float best_lex_upper = -1e30f;
-                for (int li = 0; li < n_lex_arcs; li++) {
+                float arc_up[96];
+                int arc_ord[96];
+                int n_arc_cand = 0;
+                for (int li = 0; li < n_lex_arcs && li < 96; li++) {
                     const v4_lex_arc_t *la = &lex_arcs[li];
                     if (bi >= 2 && !st->is_lex && !la->is_ext && la->freq < 2000) continue;
                     uint16_t t0 = 0;
@@ -4982,11 +5747,11 @@ IME_V4_API int ime_v4_decode_stream(
                         lb = 0.16f * logf((float)la->freq + 10.0f) + 2.80f + 0.32f * (float)(la->n_syls - 1);
                     } else if (la->is_init) {
                         if (!has_ctx && la->is_exact && la->end_pos == clen) lb = 0.13f * logf((float)la->freq + 10.0f) + 0.35f;
-                        else if (!has_ctx && la->is_exact && la->n_syls >= 3 && la->freq >= 10000) lb = 0.45f;
+                        else if (la->freq >= 5000) lb = 0.09f * logf((float)la->freq + 10.0f) + 0.25f;
                     } else if (!has_ctx) {
                         float rb = 0.26f * logf((float)la->freq + 10.0f) - 0.50f + 0.25f * (float)(la->n_syls > 2 ? (la->n_syls - 2) : 0);
                         if (rb < 0.0f) rb = 0.0f;
-                        if (la->end_pos < clen && la->n_syls <= 2) rb *= 0.32f;
+                        if (la->end_pos < clen && !is_clean_literal_byte((unsigned char)clean[la->end_pos]) && la->n_syls <= 2) rb *= 0.32f;
                         lb = rb;
                     } else {
                         float rb = 0.12f * logf((float)la->freq + 10.0f) + 0.35f + 0.18f * (float)(la->n_syls > 2 ? (la->n_syls - 2) : 0);
@@ -4998,9 +5763,25 @@ IME_V4_API int ime_v4_decode_stream(
                                          : 0.0f;
                     float up_est = flp + lb + max_lift;
                     if (up_est > best_lex_upper) best_lex_upper = up_est;
+                    arc_up[li] = up_est;
+                    arc_ord[n_arc_cand++] = li;
                 }
+                /* Insertion-sort candidate arcs by upper bound descending so only top-K invoke tree_ensure_node */
+                for (int ai = 1; ai < n_arc_cand; ai++) {
+                    int key_li = arc_ord[ai];
+                    float key_u = arc_up[key_li];
+                    int aj = ai - 1;
+                    while (aj >= 0 && arc_up[arc_ord[aj]] < key_u) {
+                        arc_ord[aj + 1] = arc_ord[aj];
+                        aj--;
+                    }
+                    arc_ord[aj + 1] = key_li;
+                }
+                int max_full_arcs = (bi == 0) ? 10 : ((bi == 1) ? 5 : 3);
+                int full_arcs_used = 0;
 
-                for (int li = 0; li < n_lex_arcs; li++) {
+                for (int oi = 0; oi < n_arc_cand; oi++) {
+                    int li = arc_ord[oi];
                     const v4_lex_arc_t *la = &lex_arcs[li];
                     if (bi >= 2 && !st->is_lex && !la->is_ext && la->freq < 2000) continue;
 
@@ -5012,37 +5793,29 @@ IME_V4_API int ime_v4_decode_stream(
                         if (is_tok_byte_fallback(c->m, wtoks[t])) { has_byte_fb = 1; break; }
                     }
 
+                    int at_clause_end = (la->end_pos == clen) || is_clean_literal_byte((unsigned char)clean[la->end_pos]);
                     float lex_bonus = 0.0f;
                     if (la->is_ext) {
                         lex_bonus = 0.16f * logf((float)la->freq + 10.0f) + 2.80f +
                                     0.32f * (float)(la->n_syls - 1) -
                                     (la->is_exact ? 0.0f : 0.65f);
                     } else if (la->is_init) {
-                        /* Give standalone pure-Jianpin queries (e.g. "tj"->推荐/条件/统计/提交, "srf"->输入法)
-                         * a gentle dictionary wordhood prior so real words beat stitched non-word char pairs. */
-                        if (!has_ctx && la->is_exact && la->end_pos == clen) {
+                        if (!has_ctx && la->is_exact && at_clause_end) {
                             lex_bonus = 0.13f * logf((float)la->freq + 10.0f) + 0.35f;
-                        } else if (!has_ctx && la->is_exact && la->n_syls >= 3 && la->freq >= 10000) {
-                            lex_bonus = 0.45f;
-                        } else {
-                            lex_bonus = 0.0f;
+                        } else if (la->freq >= 5000) {
+                            lex_bonus = 0.09f * logf((float)la->freq + 10.0f) + 0.20f;
                         }
                     } else if (!has_ctx) {
-                        /* Cold-start (<BOS> only): full bound-morpheme calibration on standalone words (luobo/fangan);
-                         * scale down when followed by more syllables so prefix nouns ("我国" in "woguolai") never
-                         * gobble pronoun+verb ("我过来")! */
                         float raw_b = 0.26f * logf((float)la->freq + 10.0f) - 0.50f +
                                       0.25f * (float)(la->n_syls > 2 ? (la->n_syls - 2) : 0);
                         if (raw_b < 0.0f) raw_b = 0.0f;
-                        if (la->end_pos < clen && la->n_syls <= 2) raw_b *= 0.32f;
-                        lex_bonus = raw_b - (la->is_exact ? 0.0f : 0.65f);
+                        if (!at_clause_end && la->n_syls <= 2) raw_b *= 0.32f;
+                        lex_bonus = raw_b - (la->is_exact ? 0.0f : 0.45f);
                     } else {
-                        /* With left/FIM context: real dictionary words get a calibrated cohesion bonus over
-                         * stitched non-word char pairs (e.g. "成句" beats non-word "成+聚") without distorting grammar */
                         float raw_b = 0.12f * logf((float)la->freq + 10.0f) + 0.35f +
                                       0.18f * (float)(la->n_syls > 2 ? (la->n_syls - 2) : 0);
                         if (raw_b < 0.0f) raw_b = 0.0f;
-                        lex_bonus = raw_b - (la->is_exact ? 0.0f : 0.75f);
+                        lex_bonus = raw_b - (la->is_exact ? 0.0f : 0.50f);
                     }
 
                     if (!has_byte_fb) {
@@ -5052,11 +5825,12 @@ IME_V4_API int ime_v4_decode_stream(
                                              : 0.0f;
                         float up_est = first_lp + lex_bonus + max_lift;
                         int fast_tail_jp = (pos == 0 && la->is_init && la->end_pos == clen && !la->is_ext &&
-                                            up_est < best_lex_upper - 4.8f);
-                        if (!la->is_ext && !fast_tail_jp && la->n_syls < 4 &&
-                            up_est < best_lex_upper - ((bi == 0) ? 6.6f : 4.2f)) {
-                            continue;
+                                            (up_est < best_lex_upper - 4.0f || full_arcs_used >= max_full_arcs));
+                        if (!la->is_ext && !fast_tail_jp) {
+                            if (full_arcs_used >= max_full_arcs) continue;
+                            if (la->n_syls < 4 && up_est < best_lex_upper - ((bi == 0) ? 5.0f : 3.4f)) continue;
                         }
+                        if (!fast_tail_jp && nwt >= 2) full_arcs_used++;
                         float lm_lp = first_lp;
                         float step1_lp = -99.0f;
                         float raw_lm_lp = first_lp;
@@ -5080,20 +5854,14 @@ IME_V4_API int ime_v4_decode_stream(
                         }
                         if (!wok) continue;
 
-                        /* Bound-morpheme cohesion calibration (e.g. 萝卜/葡萄/蜘蛛/尴尬 where P(c1) is low at cold-start
-                         * vs surname 罗/蒲/胡, yet P(c2|c1) > 40% confirms a tight mono-morphemic word in PDI1!).
-                         * Strictly cold-start (!has_ctx) so rare bound-morpheme distractors (歧视/骑士) never override
-                         * strong contextual predictions (招领启事/寻物启事) when left/FIM context is present! */
                         if (!has_ctx && !la->is_init && nwt >= 2 && la->freq >= 3000 && first_lp < -7.6f &&
-                            (la->end_pos == clen ? (step1_lp > -0.95f) : (step1_lp > -0.40f))) {
+                            (at_clause_end ? (step1_lp > -0.95f) : (step1_lp > -0.40f))) {
                             float lift = -7.2f - first_lp;
                             if (lift > 2.4f) lift = 2.4f;
                             lm_lp += lift;
                         }
 
                         float best_sc = lm_lp + lex_bonus;
-                        /* Reserve cohesion floor strictly for user external .pdict packs and 4+ syllable
-                         * standalone idioms/terms ("莫名其妙", "兰索拉唑"), never clamping ungrammatical mid-sentence transitions! */
                         if (nwt >= 2) {
                             if (la->is_ext) {
                                 float eff_first = first_lp < -7.2f ? -7.2f : first_lp;
@@ -5101,11 +5869,15 @@ IME_V4_API int ime_v4_decode_stream(
                                                  (la->is_init ? 1.20f : 0.0f);
                                 if (sc_floor > best_sc) best_sc = sc_floor;
                             } else if (!la->is_init && la->n_syls >= 4 &&
-                                       ((!has_ctx && la->end_pos == clen) || (first_lp >= -9.2f && la->freq >= 4000))) {
+                                       ((!has_ctx && at_clause_end) || (first_lp >= -9.2f && la->freq >= 4000))) {
                                 float eff_first = first_lp < -8.0f ? -8.0f : first_lp;
                                 float sc_floor = eff_first - 2.40f * (float)(nwt - 1) + lex_bonus;
                                 if (sc_floor > best_sc) best_sc = sc_floor;
                             }
+                        }
+                        int has_ascii_in_lex = 0;
+                        for (const char *lp = la->text; *lp; lp++) {
+                            if (is_ascii_alpha((uint8_t)*lp) || is_ascii_digit((uint8_t)*lp)) { has_ascii_in_lex = 1; break; }
                         }
                         beam_item_t nb_item = {0};
                         nb_item.pos = la->end_pos;
@@ -5121,9 +5893,8 @@ IME_V4_API int ime_v4_decode_stream(
                         nb_item.n_typos = st->n_typos;
                         nb_item.is_lex = 1;
                         beam_record_span(&nb_item, st, pos, first_lp, raw_lm_lp, 0,
-                                         la->is_init ? (la->end_pos - pos) : 0, la->is_ext ? 1 : 0);
-                        nb_item.seg_lo = st->seg_lo;
-                        nb_item.seg_hi = st->seg_hi;
+                                         la->is_init ? (la->end_pos - pos) : 0, (la->is_ext || has_ascii_in_lex) ? 1 : 0);
+                        beam_copy_cuts(&nb_item, st);
                         for (int sk = 0; sk < (int)la->n_syls && sk < 12; sk++) {
                             if (la->syl_ends[sk] > 0) beam_set_cut(&nb_item, la->syl_ends[sk]);
                         }
@@ -5132,7 +5903,6 @@ IME_V4_API int ime_v4_decode_stream(
                         snprintf(nb_item.text, sizeof(nb_item.text), "%s%s", st->text, la->text);
                         insert_beam(buckets + la->end_pos * MAX_PER_POS, &bcounts[la->end_pos], MAX_PER_POS, &nb_item);
                     } else if (la->end_pos == clen) {
-                        /* OOV CJK character in PDI1 / external user dictionary: keep current node at end of input */
                         float sc_oov = -7.6f - 2.45f * (float)(la->n_syls - 1) + lex_bonus;
                         beam_item_t nb_item = {0};
                         nb_item.pos = la->end_pos;
@@ -5144,8 +5914,7 @@ IME_V4_API int ime_v4_decode_stream(
                         nb_item.is_lex = 1;
                         beam_record_span(&nb_item, st, pos, -7.6f, sc_oov, 0,
                                          la->is_init ? (la->end_pos - pos) : 0, la->is_ext ? 1 : 0);
-                        nb_item.seg_lo = st->seg_lo;
-                        nb_item.seg_hi = st->seg_hi;
+                        beam_copy_cuts(&nb_item, st);
                         for (int sk = 0; sk < (int)la->n_syls && sk < 12; sk++) {
                             if (la->syl_ends[sk] > 0) beam_set_cut(&nb_item, la->syl_ends[sk]);
                         }
@@ -5162,13 +5931,15 @@ IME_V4_API int ime_v4_decode_stream(
             float best_exact_lp = -1e9f;
             for (int sl = 6; sl >= 1; sl--) {
                 if (pos + sl > clen) continue;
-                int has_ap = 0;
-                for (int k = 0; k < sl; k++) if (clean[pos + k] == '\'') { has_ap = 1; break; }
-                if (has_ap) continue;
+                /* On exact single-syllable fast path, skip multi-char Jianpin splits inside the syllable */
+                if (is_single_exact_syl && (pos > 0 || sl < (int)strlen(clean_single))) continue;
+                int non_alpha = 0;
+                for (int k = 0; k < sl; k++) if (!is_clean_alpha(clean[pos + k])) { non_alpha = 1; break; }
+                if (non_alpha) continue;
                 char sub[8];
                 memcpy(sub, clean + pos, (size_t)sl); sub[sl] = '\0';
                 int is_full = is_valid_syl(c->m, sub);
-                int at_boundary = (pos + sl == clen) || (clean[pos + sl] == '\'');
+                int at_boundary = (pos + sl == clen) || !is_clean_alpha(clean[pos + sl]);
                 int is_digraph_jp = (sl == 2) && (sub[1] == 'h') &&
                                     (sub[0] == 'z' || sub[0] == 'c' || sub[0] == 's');
                 int is_jianpin = ((sl == 1) && (sub[0] != 'i' && sub[0] != 'u' && sub[0] != 'v')) ||
@@ -5182,20 +5953,18 @@ IME_V4_API int ime_v4_decode_stream(
                 int npos = pos + sl;
                 int unsep_jp = (!is_full && !at_boundary) ? 1 : 0;
                 int tail_en_overlap = 0;
-                if (!is_full && sl == 1 && pos + sl == clen && pos >= 2 && clean[pos - 1] != '\'' && !st->prev_jianpin) {
-                    /* Trailing 1-letter initial attached directly after full syllables (e.g. "chuxianbug" -> bu+g):
-                     * treat as unseparated Jianpin, with stronger guard if an exact English word ends here ("bug"). */
+                if (!is_full && sl == 1 && at_boundary && pos >= 2 && is_clean_alpha(clean[pos - 1]) && !st->prev_jianpin) {
                     unsep_jp = 1;
-                    for (int el = 3; el <= 8 && el <= clen; el++) {
-                        if (clean[clen - el] == '\'') break;
+                    int seg_end = npos;
+                    for (int el = 3; el <= 8 && el <= seg_end; el++) {
+                        if (!is_clean_alpha(clean[seg_end - el])) break;
                         char ew[12];
-                        memcpy(ew, clean + clen - el, (size_t)el); ew[el] = '\0';
+                        memcpy(ew, clean + seg_end - el, (size_t)el); ew[el] = '\0';
                         if (is_priority_en_word(c->m, ew)) { tail_en_overlap = 1; break; }
                     }
                 }
                 int next_run = unsep_jp ? ((int)st->jp_run + 1) : 0;
-                /* Block absurd 5+ consecutive unseparated 1-char Jianpin chains (e.g. keysmash "asdfghjkl") */
-                if (unsep_jp && clen >= 6 && next_run >= 5) continue;
+                if (unsep_jp && alpha_len >= 6 && next_run >= 5) continue;
                 float jpen = 0.0f;
                 if (unsep_jp) {
                     if (tail_en_overlap) jpen = 2.25f;
@@ -5215,8 +5984,7 @@ IME_V4_API int ime_v4_decode_stream(
                     nb_item.n_typos = st->n_typos;
                     nb_item.is_lex = 0;
                     beam_record_span(&nb_item, st, pos, lps[ti], lps[ti], unsep_jp, unsep_jp ? sl : 0, 0);
-                    nb_item.seg_lo = st->seg_lo;
-                    nb_item.seg_hi = st->seg_hi;
+                    beam_copy_cuts(&nb_item, st);
                     beam_set_cut(&nb_item, npos);
                     nb_item.n_toks = st->n_toks + 1;
                     char cbuf[16];
@@ -5227,15 +5995,14 @@ IME_V4_API int ime_v4_decode_stream(
             }
 
             /* (A2) Fuzzy Pinyin + Intra-Syllable 1-Edit Typo arcs (ZERO forward passes — O(1) logit lookup!) */
-            if ((opts & (IME_V4_OPT_TYPO_CORRECTION | IME_V4_OPT_FUZZY_ALL)) && st->n_typos < 2) {
+            if (!is_single_exact_syl && (opts & (IME_V4_OPT_TYPO_CORRECTION | IME_V4_OPT_FUZZY_ALL)) && st->n_typos < 2) {
                 for (int sl = 2; sl <= 7 && pos + sl <= clen; sl++) {
                     int mc = sl_mcount[sl];
                     if (mc == 0) continue;
                     int sub_valid = sl_valid[sl];
-                    /* Keep valid-syllable typo search focused on clean paths so clean sentences stay fast! */
                     if (sub_valid && !(opts & IME_V4_OPT_FUZZY_ALL) && (st->n_typos > 0 || bi >= 2)) continue;
                     int npos = pos + sl;
-                    if (!sub_valid && npos < clen && clean[npos] != '\'' && !has_full_at[npos] && npos + 1 < clen) {
+                    if (!sub_valid && npos < clen && is_clean_alpha(clean[npos]) && !has_full_at[npos] && npos + 1 < clen) {
                         if (sl == 2 && has_full_at[pos]) continue;
                     }
 
@@ -5248,7 +6015,6 @@ IME_V4_API int ime_v4_decode_stream(
                         const char *syl = sl_matches[sl][mi].syl;
                         float emit = sl_matches[sl][mi].emit;
                         uint8_t is_fz = sl_matches[sl][mi].is_fuzzy;
-                        /* Block bogus Jianpin + Typo hallucinations (e.g. "shi" -> s+hi -> 所以, "fanrenlei" -> 反人类的) */
                         if (!is_fz && st->prev_jianpin) continue;
                         if (sub_valid && !is_fz && (st->n_typos > 0 || bi >= 2)) continue;
 
@@ -5283,8 +6049,7 @@ IME_V4_API int ime_v4_decode_stream(
                         nb_item.is_en = st->is_en;
                         nb_item.n_typos = best_fz[k] ? st->n_typos : (uint8_t)(st->n_typos + 1);
                         beam_record_span(&nb_item, st, pos, best_raw_lp[k], best_raw_lp[k], 0, 0, 0);
-                        nb_item.seg_lo = st->seg_lo;
-                        nb_item.seg_hi = st->seg_hi;
+                        beam_copy_cuts(&nb_item, st);
                         beam_set_cut(&nb_item, npos);
                         nb_item.n_toks = st->n_toks + 1;
                         char cbuf[16];
@@ -5296,13 +6061,13 @@ IME_V4_API int ime_v4_decode_stream(
             }
 
             /* (A3) Cross-Syllable Adjacent Transposition (shemne->shen+me, wmoen->wo+men, shurfua->shu+ru+fa!) */
-            if ((opts & IME_V4_OPT_TYPO_CORRECTION) && st->n_typos == 0 && !st->prev_jianpin && bi < 6) {
+            if (!is_single_exact_syl && (opts & IME_V4_OPT_TYPO_CORRECTION) && st->n_typos == 0 && !st->prev_jianpin && bi < 6) {
                 for (int s1 = 2; s1 <= 6 && pos + s1 + 1 <= clen; s1++) {
-                    if (clean[pos + s1 - 1] == '\'' || clean[pos + s1] == '\'') continue;
+                    if (!is_clean_alpha(clean[pos + s1 - 1]) || !is_clean_alpha(clean[pos + s1])) continue;
                     if (clean[pos + s1 - 1] == clean[pos + s1]) continue;
-                    int has_ap1 = 0;
-                    for (int k = 0; k < s1; k++) if (clean[pos + k] == '\'') { has_ap1 = 1; break; }
-                    if (has_ap1) break;
+                    int non_a1 = 0;
+                    for (int k = 0; k < s1; k++) if (!is_clean_alpha(clean[pos + k])) { non_a1 = 1; break; }
+                    if (non_a1) break;
 
                     char raw1[8], swp1[8];
                     memcpy(raw1, clean + pos, (size_t)s1); raw1[s1] = '\0';
@@ -5313,9 +6078,9 @@ IME_V4_API int ime_v4_decode_stream(
                     if (!is_valid_syl(c->m, swp1)) continue;
 
                     for (int s2 = 2; s2 <= 6 && pos + s1 + s2 <= clen; s2++) {
-                        int has_ap2 = 0;
-                        for (int k = 0; k < s2; k++) if (clean[pos + s1 + k] == '\'') { has_ap2 = 1; break; }
-                        if (has_ap2) break;
+                        int non_a2 = 0;
+                        for (int k = 0; k < s2; k++) if (!is_clean_alpha(clean[pos + s1 + k])) { non_a2 = 1; break; }
+                        if (non_a2) break;
                         char raw2[8], swp2[8];
                         memcpy(raw2, clean + pos + s1, (size_t)s2); raw2[s2] = '\0';
                         if (raw1_valid && is_valid_syl(c->m, raw2)) continue;
@@ -5343,8 +6108,7 @@ IME_V4_API int ime_v4_decode_stream(
                                 nb_item.is_en = st->is_en;
                                 nb_item.n_typos = (uint8_t)(st->n_typos + 1);
                                 beam_record_span(&nb_item, st, pos, lp1[i1], lp1[i1] + lp2[i2], 0, 0, 0);
-                                nb_item.seg_lo = st->seg_lo;
-                                nb_item.seg_hi = st->seg_hi;
+                                beam_copy_cuts(&nb_item, st);
                                 beam_set_cut(&nb_item, pos + s1);
                                 beam_set_cut(&nb_item, npos);
                                 nb_item.n_toks = st->n_toks + 2;
@@ -5360,9 +6124,9 @@ IME_V4_API int ime_v4_decode_stream(
             }
 
             /* (A4) Pure-Neural-Scored Jianpin Phrase Span Proposals (wx->微信, srf->输入法, zfb->支付宝, ...) */
-            if (c->m->jp_n > 0 && st->n_typos == 0 && (bi < 4 || st->is_lex) && !has_full2_at[pos]) {
+            if (!is_single_exact_syl && c->m->jp_n > 0 && st->n_typos == 0 && (bi < 4 || st->is_lex) && !has_full2_at[pos]) {
                 for (int pl = 2; pl <= 4 && pos + pl <= clen; pl++) {
-                    if (clean[pos + pl - 1] == '\'') break;
+                    if (!is_clean_alpha(clean[pos + pl - 1])) break;
                     char pref[8];
                     memcpy(pref, clean + pos, (size_t)pl); pref[pl] = '\0';
                     if (is_valid_syl(c->m, pref)) continue;
@@ -5407,8 +6171,7 @@ IME_V4_API int ime_v4_decode_stream(
                         nb_item.n_typos = st->n_typos;
                         nb_item.is_lex = 1;
                         beam_record_span(&nb_item, st, pos, f_lp, span_lp, 0, pl, 0);
-                        nb_item.seg_lo = st->seg_lo;
-                        nb_item.seg_hi = st->seg_hi;
+                        beam_copy_cuts(&nb_item, st);
                         for (int sk = 1; sk <= pl; sk++) beam_set_cut(&nb_item, pos + sk);
                         nb_item.n_toks = st->n_toks + npt;
                         snprintf(nb_item.text, sizeof(nb_item.text), "%s%s", st->text, c->m->jp_phrases[ji].text);
@@ -5429,9 +6192,9 @@ IME_V4_API int ime_v4_decode_stream(
                 }
             }
             int max_en = 0;
-            while (pos + max_en < clen && clean[pos + max_en] != '\'' && max_en < 20) max_en++;
+            while (pos + max_en < clen && is_clean_alpha(clean[pos + max_en]) && max_en < 20) max_en++;
             /* (B0) Single-letter English pronoun/article ("I" at start or after EN; " a" after EN) */
-            if (clen >= 3 && max_en >= 2 &&
+            if (!is_single_exact_syl && alpha_len >= 3 && max_en >= 2 &&
                 ((clean[pos] == 'i' && (pos == 0 || prev_ends_en)) ||
                  (clean[pos] == 'a' && prev_ends_en))) {
                 const char *disp1 = (clean[pos] == 'i') ? (prev_ends_en ? " I" : "I") : " a";
@@ -5460,8 +6223,7 @@ IME_V4_API int ime_v4_decode_stream(
                         nb_item.is_en = 1;
                         nb_item.n_typos = st->n_typos;
                         beam_record_span(&nb_item, st, pos, f_lp, span_lp, 0, 0, 1);
-                        nb_item.seg_lo = st->seg_lo;
-                        nb_item.seg_hi = st->seg_hi;
+                        beam_copy_cuts(&nb_item, st);
                         beam_set_cut(&nb_item, npos);
                         nb_item.n_toks = st->n_toks + net;
                         snprintf(nb_item.text, sizeof(nb_item.text), "%s%s", st->text, disp1);
@@ -5469,7 +6231,9 @@ IME_V4_API int ime_v4_decode_stream(
                     }
                 }
             }
-            for (int el = 2; el <= max_en; el++) {
+            int el_start = is_single_exact_syl ? max_en : 2;
+            for (int el = el_start; el <= max_en; el++) {
+                if (el < 2) continue;
                 char ekey[32];
                 memcpy(ekey, clean + pos, (size_t)el); ekey[el] = '\0';
                 int at_end = (pos + el == clen);
@@ -5484,7 +6248,7 @@ IME_V4_API int ime_v4_decode_stream(
                     if (strncmp(c->m->en_entries[ei].lower, ekey, (size_t)el) != 0) break;
                     int exact_w = (c->m->en_entries[ei].lower[el] == '\0');
                     if (exact_w) exact_found = 1;
-                    if (!exact_w && !(at_end && el >= 4)) continue;
+                    if (!exact_w && (is_single_exact_syl || !(at_end && el >= 4))) continue;
                     tried++;
                     const char *disp = c->m->en_entries[ei].display;
                     char disp_sp[40];
@@ -5526,8 +6290,7 @@ IME_V4_API int ime_v4_decode_stream(
                     nb_item.is_en = 1;
                     nb_item.n_typos = st->n_typos;
                     beam_record_span(&nb_item, st, pos, f_lp, span_lp, 0, 0, 1);
-                    nb_item.seg_lo = st->seg_lo;
-                    nb_item.seg_hi = st->seg_hi;
+                    beam_copy_cuts(&nb_item, st);
                     beam_set_cut(&nb_item, npos);
                     nb_item.n_toks = st->n_toks + net;
                     snprintf(nb_item.text, sizeof(nb_item.text), "%s%s", st->text, use_disp);
@@ -5573,8 +6336,7 @@ IME_V4_API int ime_v4_decode_stream(
                         nb_item.is_en = 1;
                         nb_item.n_typos = st->n_typos;
                         beam_record_span(&nb_item, st, pos, f_lp, span_lp, 0, 0, 1);
-                        nb_item.seg_lo = st->seg_lo;
-                        nb_item.seg_hi = st->seg_hi;
+                        beam_copy_cuts(&nb_item, st);
                         beam_set_cut(&nb_item, npos);
                         nb_item.n_toks = st->n_toks + net;
                         snprintf(nb_item.text, sizeof(nb_item.text), "%s%s", st->text, disp_sp);
@@ -5583,8 +6345,8 @@ IME_V4_API int ime_v4_decode_stream(
                     }
                 }
 
-                /* (B1c) Built-in high-frequency v-/u-/tech English words & acronyms (also boosts canonical casing) */
-                if (el >= 2 && el <= 7) {
+                /* (B1c) Built-in high-frequency tech/AI/office English words & acronyms (boosts canonical casing & multi-BPE cohesion) */
+                if (el >= 2 && el <= 12) {
                     static const struct { const char *low; const char *disp; float boost; } kEnTech[] = {
                         {"vip", "VIP", 1.8f}, {"vue", "Vue", 1.8f}, {"vscode", "VSCode", 2.2f},
                         {"vim", "Vim", 1.8f}, {"vite", "Vite", 1.8f}, {"video", "video", 1.8f},
@@ -5596,16 +6358,25 @@ IME_V4_API int ime_v4_decode_stream(
                         {"sql", "SQL", 1.5f}, {"www", "www", 2.0f}, {"http", "http", 1.8f},
                         {"https", "https", 1.8f}, {"ftp", "ftp", 1.6f},
                         {"tsf", "TSF", 2.2f}, {"dll", "DLL", 2.2f}, {"exe", "EXE", 1.9f},
-                        {"wasm", "WASM", 2.2f}, {"cbor", "CBOR", 2.2f}, {"pime", "PIME", 2.2f},
+                        {"wasm", "WASM", 2.2f}, {"cbor", "CBOR", 2.2f}, {"pime", "PIME", 2.3f},
                         {"ndk", "NDK", 1.9f}, {"apk", "APK", 1.9f}, {"simd", "SIMD", 2.0f},
                         {"json", "JSON", 1.8f}, {"yaml", "YAML", 1.8f}, {"cmake", "CMake", 2.0f},
                         {"ocr", "OCR", 1.8f}, {"tts", "TTS", 1.8f}, {"asr", "ASR", 1.8f},
-                        {"llm", "LLM", 1.9f}, {"bug", "bug", 1.5f}, {"git", "git", 1.4f}
+                        {"llm", "LLM", 1.9f}, {"bug", "bug", 1.5f}, {"git", "git", 1.4f},
+                        {"docker", "Docker", 2.1f}, {"qwen", "Qwen", 2.3f}, {"deepseek", "DeepSeek", 2.4f},
+                        {"pytorch", "PyTorch", 2.2f}, {"cuda", "CUDA", 2.1f}, {"github", "GitHub", 2.1f},
+                        {"claude", "Claude", 2.1f}, {"gemini", "Gemini", 2.1f}, {"openai", "OpenAI", 2.1f},
+                        {"kpi", "KPI", 2.1f}, {"okr", "OKR", 2.1f}, {"ppt", "PPT", 1.8f},
+                        {"pdf", "PDF", 1.8f}, {"excel", "Excel", 1.9f}, {"wifi", "WiFi", 2.1f},
+                        {"iphone", "iPhone", 2.1f}, {"ipad", "iPad", 2.0f}, {"macos", "macOS", 2.1f},
+                        {"linux", "Linux", 1.9f}, {"windows", "Windows", 1.9f}, {"android", "Android", 1.9f},
+                        {"latte", "latte", 2.1f}, {"cursor", "Cursor", 1.9f}, {"redis", "Redis", 2.0f},
+                        {"mysql", "MySQL", 2.0f}, {"nginx", "Nginx", 2.0f}, {"typescript", "TypeScript", 2.2f}
                     };
                     for (size_t ti_k = 0; ti_k < sizeof(kEnTech) / sizeof(kEnTech[0]); ti_k++) {
                         if (strcmp(kEnTech[ti_k].low, ekey) != 0) continue;
                         exact_found = 1;
-                        char disp_sp[24];
+                        char disp_sp[32];
                         const char *use_disp = kEnTech[ti_k].disp;
                         const char *tok_disp = use_disp;
                         if (prev_ends_en) {
@@ -5632,9 +6403,12 @@ IME_V4_API int ime_v4_decode_stream(
                         if (!eok) break;
                         const char *raw_d = kEnTech[ti_k].disp;
                         int is_all_caps = (raw_d[0] >= 'A' && raw_d[0] <= 'Z' && raw_d[1] >= 'A' && raw_d[1] <= 'Z');
+                        int is_camel = 0;
+                        for (int ci = 1; raw_d[ci]; ci++) if (raw_d[ci] >= 'A' && raw_d[ci] <= 'Z') { is_camel = 1; break; }
                         float min_caps_lp = -7.6f - 1.35f * (float)(el - 1);
-                        float eff_span_lp = (is_all_caps && el >= 3 && pos > 0 && span_lp < min_caps_lp) ? min_caps_lp : span_lp;
-                        float bpe_comp = (is_all_caps && net > 1) ? (0.85f * (float)(net - 1)) : 0.0f;
+                        float eff_span_lp = ((is_all_caps || is_camel) && el >= 3 && pos > 0 && span_lp < min_caps_lp) ? min_caps_lp : span_lp;
+                        float bpe_comp = ((is_all_caps || net >= 2) && el >= 4 && net > 1) ? (0.85f * (float)(net - 1)) :
+                                         ((is_all_caps && net > 1) ? (0.85f * (float)(net - 1)) : 0.0f);
                         float esc = st->score + eff_span_lp + kEnTech[ti_k].boost + bpe_comp;
                         int npos = pos + el;
                         beam_item_t nb_item = {0};
@@ -5646,8 +6420,7 @@ IME_V4_API int ime_v4_decode_stream(
                         nb_item.is_en = 1;
                         nb_item.n_typos = st->n_typos;
                         beam_record_span(&nb_item, st, pos, f_lp, span_lp, 0, 0, 1);
-                        nb_item.seg_lo = st->seg_lo;
-                        nb_item.seg_hi = st->seg_hi;
+                        beam_copy_cuts(&nb_item, st);
                         beam_set_cut(&nb_item, npos);
                         nb_item.n_toks = st->n_toks + net;
                         snprintf(nb_item.text, sizeof(nb_item.text), "%s%s", st->text, use_disp);
@@ -5657,8 +6430,8 @@ IME_V4_API int ime_v4_decode_stream(
                 }
 
                 /* (B2) English 1-edit typo (pyhton->Python, deubg->debug, reveiw->review, gihub->GitHub) */
-                if ((opts & IME_V4_OPT_EN_TYPO) && st->n_typos < 2 && !exact_found && el >= 4 && el <= 14 && bi < 2 &&
-                    !(el <= 6 && is_valid_syl(c->m, ekey))) {
+                if (!is_single_exact_syl && (opts & IME_V4_OPT_EN_TYPO) && st->n_typos < 2 && !exact_found &&
+                    el >= 4 && el <= 14 && bi < 2 && !(el <= 6 && is_valid_syl(c->m, ekey))) {
                     int etried = 0;
                     for (uint32_t ei = 0; ei < c->m->en_n && etried < 2; ei++) {
                         if (c->m->en_entries[ei].prior < 0.0f) continue;
@@ -5691,8 +6464,7 @@ IME_V4_API int ime_v4_decode_stream(
                         nb_item.is_en = 1;
                         nb_item.n_typos = (uint8_t)(st->n_typos + 1);
                         beam_record_span(&nb_item, st, pos, f_lp, span_lp, 0, 0, 1);
-                        nb_item.seg_lo = st->seg_lo;
-                        nb_item.seg_hi = st->seg_hi;
+                        beam_copy_cuts(&nb_item, st);
                         beam_set_cut(&nb_item, npos);
                         nb_item.n_toks = st->n_toks + net;
                         snprintf(nb_item.text, sizeof(nb_item.text), "%s%s", st->text, disp);
@@ -5701,19 +6473,20 @@ IME_V4_API int ime_v4_decode_stream(
                 }
             }
 
-            /* (C) Per-User Dynamic Dictionary & Real-Time Habit Span Arcs (O(log N) binary search!) */
+            /* (C) Per-User Dynamic Dictionary & Real-Time Habit Span Arcs (supports [a-z0-9] keys!) */
             if (ud && ud->n > 0) {
                 char ukey[48];
                 int uend[48];
                 int ulen = 0;
                 for (int k = pos; k < clen && ulen < 47; k++) {
                     if (clean[k] == '\'') continue;
+                    if (!is_clean_alnum(clean[k])) break;
                     ukey[ulen] = clean[k];
                     uend[ulen] = k + 1;
                     ulen++;
                 }
                 if (ulen >= 2) {
-                    char prev_buf[192];
+                    char prev_buf[256];
                     snprintf(prev_buf, sizeof(prev_buf), "%s%s", c->ctx_left_tail, st->text);
 
                     for (int ul = 2; ul <= ulen; ul++) {
@@ -5782,8 +6555,7 @@ IME_V4_API int ime_v4_decode_stream(
                             nb_item.n_typos = st->n_typos;
                             nb_item.is_lex = 1;
                             beam_record_span(&nb_item, st, pos, first_lp, lm_lp, 0, 0, 1);
-                            nb_item.seg_lo = st->seg_lo;
-                            nb_item.seg_hi = st->seg_hi;
+                            beam_copy_cuts(&nb_item, st);
                             if (ue->is_en) {
                                 beam_set_cut(&nb_item, npos);
                             } else {
@@ -5803,9 +6575,7 @@ IME_V4_API int ime_v4_decode_stream(
     int nf = bcounts[clen];
     if (nf > 1) qsort(fin, (size_t)nf, sizeof(beam_item_t), cmp_beam_desc);
 
-    /* Diversity promotion: if fin[0] is pure Chinese, surface the best clean mixed-EN interpretation
-     * (e.g. wlikeni -> 1. 我立刻你, 2. 我like你) at slot #2, strictly requiring a >=4-letter non-Pinyin
-     * English word within -6.5 nats so pure Chinese words never get polluted by 反GAN / Chang an / ping安! */
+    /* Diversity promotion: if fin[0] is pure Chinese, surface the best clean mixed-EN interpretation at slot #2 */
     if (nf >= 3 && !fin[0].is_en) {
         int en_idx = -1;
         for (int i = 1; i < nf; i++) {
@@ -5826,35 +6596,14 @@ IME_V4_API int ime_v4_decode_stream(
     int out_n = 0;
     int full_consumed = (int)raw_end_map[clen];
 
-    /* Check if input is an exact single Pinyin syllable (e.g. "shi", "yi", "zhi", "yun", "a") */
-    char clean_single[8] = {0};
-    int is_single_exact_syl = 0;
-    {
-        int slen = clen;
-        while (slen > 0 && clean[slen - 1] == '\'') slen--;
-        if (slen >= 1 && slen <= 6) {
-            int inner_ap = 0;
-            for (int i = 0; i < slen; i++) if (clean[i] == '\'') { inner_ap = 1; break; }
-            if (!inner_ap) {
-                memcpy(clean_single, clean, (size_t)slen);
-                clean_single[slen] = '\0';
-                is_single_exact_syl = is_valid_syl(c->m, clean_single);
-            }
-        }
-    }
-
     if (is_single_exact_syl) {
-        /* 1. Full Homophone Single-Syllable Recall:
-         *    Score ALL matching PYAX characters + PDI1 single-syllable characters (including OOV rare chars!)
-         *    by neural context logp + calibrated lexicon unigram prior, plus clean exact English matches. */
+        /* 1. Full Homophone Single-Syllable Recall (0 extra forward passes!) */
         typedef struct { char text[32]; float sc; int is_en; int is_lex; } sc_cand_t;
         sc_cand_t sc_pool[224];
         int n_sc = 0;
 
-        /* Include clean non-typo items from `fin` first (e.g. user_dict word or exact English like "ui"->"UI", "min"->"min") */
         for (int i = 0; i < nf && n_sc < 32; i++) {
             if (fin[i].n_typos > 0) continue;
-            /* Skip multi-char Jianpin splits on exact single syllable unless user_dict/lexicon or English */
             if (!fin[i].is_en && !fin[i].is_lex && fin[i].n_toks > 1) continue;
             snprintf(sc_pool[n_sc].text, sizeof(sc_pool[n_sc].text), "%s", fin[i].text);
             sc_pool[n_sc].sc = fin[i].score;
@@ -5900,8 +6649,6 @@ IME_V4_API int ime_v4_decode_stream(
             }
         }
 
-        /* Append OOV rare/variant CJK characters present in PDI1 strictly BELOW all common PYAX characters
-         * so ancient variants (e.g. 惪/悳/淂 on "de") stay reachable on later pages without crowding Page 1! */
         float oov_cap = (min_py_sc - 1.5f < -16.0f) ? (min_py_sc - 1.5f) : -16.0f;
         for (int pi = 0; pi < n_pd && n_sc < 220; pi++) {
             int dup = 0;
@@ -5916,14 +6663,12 @@ IME_V4_API int ime_v4_decode_stream(
             n_sc++;
         }
 
-        /* Sort descending by fused score */
         for (int i = 1; i < n_sc; i++) {
             sc_cand_t cur = sc_pool[i];
             int j = i;
             while (j > 0 && sc_pool[j - 1].sc < cur.sc) { sc_pool[j] = sc_pool[j - 1]; j--; }
             sc_pool[j] = cur;
         }
-        /* Surface a high-frequency 2-syllable split word (e.g. "xian" -> "西安") at slot #3 on Page 1 */
         if (n_sc >= 4) {
             int multi_idx = -1;
             for (int i = 3; i < n_sc; i++) {
@@ -5945,24 +6690,18 @@ IME_V4_API int ime_v4_decode_stream(
         }
         snprintf(c->last_preedit, sizeof(c->last_preedit), "%s", raw_keys);
     } else {
-        /* 2. Multi-Syllable / Prefix / Sentence Mode:
-         *    - Separate clean full-span candidates from typo full-span candidates (only allow a typo
-         *      full candidate to win #1 when no clean full candidate exists or typo beats clean by +1.35f).
-         *    - Interleave hierarchical prefix words & first-syllable single chars (`consumed_bytes < full_consumed`)
-         *      so the user can partial-select word-by-word in long sentences without retyping! */
+        /* 2. Multi-Syllable / Prefix / Inline-Punct+Digit / Sentence Mode */
         int first_syl_end = 0;
         int min_units = count_min_pinyin_units(c->m, clean, clen, &first_syl_end);
 
-        /* Filter out gibberish keysmash full-span hallucinations (e.g. "asdfghjkl" -> "按时到法国回家看了",
-         * "jkjkjk" -> "健康健康健康", "qwert" -> "请问儿童", "rtyuiop" -> "如图一UI欧普") before candidate assembly! */
         const int has_vow = has_pinyin_vowel(clean, clen);
         int full2_bytes = 0;
         {
-            uint8_t cov2[96] = {0};
+            uint8_t cov2[160] = {0};
             for (int p = 0; p < clen; p++) {
-                if (clean[p] == '\'') continue;
+                if (!is_clean_alpha(clean[p])) continue;
                 for (int sl = 2; sl <= 6 && p + sl <= clen; sl++) {
-                    if (clean[p + sl - 1] == '\'') break;
+                    if (!is_clean_alpha(clean[p + sl - 1])) break;
                     char tmp[8];
                     memcpy(tmp, clean + p, (size_t)sl); tmp[sl] = '\0';
                     if (is_valid_syl(c->m, tmp)) {
@@ -5972,7 +6711,7 @@ IME_V4_API int ime_v4_decode_stream(
             }
             for (int p = 0; p < clen; p++) if (cov2[p]) full2_bytes++;
         }
-        const int is_rep2_cons = (!has_vow && clen >= 6 &&
+        const int is_rep2_cons = (!has_literal && !has_vow && alpha_len >= 6 &&
                                   clean[0] == clean[2] && clean[1] == clean[3] &&
                                   clean[0] == clean[4] && clean[1] == clean[5]);
         int has_clean_full = 0;
@@ -5980,10 +6719,10 @@ IME_V4_API int ime_v4_decode_stream(
         int top_clean_is_en = 0;
         float best_clean_full = -1e30f;
         float best_strict_clean = -1e30f;
-        uint8_t fin_gibberish[28];
+        uint8_t fin_gibberish[32];
         memset(fin_gibberish, 0, sizeof(fin_gibberish));
         for (int i = 0; i < nf; i++) {
-            if (clen >= 4 && !is_all_ascii_word_text(fin[i].text) &&
+            if (alpha_len >= 4 && !is_all_ascii_word_text(fin[i].text) &&
                 !(fin[i].is_en && fin[i].init_bytes <= 1 && has_real_non_pinyin_en_word(c->m, fin[i].text))) {
                 int ptoks = fin[i].n_toks > 1 ? (fin[i].n_toks - 1) : 1;
                 float pavg = (fin[i].n_toks > 1) ? ((fin[i].lm_sum - fin[i].first_lp) / (float)ptoks) : fin[i].lm_sum;
@@ -5991,9 +6730,9 @@ IME_V4_API int ime_v4_decode_stream(
                     (fin[i].max_jp_run >= 4 && pavg < -4.2f) ||
                     (fin[i].n_typos >= 2 && fin[i].init_bytes >= 2) ||
                     (fin[i].n_typos >= 1 && fin[i].init_bytes >= 3 && pavg < -4.5f) ||
-                    (full2_bytes == 0 && clen >= 6 && fin[i].span_cnt >= 2 &&
-                     (is_rep2_cons || has_vow || pavg < -3.5f || (clen >= 8 && fin[i].span_cnt >= 3))) ||
-                    (clen >= 5 && fin[i].span_cnt >= 2 && (int)fin[i].init_bytes * 2 >= clen && pavg < -4.95f)) {
+                    (!has_literal && full2_bytes == 0 && alpha_len >= 6 && fin[i].span_cnt >= 2 &&
+                     (is_rep2_cons || has_vow || pavg < -3.5f || (alpha_len >= 8 && fin[i].span_cnt >= 3))) ||
+                    (alpha_len >= 5 && fin[i].span_cnt >= 2 && (int)fin[i].init_bytes * 2 >= alpha_len && pavg < -4.95f)) {
                     fin_gibberish[i] = 1;
                     continue;
                 }
@@ -6011,10 +6750,9 @@ IME_V4_API int ime_v4_decode_stream(
             }
         }
 
-        /* Build ordered full-span index list: qualifying rescue typos + clean fulls first, noisy typos last */
-        int full_order[28];
+        int full_order[32];
         int n_primary_full = 0, n_tail_typo = 0;
-        int tail_typos[28];
+        int tail_typos[32];
         for (int i = 0; i < nf; i++) {
             if (fin_gibberish[i]) continue;
             float ref_clean = has_strict_clean ? best_strict_clean : best_clean_full;
@@ -6026,8 +6764,6 @@ IME_V4_API int ime_v4_decode_stream(
             }
         }
 
-        /* Resolve #1 segmentation beam first so prefix partial-selection candidates strictly align
-         * to legal syllable cuts (eliminating mid-syllable chops like 命题啊/逆择/好细啊/微摄/你别哭)! */
         beam_item_t fb_cuts = {0};
         const beam_item_t *seg_b = NULL;
         if (n_primary_full > 0) {
@@ -6052,7 +6788,6 @@ IME_V4_API int ime_v4_decode_stream(
                 const v4_lex_arc_t *la = &pos0_lex_arcs[li];
                 if (!la->is_exact || la->is_init || la->end_pos >= clen) continue;
                 if (seg_b && !beam_has_cut(seg_b, la->end_pos)) continue;
-                /* Strictly verify ALL internal syllable boundaries of `la` match `seg_b` (blocks "替吉奥" on "ti'jiao")! */
                 if (seg_b && la->n_syls >= 1 && la->n_syls <= 12) {
                     int cuts_match = 1;
                     for (int sk = 0; sk < (int)la->n_syls; sk++) {
@@ -6075,7 +6810,6 @@ IME_V4_API int ime_v4_decode_stream(
                 snprintf(pref_words[n_pref_words].text, sizeof(pref_words[n_pref_words].text), "%s", la->text);
                 n_pref_words++;
             }
-            /* Sort prefix words: longer prefix words first (e.g. 人工智能 -> 人工), then higher score */
             for (int i = 1; i < n_pref_words; i++) {
                 pref_cand_t cur = pref_words[i];
                 int j = i;
@@ -6088,10 +6822,9 @@ IME_V4_API int ime_v4_decode_stream(
             }
         }
 
-        /* Collect first-syllable single-char partial-selection candidates (`consumed < full_consumed`) */
         pref_cand_t pref_chars[16];
         int n_pref_chars = 0;
-        if (!top_pure_en && first_syl_end > 0 && first_syl_end < clen && clean[0] != '\'') {
+        if (!top_pure_en && first_syl_end > 0 && first_syl_end < clen && is_clean_alpha(clean[0])) {
             int cbytes1 = (int)raw_end_map[first_syl_end];
             if (cbytes1 > 0 && cbytes1 < full_consumed && first_syl_end <= 6) {
                 char syl1[8];
@@ -6113,13 +6846,12 @@ IME_V4_API int ime_v4_decode_stream(
             }
         }
 
-        /* Step A: Lead full-span candidates — WITH Whole-Sentence Coherence Gate!
-         * If a 4+ syllable multi-span stitched candidate is semantically/grammatically incoherent
-         * (severe mid-sentence transition break or low conditional fluency), demote it below prefix words
-         * so the user gets clean phrase-by-phrase selection instead of an awkward forced sentence! */
-        const int is_pure_jp_query = (!has_vow && clen >= 2 && clen <= 5);
-        int lead_full_cap = is_pure_jp_query ? 14 : ((min_units >= 3) ? 2 : 4);
-        if (n_primary_full > 0 && min_units >= 4 && n_pref_words > 0 && !is_pure_jp_query) {
+        /* Step A: Lead full-span candidates — Whole-Sentence Coherence Gate + Page-1 Multi-Sentence Diversity!
+         * Surface up to 3 genuinely distinct whole-sentence interpretations on Page 1 (preferring distinct stems
+         * over last-char-only homophone spam), leaving slots #4-#5 for hierarchical prefix word/char selection! */
+        const int is_pure_jp_query = (!has_literal && !has_vow && alpha_len >= 2 && alpha_len <= 5);
+        int lead_full_cap = is_pure_jp_query ? 14 : ((min_units >= 3) ? 3 : 4);
+        if (n_primary_full > 0 && min_units >= 4 && n_pref_words > 0 && !is_pure_jp_query && !has_literal) {
             const beam_item_t *top_b = &fin[full_order[0]];
             if (!top_b->is_en && top_b->span_cnt >= 2 && top_b->n_toks >= 4) {
                 int ptoks = top_b->n_toks - 1;
@@ -6129,22 +6861,54 @@ IME_V4_API int ime_v4_decode_stream(
                 }
             }
         }
-        int pf_idx = 0;
-        for (; pf_idx < n_primary_full && out_n < lead_full_cap && out_n < top_k; pf_idx++) {
-            const beam_item_t *b = &fin[full_order[pf_idx]];
-            /* When #1 is a clean pure English word (vscode/hello/notion/steam/github), skip mixed-CJK junk */
-            if (top_pure_en && pf_idx > 0 && !is_all_ascii_word_text(b->text) &&
-                (b->n_typos > 0 || b->score < fin[full_order[0]].score - 6.5f)) {
-                continue;
+        uint8_t pf_emitted[32] = {0};
+        if (lead_full_cap > 0 && n_primary_full > 0) {
+            /* Pass 1: emit #1 + distinct-stem coherent sentence alternatives within -4.2f */
+            for (int pi = 0; pi < n_primary_full && out_n < lead_full_cap && out_n < top_k; pi++) {
+                const beam_item_t *b = &fin[full_order[pi]];
+                if (top_pure_en && pi > 0 && !is_all_ascii_word_text(b->text) &&
+                    (b->n_typos > 0 || b->score < fin[full_order[0]].score - 6.5f)) {
+                    continue;
+                }
+                if (min_units >= 3 && out_n >= 1 && !is_pure_jp_query) {
+                    float max_gap = b->is_en ? 6.5f : 4.2f;
+                    if (b->score < fin[full_order[0]].score - max_gap) break;
+                    if (!b->is_en && b->n_toks >= 2) {
+                        int ptoks = b->n_toks - 1;
+                        float pavg = (b->lm_sum - b->first_lp) / (float)ptoks;
+                        if (!has_literal && pavg < -6.4f) continue;
+                        size_t bs = utf8_trim_last_char_len(b->text);
+                        int dup_stem = 0;
+                        for (int e = 0; e < out_n; e++) {
+                            if (utf8_trim_last_char_len(out_cands[e].text) == bs &&
+                                memcmp(out_cands[e].text, b->text, bs) == 0) {
+                                dup_stem = 1;
+                                break;
+                            }
+                        }
+                        if (dup_stem) continue;
+                    }
+                }
+                if (append_unique_cand(out_cands, &out_n, top_k, b->text, b->score,
+                                       b->is_en, b->n_toks, (b->n_typos > 0) ? 1 : 0,
+                                       full_consumed, b->is_lex)) {
+                    pf_emitted[pi] = 1;
+                }
             }
-            /* On 3+ syllable sentences, skip weak #2 character-spam full variant so prefix words sit on Page 1 */
-            if (min_units >= 3 && out_n == 1 && !b->is_en &&
-                b->score < fin[full_order[0]].score - 2.6f) {
-                break;
+            /* Pass 2: if only 1 full sentence emitted and #2 is a very close (< 2.0f) variant, allow 1 slot */
+            if (out_n == 1 && lead_full_cap >= 2 && n_primary_full >= 2) {
+                for (int pi = 1; pi < n_primary_full && out_n < 2 && out_n < top_k; pi++) {
+                    if (pf_emitted[pi]) continue;
+                    const beam_item_t *b = &fin[full_order[pi]];
+                    if (top_pure_en && !is_all_ascii_word_text(b->text)) continue;
+                    if (b->score < fin[full_order[0]].score - 2.0f) break;
+                    if (append_unique_cand(out_cands, &out_n, top_k, b->text, b->score,
+                                           b->is_en, b->n_toks, (b->n_typos > 0) ? 1 : 0,
+                                           full_consumed, b->is_lex)) {
+                        pf_emitted[pi] = 1;
+                    }
+                }
             }
-            append_unique_cand(out_cands, &out_n, top_k, b->text, b->score,
-                               b->is_en, b->n_toks, (b->n_typos > 0) ? 1 : 0,
-                               full_consumed, b->is_lex);
         }
 
         /* Step B: Top prefix lexicon words + top first-syllable single char right on Page 1/2! */
@@ -6173,14 +6937,14 @@ IME_V4_API int ime_v4_decode_stream(
             }
         }
 
-        /* Step C: Remaining clean full-span candidates — on 4+ syl sentences, defer 3rd+ trailing-single-char
-         * spam variants (e.g. 走走罢/爸/把/巴) so genuinely distinct sentences (久等了/找齐) surface first! */
-        int deferred_pf[28];
+        /* Step C: Remaining clean full-span candidates (stem-diversity ordered) */
+        int deferred_pf[32];
         int n_deferred_pf = 0;
         const char *lead_txt = (n_primary_full > 0) ? fin[full_order[0]].text : "";
         size_t lead_stem = (min_units >= 4) ? utf8_trim_last_char_len(lead_txt) : 0;
         int same_stem_emitted = (lead_stem > 0) ? 1 : 0;
-        for (; pf_idx < n_primary_full && out_n < top_k; pf_idx++) {
+        for (int pf_idx = 0; pf_idx < n_primary_full && out_n < top_k; pf_idx++) {
+            if (pf_emitted[pf_idx]) continue;
             const beam_item_t *b = &fin[full_order[pf_idx]];
             if (top_pure_en && !is_all_ascii_word_text(b->text) &&
                 (b->n_typos > 0 || b->score < fin[full_order[0]].score - 6.5f)) {
@@ -6188,7 +6952,7 @@ IME_V4_API int ime_v4_decode_stream(
             }
             if (lead_stem > 0 && !b->is_en && utf8_trim_last_char_len(b->text) == lead_stem &&
                 memcmp(b->text, lead_txt, lead_stem) == 0) {
-                if (same_stem_emitted >= 2 && n_deferred_pf < 28) {
+                if (same_stem_emitted >= 2 && n_deferred_pf < 32) {
                     deferred_pf[n_deferred_pf++] = full_order[pf_idx];
                     continue;
                 }
@@ -6223,7 +6987,7 @@ IME_V4_API int ime_v4_decode_stream(
                                0, 1, 0, pref_chars[pc_idx].consumed, 0);
         }
 
-        /* Step E: Tail typo suggestions (at most 4; suppress bogus CJK tail typos on pure English words!) */
+        /* Step E: Tail typo suggestions */
         for (int i = 0; i < n_tail_typo && i < 4 && out_n < top_k; i++) {
             const beam_item_t *b = &fin[tail_typos[i]];
             if (top_pure_en && !is_all_ascii_word_text(b->text)) continue;
@@ -6234,7 +6998,8 @@ IME_V4_API int ime_v4_decode_stream(
                                b->is_en, b->n_toks, 1, full_consumed, b->is_lex);
         }
 
-        /* Build decoder-aligned "'" segmented preedit matching the #1 candidate's exact syllable/word spans! */
+        /* Build decoder-aligned "'" segmented preedit (only inserting "'" between ASCII letters,
+         * never around inline digits or inline smart punctuation!) */
         {
             int out_p = 0;
             int prev_raw = 0;
@@ -6243,7 +7008,8 @@ IME_V4_API int ime_v4_decode_stream(
                 while (prev_raw < r_end && out_p < (int)sizeof(c->last_preedit) - 2) {
                     c->last_preedit[out_p++] = raw_keys[prev_raw++];
                 }
-                if (cp < clen && beam_has_cut(seg_b, cp)) {
+                if (cp < clen && beam_has_cut(seg_b, cp) &&
+                    is_clean_alpha(clean[cp - 1]) && is_clean_alpha(clean[cp])) {
                     int prev_is_ap = (out_p > 0 && c->last_preedit[out_p - 1] == '\'');
                     int next_is_ap = (prev_raw < raw_total_len && raw_keys[prev_raw] == '\'');
                     if (!prev_is_ap && !next_is_ap && out_p < (int)sizeof(c->last_preedit) - 2) {
