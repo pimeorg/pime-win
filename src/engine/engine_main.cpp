@@ -461,7 +461,10 @@ std::vector<UiCommand> ApplyCommands(SessionId session, const std::vector<UiComm
                 ui.clipboard_tab_counts[i] = parsed_tab_counts[i];
             }
         }
-        if (composition_changed) ui.composition = std::move(composition);
+        if (composition_changed) {
+            if (composition != ui.composition) ui.page = 0;
+            ui.composition = std::move(composition);
+        }
         if (strip_set) {
             ui.url_mode = !strip_text.empty();
             ui.url_text = ToWide(strip_text);
@@ -645,6 +648,29 @@ void Render(SessionId session, bool badge) {
 std::vector<UiCommand> ChangeMode(SessionId session, bool chinese,
                                   const RECT* badge_caret) {
     std::vector<UiCommand> commands;
+    bool need_shift_flush = false;
+    {
+        std::lock_guard<std::mutex> lock(g_state_mutex);
+        const auto it = g_ui.find(session);
+        if (it == g_ui.end() || it->second.chinese == chinese) {
+            return commands;
+        }
+        if (!chinese && !it->second.url_mode && !it->second.composition.empty()) {
+            need_shift_flush = true;
+        }
+    }
+    std::string shift_committed;
+    if (need_shift_flush) {
+        KeyEvent shift_ev;
+        shift_ev.keycode = VK_SHIFT;
+        shift_ev.action = PIME_KEY_DOWN;
+        const KeyResult flushed = CoreEngine::Instance().Key(session, shift_ev);
+        for (const UiCommand& cmd : flushed.commands) {
+            if (cmd.kind == UiKind::Commit && !cmd.text.empty()) {
+                shift_committed += cmd.text;
+            }
+        }
+    }
     {
         std::lock_guard<std::mutex> lock(g_state_mutex);
         const auto it = g_ui.find(session);
@@ -665,7 +691,9 @@ std::vector<UiCommand> ChangeMode(SessionId session, bool chinese,
             } else if (!ui.composition.empty()) {
                 UiCommand command;
                 command.kind = UiKind::Commit;
-                command.text = StripPreeditSpaces(ui.composition);
+                command.text = !shift_committed.empty()
+                                   ? shift_committed
+                                   : StripPreeditSpaces(ui.composition);
                 commands.push_back(std::move(command));
             }
             ui.composition.clear();
@@ -722,9 +750,16 @@ struct EngineUi final : CandidateWindow::Delegate {
         const SessionId session = g_shown;
         {
             std::lock_guard<std::mutex> lock(g_state_mutex);
-            SessionUi& ui = g_ui[session];
-            ui.page = PageAfter(ui.page, direction < 0 ? VK_PRIOR : VK_NEXT,
-                                true, false);
+            const auto it = g_ui.find(session);
+            if (it == g_ui.end()) return;
+            SessionUi& ui = it->second;
+            if (direction < 0) {
+                if (ui.page == 0) return;
+                --ui.page;
+            } else {
+                if (!ui.has_next && ui.all_items.size() < 64) return;
+                ++ui.page;
+            }
         }
         KeyEvent event;
         event.keycode = direction < 0 ? VK_PRIOR : VK_NEXT;
@@ -1282,10 +1317,12 @@ void HandleMessage(Client* client, const Message& request) {
             bool handled_locally = false;
             bool pick = false;
             uint32_t pick_index = 0;
-            int page_step = 0;       // left/right rolled over a page edge
+            int page_step = 0;       // page turn or edge rollover
             bool page_last = false;  // rolling back selects the previous tail
             bool roll_edge = false;  // rolling forward from the last slot
             uint32_t old_start = 0;
+            uint32_t prev_selected = 0;
+            int32_t selected_for_chain = -1;
             bool toggle_mode = false;
             bool toggle_target = false;
             bool literal = false;
@@ -1306,6 +1343,11 @@ void HandleMessage(Client* client, const Message& request) {
                     const bool list_up = composing && ui.candidates_up &&
                                          !ui.items.empty() && !v_mode;
                     old_start = ui.page_start;
+                    prev_selected = ui.selected;
+                    if (list_up) {
+                        selected_for_chain = static_cast<int32_t>(
+                            ui.page_start + ui.selected);
+                    }
                     int digit = 0;
                     if ((event.modifiers & 1) == 0 &&
                         event.text.size() == 1 && event.text[0] >= '1' &&
@@ -1315,6 +1357,9 @@ void HandleMessage(Client* client, const Message& request) {
                                event.keycode <= VK_NUMPAD9) {
                         digit = static_cast<int>(event.keycode - VK_NUMPAD1) + 1;
                     }
+                    const bool is_zero =
+                        ((event.modifiers & 1) == 0 && event.text == "0") ||
+                        event.keycode == VK_NUMPAD0;
 
                     // Shift tap: the shell reports only the mechanical fact
                     // that another key was pressed while Shift was held; the
@@ -1352,6 +1397,7 @@ void HandleMessage(Client* client, const Message& request) {
 
                     if (!handled_locally) {
                         const bool ctrl = (event.modifiers & 2) != 0;
+                        const bool shifted = (event.modifiers & 1) != 0;
                         const bool candidate_priority =
                             g_settings.arrow_mode == 0;
                         const uint32_t step_prev =
@@ -1364,6 +1410,24 @@ void HandleMessage(Client* client, const Message& request) {
                             ui.vertical ? VK_LEFT : VK_UP;
                         const uint32_t page_next =
                             ui.vertical ? VK_RIGHT : VK_DOWN;
+                        const bool is_minus_page =
+                            minus_equal && !shifted && !v_lead &&
+                            (event.keycode == VK_OEM_MINUS ||
+                             event.keycode == VK_SUBTRACT ||
+                             event.text == "-");
+                        const bool is_equal_page =
+                            minus_equal && !shifted && !v_lead &&
+                            (event.keycode == VK_OEM_PLUS ||
+                             event.keycode == VK_ADD ||
+                             event.text == "=");
+                        const bool is_page_prev =
+                            (!shifted && event.keycode == VK_PRIOR) ||
+                            (candidate_priority && event.keycode == page_prev) ||
+                            is_minus_page;
+                        const bool is_page_next =
+                            (!shifted && event.keycode == VK_NEXT) ||
+                            (candidate_priority && event.keycode == page_next) ||
+                            is_equal_page;
 
                         if (composing && ctrl &&
                             (event.keycode == VK_LEFT ||
@@ -1371,6 +1435,7 @@ void HandleMessage(Client* client, const Message& request) {
                             // Ctrl+Left/Right edit the pinyin caret inside the
                             // parse plugin in both arrow modes.
                             event.modifiers &= ~2u;
+                            ui.page = 0;
                         } else if (list_up && !ctrl &&
                                    (event.keycode == step_prev ||
                                     event.keycode == step_next)) {
@@ -1381,25 +1446,37 @@ void HandleMessage(Client* client, const Message& request) {
                             } else if (!forward && ui.selected > 0) {
                                 --ui.selected;
                                 handled_locally = true;
-                            } else if (forward || ui.page > 0) {
-                                page_step = forward ? 1 : -1;
-                                ui.page = static_cast<uint32_t>(
-                                    static_cast<int>(ui.page) + page_step);
-                                page_last = !forward;
-                                roll_edge = forward;
+                            } else if (!forward) {
+                                if (ui.page > 0) {
+                                    page_step = -1;
+                                    --ui.page;
+                                    page_last = true;
+                                } else {
+                                    handled_locally = true;  // first slot, first page
+                                }
+                            } else if (!ui.has_next &&
+                                       ui.all_items.size() < 64) {
+                                handled_locally = true;  // last slot, last page
                             } else {
-                                handled_locally = true;  // first slot, first page
+                                page_step = 1;
+                                ++ui.page;
+                                roll_edge = true;
                             }
-                        } else if (list_up && !ctrl && candidate_priority &&
-                                   (event.keycode == page_prev ||
-                                    event.keycode == page_next)) {
-                            const bool forward = event.keycode == page_next;
-                            if (!forward && ui.page == 0) {
-                                handled_locally = true;  // already on first page
+                        } else if (list_up && !ctrl &&
+                                   (is_page_prev || is_page_next)) {
+                            if (is_page_prev) {
+                                if (ui.page == 0) {
+                                    handled_locally = true;  // already on first page
+                                } else {
+                                    page_step = -1;
+                                    --ui.page;
+                                }
+                            } else if (!ui.has_next &&
+                                       ui.all_items.size() < 64) {
+                                handled_locally = true;  // already on last page
                             } else {
-                                page_step = forward ? 1 : -1;
-                                ui.page = static_cast<uint32_t>(
-                                    static_cast<int>(ui.page) + page_step);
+                                page_step = 1;
+                                ++ui.page;
                             }
                         } else if (event.keycode == VK_RETURN && list_up &&
                                    enter_action == 1) {
@@ -1409,15 +1486,19 @@ void HandleMessage(Client* client, const Message& request) {
                                    space_selects) {
                             pick = true;
                             pick_index = ui.page_start + ui.selected;
-                        } else if (list_up && !v_lead && digit > 0 &&
+                        } else if (composing && !v_mode && !v_lead &&
+                                   !ui.url_mode && digit > 0 &&
                                    number_selects) {
                             const uint32_t slot = static_cast<uint32_t>(digit) - 1;
-                            if (slot < ui.items.size()) {
+                            if (list_up && slot < ui.items.size()) {
                                 pick = true;
                                 pick_index = ui.page_start + slot;
                             } else {
                                 handled_locally = true;  // no such slot on this page
                             }
+                        } else if (composing && !v_mode && !v_lead &&
+                                   !ui.url_mode && is_zero && number_selects) {
+                            handled_locally = true;  // swallow stray '0' while composing
                         } else if (v_mode && ui.candidates_up &&
                                    !ui.items.empty() && event.text.size() == 1 &&
                                    event.text[0] >= 'a' && event.text[0] <= 'i') {
@@ -1431,10 +1512,12 @@ void HandleMessage(Client* client, const Message& request) {
                             } else {
                                 handled_locally = true;  // no such slot
                             }
-                        } else if (!v_mode && !v_lead) {
-                            ui.page = PageAfter(ui.page, event.keycode,
-                                                minus_equal,
-                                                (event.modifiers & 1) != 0);
+                        } else if (composing && !v_mode && !v_lead && !ctrl &&
+                                   (event.keycode == VK_LEFT ||
+                                    event.keycode == VK_RIGHT ||
+                                    event.keycode == VK_HOME ||
+                                    event.keycode == VK_END)) {
+                            ui.page = 0;
                         }
                     }
                     // Keys go to the chain as-is; plugins decide what they
@@ -1468,7 +1551,8 @@ void HandleMessage(Client* client, const Message& request) {
                     ? CoreEngine::Instance().Key(request.session, page_event)
                 : pick ? CoreEngine::Instance().Select(request.session, pick_index)
                        : CoreEngine::Instance().Key(
-                             request.session, event, before, after, literal);
+                             request.session, event, before, after, literal,
+                             selected_for_chain);
             const std::vector<UiCommand> host = ApplyCommands(request.session, result.commands);
             if (page_step != 0) {
                 std::lock_guard<std::mutex> lock(g_state_mutex);
@@ -1477,9 +1561,15 @@ void HandleMessage(Client* client, const Message& request) {
                     !it->second.items.empty()) {
                     SessionUi& ui = it->second;
                     // Rolling back lands on the previous page's tail. If a
-                    // forward roll found no next page, stay on the last slot.
+                    // forward roll found no next page, stay on the last slot;
+                    // if an explicit page-down hit the tail, preserve highlight.
                     if (page_last || (roll_edge && ui.page_start == old_start)) {
                         ui.selected = static_cast<uint32_t>(ui.items.size() - 1);
+                    } else if (page_step > 0 && !roll_edge &&
+                               ui.page_start == old_start) {
+                        ui.selected = std::min<uint32_t>(
+                            prev_selected,
+                            static_cast<uint32_t>(ui.items.size() - 1));
                     }
                 }
             }

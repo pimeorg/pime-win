@@ -917,7 +917,7 @@ KeyResult CoreEngine::Key(SessionId id, const KeyEvent& event) {
 
 KeyResult CoreEngine::Key(SessionId id, const KeyEvent& event,
                           const std::string& before, const std::string& after,
-                          bool literal) {
+                          bool literal, int32_t selected_index) {
     KeyResult result;
     if (!impl_ || !impl_->ready) return result;
     impl_->Run([&] {
@@ -963,7 +963,11 @@ KeyResult CoreEngine::Key(SessionId id, const KeyEvent& event,
         key.text = event.text.empty() ? nullptr : event.text.data();
         key.text_len = static_cast<uint32_t>(event.text.size());
         key.time_ms = GetTickCount64();
-        if (literal) key.flags = PIME_KEY_LITERAL;
+        if (literal) key.flags |= PIME_KEY_LITERAL;
+        if (selected_index >= 0) {
+            key.flags |= PIME_KEY_SELECTED_FLAGS(
+                static_cast<uint32_t>(selected_index));
+        }
 
         impl_->capture.clear();
         impl_->capturing = true;

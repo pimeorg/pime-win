@@ -204,6 +204,19 @@ std::string FindComposition(const KeyResult& r) {
     return comp;
 }
 
+std::string FindStrip(const KeyResult& r, bool* has_strip = nullptr) {
+    std::string strip;
+    bool found = false;
+    for (const auto& cmd : r.commands) {
+        if (cmd.kind == UiKind::Strip) {
+            strip = cmd.text;
+            found = true;
+        }
+    }
+    if (has_strip) *has_strip = found;
+    return strip;
+}
+
 std::vector<UiCandidate> FindCandidates(const KeyResult& r) {
     for (auto it = r.commands.rbegin(); it != r.commands.rend(); ++it) {
         if (it->kind == UiKind::Candidates) return it->candidates;
@@ -1298,6 +1311,273 @@ void TestCoreEngineEndToEnd() {
             PressVKey(engine, sp_sess, VK_ESCAPE);
         }
         engine.CloseSession(sp_sess);
+        CHECK(engine.SwitchChain("pinyin.cbor"));
+
+        // 9i. Full Input Pipeline Bug-Fix Regression Suite (Quanpin / Shuangpin x4 / Wubi / English)
+        const SessionId bug_sess =
+            engine.OpenSession(nullptr, L"Notepad.exe", PIME_FIELD_TEXT, 0);
+        CHECK(bug_sess != 0);
+        {
+            // (1) '0' key while composing must NEVER wipe composition or candidates,
+            //     and Numpad 1..9 selects candidate and clears parse buffer.
+            KeyResult z1 = TypeAscii(engine, bug_sess, "nihao");
+            CHECK(FindComposition(z1) == "ni'hao");
+            KeyResult z0 = TypeAscii(engine, bug_sess, "0");
+            CHECK(FindCommit(z0).empty());
+            const auto z0cs = FindCandidates(z0);
+            CHECK(!z0cs.empty() && z0cs[0].text == "\xE4\xBD\xA0\xE5\xA5\xBD");
+            KeyEvent np1{};
+            np1.keycode = VK_NUMPAD1;
+            np1.action = PIME_KEY_DOWN;
+            KeyResult znp = engine.Key(bug_sess, np1);
+            CHECK(FindCommit(znp) == "\xE4\xBD\xA0\xE5\xA5\xBD");
+            // Parse buffer must already be clean without external Reset()
+            KeyResult znext = TypeAscii(engine, bug_sess, "hao");
+            CHECK(FindComposition(znext) == "hao");
+            PressVKey(engine, bug_sess, VK_ESCAPE);
+
+            // (2) Highlighted / paged candidate punctuation precommit (PIME_KEY_SELECTED_FLAGS)
+            KeyResult shr = TypeAscii(engine, bug_sess, "shi");
+            const auto shcs = FindCandidates(shr);
+            CHECK(shcs.size() >= 10);
+            if (shcs.size() >= 10) {
+                KeyEvent comma_ev{};
+                comma_ev.keycode = VK_OEM_COMMA;
+                comma_ev.action = PIME_KEY_DOWN;
+                comma_ev.text = ",";
+                KeyResult pre_sel =
+                    engine.Key(bug_sess, comma_ev, "", "", false, 7);
+                CHECK(pre_sel.handled);
+                CHECK(FindCommit(pre_sel) == shcs[7].text + "\xEF\xBC\x8C");
+            }
+
+            // Partial-prefix candidate highlighted during punctuation precommit must
+            // fall back to full-phrase slot 0 so no dangling pinyin tail remains.
+            KeyResult ppr = TypeAscii(engine, bug_sess, "rengongzhinengdamoxing");
+            const auto ppcs = FindCandidates(ppr);
+            int partial_idx = -1;
+            for (size_t i = 1; i < ppcs.size(); ++i) {
+                if (ppcs[i].text == "\xE4\xBA\xBA\xE5\xB7\xA5\xE6\x99\xBA\xE8\x83\xBD") {
+                    partial_idx = static_cast<int>(i);
+                    break;
+                }
+            }
+            CHECK(partial_idx > 0);
+            if (partial_idx > 0) {
+                KeyEvent dot_ev{};
+                dot_ev.keycode = VK_OEM_PERIOD;
+                dot_ev.action = PIME_KEY_DOWN;
+                dot_ev.text = ".";
+                KeyResult pre_full =
+                    engine.Key(bug_sess, dot_ev, "", "", false, partial_idx);
+                CHECK(pre_full.handled);
+                CHECK(FindCommit(pre_full) == ppcs[0].text + "\xE3\x80\x82");
+            } else {
+                PressVKey(engine, bug_sess, VK_ESCAPE);
+            }
+
+            // (3) Smart Chinese quotes across inline English ("“iPhone”") &
+            //     Chinese sentence punctuation after inline English ("我用iPhone，", "打开PPT。")
+            KeyResult qo = TypeAsciiWithCtx(engine, bug_sess, "\"",
+                                            "\xE4\xBB\x96\xE8\xAF\xB4", "");
+            CHECK(FindCommit(qo) == "\xE2\x80\x9C"); // “
+            KeyResult qc = TypeAsciiWithCtx(
+                engine, bug_sess, "\"",
+                "\xE4\xBB\x96\xE8\xAF\xB4\xE2\x80\x9C" "iPhone", "");
+            CHECK(FindCommit(qc) == "\xE2\x80\x9D"); // ” (closed cleanly across ASCII!)
+            KeyResult qo2 = TypeAsciiWithCtx(engine, bug_sess, "\"",
+                                             "\xE7\x84\xB6\xE5\x90\x8E", "");
+            CHECK(FindCommit(qo2) == "\xE2\x80\x9C"); // next quote still opens “
+            KeyResult qc2 = TypeAsciiWithCtx(engine, bug_sess, "\"",
+                                             "\xE7\x84\xB6\xE5\x90\x8E\xE2\x80\x9C\xE5\xA5\xBD", "");
+            CHECK(FindCommit(qc2) == "\xE2\x80\x9D"); // ”
+
+            KeyResult mix_comma = TypeAsciiWithCtx(
+                engine, bug_sess, ",",
+                "\xE6\x88\x91\xE7\x94\xA8" "iPhone", "");
+            CHECK(mix_comma.handled && FindCommit(mix_comma) == "\xEF\xBC\x8C"); // ，
+            KeyResult mix_dot = TypeAsciiWithCtx(
+                engine, bug_sess, ".",
+                "\xE6\x89\x93\xE5\xBC\x80" "PPT", "");
+            CHECK(mix_dot.handled && FindCommit(mix_dot) == "\xE3\x80\x82"); // 。
+            // Pure ASCII version/decimal still stays half-width ASCII '.'
+            KeyResult pure_ver = TypeAsciiWithCtx(engine, bug_sess, ".", "v1", "");
+            CHECK(!pure_ver.handled && FindCommit(pure_ver).empty());
+
+            // (4) u-mode preedit ("umumu" without "'") & CN-prefix + uppercase EN-suffix
+            KeyResult um = TypeAsciiWithCtx(engine, bug_sess, "umumu", "", "");
+            CHECK(FindComposition(um) == "umumu");
+            CHECK(!FindCandidates(um).empty() &&
+                  FindCandidates(um)[0].text == "\xE6\x9E\x97");
+            PressVKey(engine, bug_sess, VK_ESCAPE);
+
+            auto expect_top = [&](const char* keys, const char* expected) {
+                KeyResult kr = TypeAsciiWithCtx(engine, bug_sess, keys, "", "");
+                const auto cs = FindCandidates(kr);
+                const bool ok = !cs.empty() && cs[0].text == expected;
+                if (!ok) {
+                    std::fprintf(stderr,
+                                 "  [bug_sess] keys='%s' top1='%s' expected='%s'\n",
+                                 keys, cs.empty() ? "<empty>" : cs[0].text.c_str(),
+                                 expected);
+                }
+                CHECK(ok);
+                PressVKey(engine, bug_sess, VK_ESCAPE);
+            };
+            // Single-syllable "zuo" without left context has homophones (做/作/左),
+            // so verify contextual "我要" + "zuoPPT" -> "做PPT" and multi-syllable "wozuoPPT".
+            {
+                KeyResult kr = TypeAsciiWithCtx(engine, bug_sess, "zuoPPT", "\xE6\x88\x91\xE8\xA6\x81", "");
+                const auto cs = FindCandidates(kr);
+                CHECK(!cs.empty() && cs[0].text == "\xE5\x81\x9A" "PPT"); // 做PPT
+                PressVKey(engine, bug_sess, VK_ESCAPE);
+            }
+            expect_top("wozuoPPT", "\xE6\x88\x91\xE5\x81\x9A" "PPT"); // 我做PPT
+            expect_top("yongAI", "\xE7\x94\xA8" "AI");           // 用AI
+            expect_top("wodePPT", "\xE6\x88\x91\xE7\x9A\x84" "PPT"); // 我的PPT
+
+            // (5) Multi-session state isolation in pime-neural-context
+            const SessionId iso_sess =
+                engine.OpenSession(nullptr, L"Code.exe", PIME_FIELD_TEXT, 0);
+            CHECK(iso_sess != 0);
+            TypeAscii(engine, bug_sess, "nihao");
+            CHECK(FindCommit(PressVKey(engine, bug_sess, VK_SPACE)) ==
+                  "\xE4\xBD\xA0\xE5\xA5\xBD");
+            KeyResult iso_r = TypeAscii(engine, iso_sess, "zhongguo");
+            CHECK(FindComposition(iso_r) == "zhong'guo");
+            PressVKey(engine, bug_sess, VK_BACK); // undo on bug_sess must not touch iso_sess
+            CHECK(FindCommit(PressVKey(engine, iso_sess, VK_SPACE)) ==
+                  "\xE4\xB8\xAD\xE5\x9B\xBD");
+            engine.CloseSession(iso_sess);
+        }
+        engine.CloseSession(bug_sess);
+
+        // (6) Microsoft & Sogou Shuangpin ';' ('ing' final + idle ';') & Xiaohe Shuangpin UX
+        for (const char* sp_chain : {"shuangpin-microsoft.cbor", "shuangpin-sogou.cbor"}) {
+            CHECK(engine.SwitchChain(sp_chain));
+            const SessionId ms_sess =
+                engine.OpenSession(nullptr, L"Notepad.exe", PIME_FIELD_TEXT, 0);
+            CHECK(ms_sess != 0);
+            // Idle ';' must emit Chinese '；' directly without leaving a stuck ";" preedit
+            KeyResult idle_semi = TypeAsciiWithCtx(
+                engine, ms_sess, ";", "\xE4\xBD\xA0\xE5\xA5\xBD", "");
+            CHECK(idle_semi.handled && FindCommit(idle_semi) == "\xEF\xBC\x9B");
+            CHECK(FindComposition(idle_semi).empty());
+
+            // 2nd-key ';' composes 'ing': "bzj;" -> "bei'jing" -> "北京", "m;tm" -> "ming'tian" -> "明天"
+            KeyResult bj = TypeAscii(engine, ms_sess, "bzj;");
+            CHECK(FindComposition(bj) == "bei'jing");
+            const auto bjcs = FindCandidates(bj);
+            CHECK(!bjcs.empty() && bjcs[0].text == "\xE5\x8C\x97\xE4\xBA\xAC"); // 北京
+            CHECK(FindCommit(PressVKey(engine, ms_sess, VK_SPACE)) ==
+                  "\xE5\x8C\x97\xE4\xBA\xAC");
+
+            KeyResult mt = TypeAscii(engine, ms_sess, "m;tm");
+            CHECK(FindComposition(mt) == "ming'tian");
+            const auto mtcs = FindCandidates(mt);
+            CHECK(!mtcs.empty() && mtcs[0].text == "\xE6\x98\x8E\xE5\xA4\xA9"); // 明天
+            PressVKey(engine, ms_sess, VK_ESCAPE);
+            engine.CloseSession(ms_sess);
+        }
+
+        CHECK(engine.SwitchChain("shuangpin-xiaohe.cbor"));
+        {
+            const SessionId xh_sess =
+                engine.OpenSession(nullptr, L"Notepad.exe", PIME_FIELD_TEXT, 0);
+            CHECK(xh_sess != 0);
+            // Idle ';' in Xiaohe also commits '；' directly with no stuck preedit
+            KeyResult xh_semi = TypeAsciiWithCtx(
+                engine, xh_sess, ";", "\xE4\xBD\xA0\xE5\xA5\xBD", "");
+            CHECK(xh_semi.handled && FindCommit(xh_semi) == "\xEF\xBC\x9B");
+
+            // Shuangpin Enter & Shift commit exact raw typed keys ("vscode"), NOT "zhongcuode"!
+            TypeAscii(engine, xh_sess, "vscode");
+            KeyResult xh_ent = PressVKey(engine, xh_sess, VK_RETURN);
+            CHECK(xh_ent.handled && FindCommit(xh_ent) == "vscode");
+
+            TypeAscii(engine, xh_sess, "vscode");
+            KeyResult xh_shf = PressVKey(engine, xh_sess, VK_SHIFT);
+            CHECK(xh_shf.handled && FindCommit(xh_shf) == "vscode");
+
+            // 1-press Backspace pops one completed 2-key Shuangpin syllable ("vsgo" -> Backspace -> "zhong")
+            KeyResult xh_zg = TypeAscii(engine, xh_sess, "vsgo");
+            CHECK(FindComposition(xh_zg) == "zhong'guo");
+            KeyResult xh_bs = PressVKey(engine, xh_sess, VK_BACK);
+            CHECK(FindComposition(xh_bs) == "zhong");
+            KeyResult xh_zw = TypeAscii(engine, xh_sess, "wf");
+            CHECK(FindComposition(xh_zw) == "zhong'wen");
+            CHECK(FindCommit(PressVKey(engine, xh_sess, VK_SPACE)) ==
+                  "\xE4\xB8\xAD\xE6\x96\x87"); // 中文
+
+            // Odd-keystroke punctuation precommit ("vs" + 'h' + ',') flushes cleanly with no stuck half
+            TypeAscii(engine, xh_sess, "vsh");
+            KeyResult xh_pre = TypeAscii(engine, xh_sess, ",");
+            CHECK(xh_pre.handled &&
+                  FindCommit(xh_pre).find("\xEF\xBC\x8C") != std::string::npos);
+            KeyResult xh_clean = TypeAscii(engine, xh_sess, "nh");
+            CHECK(FindComposition(xh_clean) == "niang" ||
+                  !FindCandidates(xh_clean).empty());
+            PressVKey(engine, xh_sess, VK_ESCAPE);
+
+            // Shuangpin URL mode ("www.example.com" + Enter -> commits "www.example.com")
+            bool has_strip = false;
+            KeyResult xh_url = TypeAscii(engine, xh_sess, "www.");
+            CHECK(xh_url.handled && FindStrip(xh_url, &has_strip) == "www." &&
+                  has_strip);
+            KeyResult xh_url2 = TypeAscii(engine, xh_sess, "example.com");
+            CHECK(FindStrip(xh_url2, &has_strip) == "www.example.com");
+            KeyResult xh_url_commit = PressVKey(engine, xh_sess, VK_RETURN);
+            CHECK(FindCommit(xh_url_commit) == "www.example.com");
+            engine.CloseSession(xh_sess);
+        }
+
+        // (7) Ziranma Shuangpin, optional Wubi86 digit pick, & English punctuation precommit
+        CHECK(engine.SwitchChain("shuangpin-ziranma.cbor"));
+        {
+            const SessionId zr_sess =
+                engine.OpenSession(nullptr, L"Notepad.exe", PIME_FIELD_TEXT, 0);
+            CHECK(zr_sess != 0);
+            KeyResult zr_semi = TypeAsciiWithCtx(
+                engine, zr_sess, ";", "\xE4\xBD\xA0\xE5\xA5\xBD", "");
+            CHECK(zr_semi.handled && FindCommit(zr_semi) == "\xEF\xBC\x9B");
+            KeyResult zr_zg = TypeAscii(engine, zr_sess, "vsgo");
+            CHECK(FindComposition(zr_zg) == "zhong'guo");
+            CHECK(FindCommit(PressVKey(engine, zr_sess, VK_SPACE)) ==
+                  "\xE4\xB8\xAD\xE5\x9B\xBD");
+            engine.CloseSession(zr_sess);
+        }
+
+        if (FileExists(PathJoin(g_res_dir, L"schemes\\wubi86\\scheme.yaml"))) {
+            CHECK(engine.SwitchChain("wubi86.cbor"));
+            const SessionId wb_sess =
+                engine.OpenSession(nullptr, L"Notepad.exe", PIME_FIELD_TEXT, 0);
+            CHECK(wb_sess != 0);
+            KeyResult wb1 = TypeAscii(engine, wb_sess, "g");
+            CHECK(!FindCandidates(wb1).empty());
+            KeyResult wbd = TypeAscii(engine, wb_sess, "1");
+            CHECK(!FindCommit(wbd).empty());
+            // Next key 'a' must start fresh 'a', not 'ga'
+            KeyResult wb2 = TypeAscii(engine, wb_sess, "a");
+            CHECK(FindComposition(wb2) == "a");
+            PressVKey(engine, wb_sess, VK_ESCAPE);
+            engine.CloseSession(wb_sess);
+        }
+
+        CHECK(engine.SwitchChain("english.cbor"));
+        {
+            const SessionId en_sess =
+                engine.OpenSession(nullptr, L"Notepad.exe", PIME_FIELD_TEXT, 0);
+            CHECK(en_sess != 0);
+            KeyResult enw = TypeAscii(engine, en_sess, "hello");
+            CHECK(FindComposition(enw) == "hello");
+            KeyResult enp = TypeAscii(engine, en_sess, ",");
+            CHECK(FindCommit(enp) == "hello" && !enp.handled);
+            KeyResult enw2 = TypeAscii(engine, en_sess, "world");
+            CHECK(FindComposition(enw2) == "world");
+            PressVKey(engine, en_sess, VK_ESCAPE);
+            engine.CloseSession(en_sess);
+        }
+
         CHECK(engine.SwitchChain("pinyin.cbor"));
     }
 

@@ -542,8 +542,22 @@ public:
         }
         return S_OK;
     }
-    STDMETHODIMP OnPushContext(ITfContext*) override { return S_OK; }
-    STDMETHODIMP OnPopContext(ITfContext*) override { return S_OK; }
+    void SyncTopContext() {
+        if (!document_) return;
+        ComPtr<ITfContext> top;
+        if (FAILED(document_->GetTop(&top)) || top == context_) return;
+        if (composition_) CancelComposition();
+        context_ = top;
+        if (context_ && !session_) StartSession();
+    }
+    STDMETHODIMP OnPushContext(ITfContext*) override {
+        SyncTopContext();
+        return S_OK;
+    }
+    STDMETHODIMP OnPopContext(ITfContext*) override {
+        SyncTopContext();
+        return S_OK;
+    }
 
     // ---- ITfThreadFocusSink ---------------------------------------------
     STDMETHODIMP OnSetThreadFocus() override {
@@ -690,6 +704,9 @@ public:
         event.action = PIME_KEY_DOWN;
         event.text = text;
 
+        key_sent_before_ = context_before_;
+        key_sent_after_ = context_after_;
+        key_sent_valid_ = true;
         const KeyResult result = IpcClient::Instance().Key(
             session_, event, ToUtf8(context_before_), ToUtf8(context_after_));
         bool commit_command = false;
@@ -711,11 +728,16 @@ public:
             // do not drop a key that OnTestKeyDown claimed.
             if (text.size() == 1 &&
                 static_cast<unsigned char>(text[0]) >= 0x20 &&
-                static_cast<unsigned char>(text[0]) != 0x7F && context_ &&
-                SUCCEEDED(RequestEdit([&](TfEditCookie ec) {
-                    CommitInContext(ec, ToWide(text));
-                }))) {
-                *eaten = TRUE;
+                static_cast<unsigned char>(text[0]) != 0x7F && context_) {
+                const std::wstring wide_text = ToWide(text);
+                if (SUCCEEDED(RequestWriteEdit(
+                        [this, wide_text](TfEditCookie ec) {
+                            CommitInContext(ec, wide_text);
+                        }))) {
+                    *eaten = TRUE;
+                } else {
+                    *eaten = FALSE;
+                }
             } else {
                 *eaten = FALSE;
             }
@@ -725,13 +747,20 @@ public:
             *eaten = TRUE;
             return S_OK;
         }
-        // The chain did not consume the key: type the character it produced,
-        // or let the app have keys that produce none.
-        if (!text.empty() && context_ &&
-            SUCCEEDED(RequestEdit([&](TfEditCookie ec) {
-                CommitInContext(ec, ToWide(text));
-            }))) {
+        // The chain did not consume the key: type the character it produced
+        // ONLY when idle. While composing, never overwrite composition_range_
+        // via CommitInContext and never leak a claimed key to the host.
+        if (composition_) {
             *eaten = TRUE;
+            return S_OK;
+        }
+        if (!text.empty() && context_) {
+            const std::wstring wide_text = ToWide(text);
+            if (SUCCEEDED(RequestWriteEdit([this, wide_text](TfEditCookie ec) {
+                    CommitInContext(ec, wide_text);
+                }))) {
+                *eaten = TRUE;
+            }
         }
         return S_OK;
     }
@@ -994,7 +1023,7 @@ private:
         if (!context_) return E_FAIL;
         auto* session = new (std::nothrow) EditSession(body);
         if (!session) return E_OUTOFMEMORY;
-        HRESULT session_result = E_FAIL;
+        HRESULT session_result = S_OK;
         const HRESULT request = context_->RequestEditSession(
             client_id_, session,
             TF_ES_SYNC | (read_only ? TF_ES_READ : TF_ES_READWRITE),
@@ -1012,6 +1041,38 @@ private:
                          std::to_string(static_cast<long>(session_result)));
         }
         return SUCCEEDED(request) ? session_result : request;
+    }
+
+    // Async-capable write edit session (`TF_ES_ASYNCDONTCARE | TF_ES_READWRITE`).
+    // Hosts like Chromium/CEF/Firefox/WPF may refuse synchronous write locks
+    // (`TF_E_SYNCHRONOUS`) and defer `DoEditSession` (`TF_S_ASYNC`) until the
+    // current message unwinds. Pin `this` via `ComPtr` and require value-captured
+    // state in `body` so deferred execution is completely memory-safe.
+    HRESULT RequestWriteEdit(std::function<void(TfEditCookie)> body) {
+        if (!context_) return E_FAIL;
+        ComPtr<ITfTextInputProcessor> self_guard(
+            static_cast<ITfTextInputProcessorEx*>(this));
+        auto* session = new (std::nothrow) EditSession(
+            [self_guard, fn = std::move(body)](TfEditCookie ec) { fn(ec); });
+        if (!session) return E_OUTOFMEMORY;
+        HRESULT session_result = S_OK;
+        const HRESULT request = context_->RequestEditSession(
+            client_id_, session, TF_ES_ASYNCDONTCARE | TF_ES_READWRITE,
+            &session_result);
+        session->Release();
+        if (FAILED(request)) {
+            WriteLog(LogLevel::Warn, "tsf",
+                     "RequestWriteEdit failed: " +
+                         std::to_string(static_cast<long>(request)));
+            return request;
+        }
+        if (request == S_OK && FAILED(session_result)) {
+            WriteLog(LogLevel::Warn, "tsf",
+                     "write edit session failed: " +
+                         std::to_string(static_cast<long>(session_result)));
+            return session_result;
+        }
+        return S_OK;
     }
 
     // Reads the text around `anchor` by starting at the document edge and
@@ -1173,6 +1234,9 @@ private:
             reported_before_.clear();
             reported_after_.clear();
             reported_valid_ = false;
+            key_sent_before_.clear();
+            key_sent_after_.clear();
+            key_sent_valid_ = false;
             host_has_surrounding_ = false;
             last_caret_ = RECT{};
             if (notify_hwnd_) {
@@ -1202,6 +1266,9 @@ private:
         reported_before_.clear();
         reported_after_.clear();
         reported_valid_ = false;
+        key_sent_before_.clear();
+        key_sent_after_.clear();
+        key_sent_valid_ = false;
         host_has_surrounding_ = false;
         last_caret_ = RECT{};
         context_.Reset();
@@ -1213,10 +1280,15 @@ private:
             composition_range_.Reset();
             return;
         }
-        RequestEdit([this](TfEditCookie ec) { EndCompositionInContext(ec, false); });
-        composition_.Reset();
-        composition_range_.Reset();
+        ComPtr<ITfComposition> comp = std::move(composition_);
+        ComPtr<ITfRange> range = std::move(composition_range_);
         composition_text_.clear();
+        RequestWriteEdit([this, comp, range](TfEditCookie ec) {
+            if (range) range->SetText(ec, 0, L"", 0);
+            ending_composition_ = true;
+            comp->EndComposition(ec);
+            ending_composition_ = false;
+        });
     }
 
     // The host refused the edit: drop our copy of the preedit and the chain's
@@ -1304,8 +1376,13 @@ private:
                 reported_before_ = context_before_;
                 reported_after_ = context_after_;
                 reported_valid_ = true;
-                IpcClient::Instance().Surrounding(
-                    session_, ToUtf8(context_before_), ToUtf8(context_after_));
+                if (!key_sent_valid_ ||
+                    context_before_ != key_sent_before_ ||
+                    context_after_ != key_sent_after_) {
+                    IpcClient::Instance().Surrounding(
+                        session_, ToUtf8(context_before_),
+                        ToUtf8(context_after_));
+                }
             }
         }
         if (composition_range_) {
@@ -1517,49 +1594,42 @@ private:
             }
         }
 
-        RECT caret{};
-        bool have_caret = false;
         bool applied = true;
         if (commit || update_composition || show) {
-            const HRESULT edit = RequestEdit([&](TfEditCookie ec) {
-                if (commit) {
-                    CommitInContext(ec, commit_text);
-                } else if (update_composition) {
-                    if (composition_text.empty()) {
-                        EndCompositionInContext(ec, false);
-                        composition_.Reset();
-                        composition_range_.Reset();
-                        composition_text_.clear();
-                    } else {
-                        UpdateCompositionInContext(ec, composition_text,
-                                                   composition_cursor);
+            const HRESULT edit = RequestWriteEdit(
+                [this, commit, commit_text, update_composition,
+                 composition_text, composition_cursor](TfEditCookie ec) {
+                    if (commit) {
+                        CommitInContext(ec, commit_text);
+                    } else if (update_composition) {
+                        if (composition_text.empty()) {
+                            EndCompositionInContext(ec, false);
+                            composition_.Reset();
+                            composition_range_.Reset();
+                            composition_text_.clear();
+                        } else {
+                            UpdateCompositionInContext(ec, composition_text,
+                                                       composition_cursor);
+                        }
                     }
-                }
-                have_caret = CaretRect(ec, &caret);
-            });
+                    RECT caret{};
+                    if (CaretRect(ec, &caret) && session_) {
+                        last_caret_ = caret;
+                        IpcClient::Instance().SendCaret(session_, caret);
+                    }
+                    if (commit && session_ && chinese_ &&
+                        !commit_text.empty()) {
+                        reported_before_ = context_before_;
+                        reported_after_ = context_after_;
+                        reported_valid_ = true;
+                        IpcClient::Instance().Surrounding(
+                            session_, ToUtf8(reported_before_),
+                            ToUtf8(context_after_));
+                    }
+                });
             // A page turn only refreshes the caret; only real text output has
             // to land before the key counts as eaten.
             if (commit || update_composition) applied = SUCCEEDED(edit);
-        }
-        // The strip lives in the engine; tell it where the text is now.
-        if (have_caret && session_) {
-            last_caret_ = caret;
-            IpcClient::Instance().SendCaret(session_, caret);
-        }
-
-        if (commit) {
-            // The engine reset the chain's buffer when it decided the commit.
-            // The predict plugins want the text around the caret, including
-            // the word that just landed. CommitInContext appended it to the
-            // prefix that was read when the composition began.
-            if (applied && session_ && chinese_ && !commit_text.empty()) {
-                reported_before_ = context_before_;
-                reported_after_ = context_after_;
-                reported_valid_ = true;
-                IpcClient::Instance().Surrounding(
-                    session_, ToUtf8(reported_before_), ToUtf8(context_after_));
-            }
-            return applied;
         }
         return applied;
     }
@@ -1701,6 +1771,9 @@ private:
     std::wstring reported_before_;
     std::wstring reported_after_;
     bool reported_valid_ = false;
+    std::wstring key_sent_before_;
+    std::wstring key_sent_after_;
+    bool key_sent_valid_ = false;
     bool host_has_surrounding_ = false;
     RECT last_caret_{};
     bool thread_focused_ = false;

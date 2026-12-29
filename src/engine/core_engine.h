@@ -111,7 +111,7 @@ public:
     // separator), so the plugin must not rewrite it as punctuation.
     KeyResult Key(SessionId session, const KeyEvent& event,
                   const std::string& before, const std::string& after,
-                  bool literal = false);
+                  bool literal = false, int32_t selected_index = -1);
     KeyResult Select(SessionId session, uint32_t index);
     // Clipboard events: the host reads the platform clipboard and the chain's
     // plugins keep the history and build the list. UPDATE records `text`,
