@@ -1942,6 +1942,35 @@ void TestCoreEngineEndToEnd() {
             check_in_top3("wzrongyao", "\xE7\x8E\x8B\xE8\x80\x85\xE8\x8D\xA3\xE8\x80\x80");     // 王者荣耀
             check_in_top3("lbkuaipao", "\xE8\x90\x9D\xE5\x8D\x9C\xE5\xBF\xAB\xE8\xB7\x91");     // 萝卜快跑
             check_in_top3("sgshurufa", "\xE6\x90\x9C\xE7\x8B\x97\xE8\xBE\x93\xE5\x85\xA5\xE6\xB3\x95"); // 搜狗输入法
+            // 6+ unit pure/digraph Jianpin & multi-char priority over single-char/shorter typos
+            check_in_top3("zswxsrf", "\xE8\xBF\x99\xE6\x98\xAF\xE5\xBE\xAE\xE4\xBF\xA1\xE8\xBE\x93\xE5\x85\xA5\xE6\xB3\x95"); // 这是微信输入法
+            check_in_top3("rgzndmx", "\xE4\xBA\xBA\xE5\xB7\xA5\xE6\x99\xBA\xE8\x83\xBD\xE5\xA4\xA7\xE6\xA8\xA1\xE5\x9E\x8B"); // 人工智能大模型
+            check_in_top3("wjtbxq", "\xE6\x88\x91\xE4\xBB\x8A\xE5\xA4\xA9\xE4\xB8\x8D\xE6\x83\xB3\xE5\x8E\xBB"); // 我今天不想去
+            check_in_top3("nchflm", "\xE4\xBD\xA0\xE5\x90\x83\xE9\xA5\xAD\xE4\xBA\x86\xE5\x90\x97"); // 你吃饭了吗
+            check_in_top3("xiane", "\xE9\x99\x90\xE9\xA2\x9D"); // 限额 (not 1-char 先(纠错) at #1)
+            {
+                KeyResult xe = TypeAsciiWithCtx(engine, v45_sess, "xiane", "", "");
+                const auto xecs = FindCandidates(xe);
+                CHECK(!xecs.empty() && xecs[0].text == "\xE9\x99\x90\xE9\xA2\x9D");
+                PressVKey(engine, v45_sess, VK_ESCAPE);
+
+                // Prefix multi-char word ("现在") must rank ahead of single char ("现") on Page 1
+                KeyResult xz = TypeAsciiWithCtx(engine, v45_sess, "xianzaiks", "", "");
+                const auto xzcs = FindCandidates(xz);
+                int idx_word = -1, idx_char = -1;
+                for (size_t i = 0; i < xzcs.size() && i < 6; ++i) {
+                    if (xzcs[i].text == "\xE7\x8E\xB0\xE5\x9C\xA8") idx_word = static_cast<int>(i);
+                    if (xzcs[i].text == "\xE7\x8E\xB0") idx_char = static_cast<int>(i);
+                }
+                CHECK(idx_word >= 0 && idx_char >= 0 && idx_word < idx_char);
+                PressVKey(engine, v45_sess, VK_ESCAPE);
+
+                // With non-empty editor left context, exact multi-char words must still beat 1-char typos
+                KeyResult cg = TypeAsciiWithCtx(engine, v45_sess, "gajg", "\xE8\xBF\x99\xE6\x98\xAF\xE6\xB5\x8B\xE8\xAF\x95", "");
+                const auto cgcs = FindCandidates(cg);
+                CHECK(!cgcs.empty() && cgcs[0].text == "\xE5\x85\xAC\xE5\xAE\x89\xE6\x9C\xBA\xE5\x85\xB3"); // 公安机关
+                PressVKey(engine, v45_sess, VK_ESCAPE);
+            }
 
             // (C3) User-dict boundary anti-hallucination & Preedit/Surrounding cursor FIM focus
             {

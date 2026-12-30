@@ -5557,6 +5557,42 @@ static int has_pinyin_vowel(const char *s, int len) {
     return 0;
 }
 
+static int is_qwerty_keysmash(const char *s, int len) {
+    if (len < 6) return 0;
+    if (!has_pinyin_vowel(s, len) &&
+        s[0] == s[2] && s[1] == s[3] && s[0] == s[4] && s[1] == s[5]) {
+        return 1;
+    }
+    static const char *const kRows[3] = { "qwertyuiop", "asdfghjkl", "zxcvbnm" };
+    int run = 1;
+    int prev_r = -1, prev_c = -1, dir = 0;
+    for (int i = 0; i < len; i++) {
+        int cr = -1, cc = -1;
+        for (int r = 0; r < 3 && cr < 0; r++) {
+            for (int c = 0; kRows[r][c]; c++) {
+                if (kRows[r][c] == s[i]) { cr = r; cc = c; break; }
+            }
+        }
+        if (cr >= 0 && cr == prev_r && (cc - prev_c == 1 || cc - prev_c == -1)) {
+            int step = cc - prev_c;
+            if (dir == 0 || step == dir) {
+                dir = step;
+                run++;
+                if (run >= 5) return 1;
+            } else {
+                dir = step;
+                run = 2;
+            }
+        } else {
+            run = 1;
+            dir = 0;
+        }
+        prev_r = cr;
+        prev_c = cc;
+    }
+    return 0;
+}
+
 static int is_pinyin_vowel_or_coda(char ch) {
     return is_pinyin_vowel(ch) || ch == 'n' || ch == 'g';
 }
@@ -6270,11 +6306,11 @@ static void collect_builtin_special_spans_at(
 
 static void pdict_dfs_mixed_units(
     const ime_v4_model_t *m, const char *clean, int clen, const uint8_t *has_full2_at,
-    int start_pos, int cur_pos, int depth, int n_full2, int n_abbr, int had_ap,
+    int start_pos, int cur_pos, int depth, int n_full2, int n_abbr, int n_digraph, int had_ap,
     pdict_mix_unit_t *units, uint16_t *cur_ends,
     v4_lex_arc_t *arcs, int *n_arcs, int max_arcs, int *mix_steps
 ) {
-    if (*mix_steps >= 128 || depth >= 6) return;
+    if (*mix_steps >= 144 || depth >= 7) return;
     if (depth > 0 && cur_pos < clen && clean[cur_pos] == '\'') {
         had_ap = 1;
         cur_pos++;
@@ -6282,7 +6318,7 @@ static void pdict_dfs_mixed_units(
     if (cur_pos >= clen || !is_clean_alpha(clean[cur_pos])) return;
 
     /* 1. Multi-letter exact full Pinyin syllables (sl = 6..2) */
-    for (int sl = 6; sl >= 2; sl--) {
+    for (int sl = 6; sl >= 2 && depth < 6; sl--) {
         if (cur_pos + sl > clen) continue;
         int non_alpha = 0;
         for (int k = 0; k < sl; k++) if (!is_clean_alpha(clean[cur_pos + k])) { non_alpha = 1; break; }
@@ -6291,7 +6327,7 @@ static void pdict_dfs_mixed_units(
         memcpy(sub, clean + cur_pos, (size_t)sl);
         sub[sl] = '\0';
         if (!is_valid_syl(m, sub)) continue;
-        if (++(*mix_steps) > 128) return;
+        if (++(*mix_steps) > 144) return;
 
         int npos = cur_pos + sl;
         units[depth].ptr = clean + cur_pos;
@@ -6328,25 +6364,27 @@ static void pdict_dfs_mixed_units(
             }
         }
         if (npos < clen && depth + 1 < 6) {
-            pdict_dfs_mixed_units(m, clean, clen, has_full2_at, start_pos, npos, depth + 1, nf2, n_abbr, had_ap,
+            pdict_dfs_mixed_units(m, clean, clen, has_full2_at, start_pos, npos, depth + 1, nf2, n_abbr, n_digraph, had_ap,
                                   units, cur_ends, arcs, n_arcs, max_arcs, mix_steps);
         }
     }
 
     /* 2. Abbreviated Jianpin unit (1-letter initial / zero-initial a,e,o or 2-letter zh/ch/sh digraph) */
-    if (n_abbr < 4) {
+    if (n_abbr < (n_digraph > 0 ? 7 : 4)) {
         char c0 = clean[cur_pos];
         if (c0 != 'i' && c0 != 'u' && c0 != 'v') {
             int max_il = (cur_pos + 2 <= clen && clean[cur_pos + 1] == 'h' &&
                           (c0 == 'z' || c0 == 'c' || c0 == 's')) ? 2 : 1;
             for (int il = max_il; il >= 1; il--) {
+                int nd2 = n_digraph + (il == 2 ? 1 : 0);
+                if (n_abbr >= 4 && nd2 == 0) continue;
                 int npos = cur_pos + il;
                 if (npos < clen && is_clean_alpha(clean[npos])) {
                     /* No Mandarin Pinyin syllable starts with 'i', 'u', or 'v' */
                     char nc = clean[npos];
                     if (nc == 'i' || nc == 'u' || nc == 'v') continue;
                 }
-                if (++(*mix_steps) > 128) return;
+                if (++(*mix_steps) > 144) return;
 
                 units[depth].ptr = clean + cur_pos;
                 units[depth].len = (uint8_t)il;
@@ -6354,8 +6392,9 @@ static void pdict_dfs_mixed_units(
                 cur_ends[depth] = (uint16_t)npos;
                 int na2 = n_abbr + 1;
 
-                if (depth + 1 >= 2 && n_full2 >= 1 && na2 >= 1 &&
-                    (npos == clen || !is_clean_alpha(clean[npos]) || (has_full2_at && has_full2_at[npos]))) {
+                if (depth + 1 >= 2 && (n_full2 >= 1 || nd2 >= 1) && na2 >= 1 &&
+                    (npos == clen || !is_clean_alpha(clean[npos]) || (has_full2_at && has_full2_at[npos]) ||
+                     (nd2 >= 1 && n_full2 == 0 && depth + 1 <= 5))) {
                     int span_l = npos - start_pos;
                     int skip_en = 0;
                     if (!had_ap && span_l >= 3 && span_l <= 14) {
@@ -6368,14 +6407,15 @@ static void pdict_dfs_mixed_units(
                         int at_seg_end = (npos == clen) || is_clean_literal_byte((unsigned char)clean[npos]);
                         pdict_hit_t mhits[10];
                         int nmh = pdict_lookup_mixed_units_all(m, units, depth + 1, at_seg_end ? 10 : 5, mhits);
+                        uint8_t is_pure_init = (n_full2 == 0) ? 1 : 0;
                         for (int hi = 0; hi < nmh; hi++) {
-                            add_lex_arc_ex(arcs, n_arcs, max_arcs, npos, (uint8_t)(depth + 1), 1, 0,
+                            add_lex_arc_ex(arcs, n_arcs, max_arcs, npos, (uint8_t)(depth + 1), 1, is_pure_init,
                                            mhits[hi].is_ext, (uint8_t)na2, cur_ends, mhits[hi].freq, mhits[hi].text);
                         }
                     }
                 }
-                if (npos < clen && depth + 1 < 6) {
-                    pdict_dfs_mixed_units(m, clean, clen, has_full2_at, start_pos, npos, depth + 1, n_full2, na2, had_ap,
+                if (npos < clen && depth + 1 < (nd2 > 0 ? 7 : 6)) {
+                    pdict_dfs_mixed_units(m, clean, clen, has_full2_at, start_pos, npos, depth + 1, n_full2, na2, nd2, had_ap,
                                           units, cur_ends, arcs, n_arcs, max_arcs, mix_steps);
                 }
             }
@@ -6413,7 +6453,7 @@ static int collect_pdict_spans_at(
             int mix_steps = 0;
             pdict_mix_unit_t mix_units[8];
             uint16_t mix_ends[12] = {0};
-            pdict_dfs_mixed_units(m, clean, clen, has_full2_at, pos, pos, 0, 0, 0, 0,
+            pdict_dfs_mixed_units(m, clean, clen, has_full2_at, pos, pos, 0, 0, 0, 0, 0,
                                   mix_units, mix_ends, arcs, &n_arcs, max_arcs, &mix_steps);
         }
 
@@ -6990,6 +7030,7 @@ static void v4_propose_whole_string_typos(
     int has_raw_clean = 0;
     int raw_has_jp = 0;
     int raw_top_is_lex = 0;
+    int raw_chars = 1;
     float raw_best_lm = -1e30f;
     float raw_best_score = -1e30f;
     int raw_ntoks = 1;
@@ -7001,6 +7042,11 @@ static void v4_propose_whole_string_typos(
                 raw_has_jp = (fin[i].unsep_jp_cnt > 0 || fin[i].init_bytes > 0) ? 1 : 0;
                 raw_top_is_lex = fin[i].is_lex ? 1 : 0;
                 raw_ntoks = fin[i].n_toks > 0 ? fin[i].n_toks : 1;
+                int cc = 0;
+                for (const unsigned char *p = (const unsigned char *)fin[i].text; *p; p++) {
+                    if ((*p & 0xC0) != 0x80) cc++;
+                }
+                raw_chars = cc > 0 ? cc : 1;
                 has_raw_clean = 1;
             }
         }
@@ -7219,11 +7265,23 @@ static void v4_propose_whole_string_typos(
             }
         }
 
+        int cand_chars = 0;
+        for (const unsigned char *p = (const unsigned char *)best_text; *p; p++) {
+            if ((*p & 0xC0) != 0x80) cand_chars++;
+        }
+        if (cand_chars <= 0) cand_chars = 1;
+
         float eff_sc = lm_lp + props[pi].edit_cost;
-        int shorter_vs_lex_idiom = (has_raw_clean && raw_top_is_lex && raw_ntoks >= ntoks + 2);
+        int shorter_vs_lex_idiom = (has_raw_clean &&
+                                    ((raw_top_is_lex && raw_ntoks >= ntoks + 2 && !raw_is_full_syls) ||
+                                     (cand_chars == 1 && raw_chars >= 2 &&
+                                      (raw_is_exact_pdict || raw_top_is_lex || (raw_best_lm / (float)raw_chars) > -5.8f)) ||
+                                     (cand_chars < raw_chars && !raw_is_full_syls && raw_has_jp &&
+                                      (raw_best_lm / (float)raw_chars) > -4.6f)));
         if (shorter_vs_lex_idiom) {
-            float cand_avg = eff_sc / (float)(ntoks > 0 ? ntoks : 1);
-            float raw_avg = raw_best_lm / (float)(raw_ntoks > 0 ? raw_ntoks : 1);
+            if (cand_chars == 1 && raw_chars >= 2) continue;
+            float cand_avg = eff_sc / (float)cand_chars;
+            float raw_avg = raw_best_lm / (float)raw_chars;
             if (cand_avg < raw_avg + 1.15f) continue;
         }
         int protect_raw = shorter_vs_lex_idiom ||
@@ -8166,7 +8224,10 @@ static int ime_v4_decode_core(
             }
         }
 
-        const int pure_cons_smash = (!has_literal && alpha_len >= 7 && !has_pinyin_vowel(clean, clen));
+        const int pure_cons_smash = (!has_literal && alpha_len >= 6 && is_qwerty_keysmash(clean, clen));
+        const int clause_is_full_syls = (!has_literal && clen <= 18 && has_full2_at[0])
+                                            ? v4_segment_full_syls(c->m, clean, clen, NULL, 0, NULL, NULL, NULL, 16)
+                                            : 0;
         for (int bi = 0; bi < nb; bi++) {
             beam_item_t *st = &cur_b[sel_idx[bi]];
             if (pure_cons_smash && !st->is_en && st->span_cnt >= 2) continue;
@@ -8193,19 +8254,24 @@ static int ime_v4_decode_core(
                     float flp = lg[t0] - lse;
                     float lb = 0.0f;
                     int is_mixed_jp = (!la->is_init && la->n_init_syls > 0);
+                    float mix_pen = (clause_is_full_syls && !(la->n_syls >= 4 && la->n_init_syls >= 2 && la->freq >= 1000))
+                                        ? 1.55f
+                                        : 0.22f;
                     if (la->is_ext) {
                         lb = 0.16f * logf((float)la->freq + 10.0f) + 2.80f + 0.32f * (float)(la->n_syls - 1);
                     } else if (is_mixed_jp) {
-                        float mb = (has_ctx ? 0.14f : 0.22f) * logf((float)la->freq + 10.0f) + 0.25f +
+                        float mb = (has_ctx ? 0.16f : 0.22f) * logf((float)la->freq + 10.0f) + 0.25f +
                                    0.25f * (float)(la->n_syls > 2 ? (la->n_syls - 2) : 0) -
-                                   0.22f * (float)la->n_init_syls;
+                                   mix_pen * (float)la->n_init_syls;
                         if (mb < 0.0f) mb = 0.0f;
                         lb = mb;
                     } else if (la->is_init) {
                         float multi_jp = ((la->n_syls >= 5) ? 0.88f : 0.38f) * (float)(la->n_syls > 2 ? (la->n_syls - 2) : 0);
                         int min_jp_fr = (pos == 0 && la->n_syls >= 4 && la->end_pos == clen) ? 100
-                                        : ((pos == 0 && !has_full2_at[0] && clen >= 5) ? 1500 : 5000);
+                                        : ((pos == 0 && !has_full2_at[0] && clen >= 5) ? 1500
+                                        : ((la->n_syls >= 5) ? 500 : 5000));
                         if (!has_ctx && la->is_exact && la->end_pos == clen) lb = 0.13f * logf((float)la->freq + 10.0f) + 0.35f + multi_jp;
+                        else if (pos == 0 && la->is_exact && la->end_pos == clen && la->n_syls >= 3) lb = 0.11f * logf((float)la->freq + 10.0f) + 0.30f + multi_jp;
                         else if (la->freq >= min_jp_fr) lb = 0.09f * logf((float)la->freq + 10.0f) + 0.25f + multi_jp;
                     } else if (!has_ctx) {
                         float rb = 0.26f * logf((float)la->freq + 10.0f) - 0.50f + 0.25f * (float)(la->n_syls > 2 ? (la->n_syls - 2) : 0);
@@ -8218,10 +8284,12 @@ static int ime_v4_decode_core(
                         lb = rb;
                     }
                     int lead_jp_lift = (pos == 0 && la->is_init && !has_full2_at[0] && clen >= 5 && la->freq >= 3000);
-                    float lift_cap = lead_jp_lift ? 3.5f : 2.4f;
-                    float max_lift = (!has_ctx && (!la->is_init || lead_jp_lift) &&
-                                      (la->freq >= 3000 || (is_mixed_jp && la->freq >= 200)) && flp < -7.6f)
-                                         ? ((-7.2f - flp) > lift_cap ? lift_cap : (-7.2f - flp))
+                    int allow_ctx_lift = (!has_ctx || (pos == 0 && (lead_jp_lift || is_mixed_jp || la->n_syls >= 4)));
+                    float lift_floor = has_ctx ? -8.2f : -7.2f;
+                    float lift_cap = lead_jp_lift ? (has_ctx ? 3.2f : 3.5f) : (has_ctx ? 2.2f : 2.4f);
+                    float max_lift = (allow_ctx_lift && (!la->is_init || lead_jp_lift) &&
+                                      (la->freq >= 3000 || (is_mixed_jp && la->freq >= 200)) && flp < lift_floor - 0.4f)
+                                         ? ((lift_floor - flp) > lift_cap ? lift_cap : (lift_floor - flp))
                                          : 0.0f;
                     float up_est = flp + lb + max_lift;
                     if (up_est > best_lex_upper) best_lex_upper = up_est;
@@ -8303,22 +8371,28 @@ static int ime_v4_decode_core(
 
                     int at_clause_end = (la->end_pos == clen) || is_clean_literal_byte((unsigned char)clean[la->end_pos]);
                     float lex_bonus = 0.0f;
+                    float mix_pen = (clause_is_full_syls && !(la->n_syls >= 4 && la->n_init_syls >= 2 && la->freq >= 1000))
+                                        ? 1.55f
+                                        : 0.22f;
                     if (la->is_ext) {
                         lex_bonus = 0.16f * logf((float)la->freq + 10.0f) + 2.80f +
                                     0.32f * (float)(la->n_syls - 1) -
                                     (la->is_exact ? 0.0f : 0.65f);
                     } else if (is_mixed_jp) {
-                        float mb = (has_ctx ? 0.14f : 0.22f) * logf((float)la->freq + 10.0f) + 0.25f +
+                        float mb = (has_ctx ? 0.16f : 0.22f) * logf((float)la->freq + 10.0f) + 0.25f +
                                    0.25f * (float)(la->n_syls > 2 ? (la->n_syls - 2) : 0) -
-                                   0.22f * (float)la->n_init_syls;
+                                   mix_pen * (float)la->n_init_syls;
                         if (mb < 0.0f) mb = 0.0f;
                         lex_bonus = mb;
                     } else if (la->is_init) {
                         float multi_jp = ((la->n_syls >= 5) ? 0.88f : 0.38f) * (float)(la->n_syls > 2 ? (la->n_syls - 2) : 0);
                         int min_jp_fr = (pos == 0 && la->n_syls >= 4 && la->end_pos == clen) ? 100
-                                        : ((pos == 0 && !has_full2_at[0] && clen >= 5) ? 1500 : 5000);
+                                        : ((pos == 0 && !has_full2_at[0] && clen >= 5) ? 1500
+                                        : ((la->n_syls >= 5) ? 500 : 5000));
                         if (!has_ctx && la->is_exact && at_clause_end) {
                             lex_bonus = 0.13f * logf((float)la->freq + 10.0f) + 0.35f + multi_jp;
+                        } else if (pos == 0 && la->is_exact && at_clause_end && la->n_syls >= 3) {
+                            lex_bonus = 0.11f * logf((float)la->freq + 10.0f) + 0.30f + multi_jp;
                         } else if (la->freq >= min_jp_fr) {
                             lex_bonus = 0.09f * logf((float)la->freq + 10.0f) + 0.20f + multi_jp;
                         }
@@ -8339,10 +8413,12 @@ static int ime_v4_decode_core(
                         float first_lp = lg[wtoks[0]] - lse;
                         int lead_jp_prefix = (bi == 0 && pos == 0 && la->is_init && !has_full2_at[0] && clen >= 5 && la->freq >= 1500);
                         int lead_jp_lift = (lead_jp_prefix && la->freq >= 3000);
-                        float lift_cap = lead_jp_lift ? 3.5f : 2.4f;
-                        float max_lift = (!has_ctx && (!la->is_init || lead_jp_lift) &&
-                                          (la->freq >= 3000 || (is_mixed_jp && la->freq >= 200)) && first_lp < -7.6f)
-                                             ? ((-7.2f - first_lp) > lift_cap ? lift_cap : (-7.2f - first_lp))
+                        int allow_ctx_lift = (!has_ctx || (pos == 0 && (lead_jp_lift || is_mixed_jp || la->n_syls >= 4)));
+                        float lift_floor = has_ctx ? -8.2f : -7.2f;
+                        float lift_cap = lead_jp_lift ? (has_ctx ? 3.2f : 3.5f) : (has_ctx ? 2.2f : 2.4f);
+                        float max_lift = (allow_ctx_lift && (!la->is_init || lead_jp_lift) &&
+                                          (la->freq >= 3000 || (is_mixed_jp && la->freq >= 200)) && first_lp < lift_floor - 0.4f)
+                                             ? ((lift_floor - first_lp) > lift_cap ? lift_cap : (lift_floor - first_lp))
                                              : 0.0f;
                         float up_est = first_lp + lex_bonus + max_lift;
                         int fast_tail_jp = (pos == 0 && la->is_init && la->end_pos == clen && !la->is_ext &&
@@ -8379,10 +8455,10 @@ static int ime_v4_decode_core(
                         }
                         if (!wok) continue;
 
-                        if (!has_ctx && (!la->is_init || lead_jp_lift) && nwt >= 2 &&
-                            (la->freq >= 3000 || (is_mixed_jp && la->freq >= 200)) && first_lp < -7.6f &&
+                        if (allow_ctx_lift && (!la->is_init || lead_jp_lift) && nwt >= 2 &&
+                            (la->freq >= 3000 || (is_mixed_jp && la->freq >= 200)) && first_lp < lift_floor - 0.4f &&
                             (at_clause_end ? (step1_lp > -0.95f) : (step1_lp > (lead_jp_lift ? -0.60f : -0.40f)))) {
-                            float lift = -7.2f - first_lp;
+                            float lift = lift_floor - first_lp;
                             if (lift > lift_cap) lift = lift_cap;
                             lm_lp += lift;
                         }
@@ -8396,14 +8472,15 @@ static int ime_v4_decode_core(
                                 if (sc_floor > best_sc) best_sc = sc_floor;
                             } else if (!la->is_init && la->n_syls >= 4 &&
                                        ((!has_ctx && at_clause_end) ||
+                                        (pos == 0 && at_clause_end && la->freq >= 400) ||
                                         (is_mixed_jp && at_clause_end && la->freq >= 200) ||
                                         (la->is_exact && pos == 0 && la->end_pos == clen && la->freq >= 100000) ||
                                         (first_lp >= -9.2f && la->freq >= 4000))) {
-                                float eff_first = first_lp < -8.0f ? -8.0f : first_lp;
+                                float eff_first = first_lp < (has_ctx ? -8.6f : -8.0f) ? (has_ctx ? -8.6f : -8.0f) : first_lp;
                                 float sc_floor = eff_first - 2.40f * (float)(nwt - 1) + lex_bonus;
                                 if (sc_floor > best_sc) best_sc = sc_floor;
                             } else if (la->is_init && la->n_syls >= 4 && at_clause_end && la->freq >= 200) {
-                                float eff_first = first_lp < -8.5f ? -8.5f : first_lp;
+                                float eff_first = first_lp < (has_ctx ? -8.8f : -8.5f) ? (has_ctx ? -8.8f : -8.5f) : first_lp;
                                 float sc_floor = eff_first - 2.50f * (float)(nwt - 1) + lex_bonus;
                                 if (sc_floor > best_sc) best_sc = sc_floor;
                             }
@@ -8499,7 +8576,7 @@ static int ime_v4_decode_core(
                     }
                 }
                 int next_run = unsep_jp ? ((int)st->jp_run + 1) : 0;
-                if (unsep_jp && alpha_len >= 6 && next_run >= 5) continue;
+                if (unsep_jp && pure_cons_smash && next_run >= 5) continue;
                 float jpen = 0.0f;
                 if (unsep_jp) {
                     if (tail_en_overlap) jpen = 2.25f;
@@ -8510,6 +8587,7 @@ static int ime_v4_decode_core(
                                   (pos == 0 && c->ctx_left_tail[0] &&
                                    is_ascii_digit((uint8_t)c->ctx_left_tail[strlen(c->ctx_left_tail) - 1]));
                 int ti_cap = (unsep_jp && st->prev_jianpin && pos == 1 && clen >= 5 && nt > 4) ? 4 : nt;
+                if (unsep_jp && next_run >= 5 && ti_cap > 6) ti_cap = 6;
                 for (int ti = 0; ti < ti_cap; ti++) {
                     if (is_full && lps[ti] > best_exact_lp) best_exact_lp = lps[ti];
                     char cbuf[16];
@@ -9404,10 +9482,9 @@ static int ime_v4_decode_core(
                 free(cov2);
             }
         }
-        const int is_rep2_cons = (!has_literal && !has_vow && alpha_len >= 6 &&
-                                  clean[0] == clean[2] && clean[1] == clean[3] &&
-                                  clean[0] == clean[4] && clean[1] == clean[5]);
+        const int is_keysmash = (!has_literal && alpha_len >= 6 && is_qwerty_keysmash(clean, clen));
         int has_clean_full = 0;
+        int has_clean_multi = 0;
         int has_strict_clean = 0;
         int top_clean_is_en = 0;
         float best_clean_full = -1e30f;
@@ -9419,13 +9496,13 @@ static int ime_v4_decode_core(
                 !(fin[i].is_en && fin[i].init_bytes <= 1 && has_real_non_pinyin_en_word(c->m, fin[i].text))) {
                 int ptoks = fin[i].n_toks > 1 ? (fin[i].n_toks - 1) : 1;
                 float pavg = (fin[i].n_toks > 1) ? ((fin[i].lm_sum - fin[i].first_lp) / (float)ptoks) : fin[i].lm_sum;
-                if (fin[i].max_jp_run >= 5 ||
-                    (fin[i].max_jp_run >= 4 && pavg < -4.2f) ||
+                if (is_keysmash ||
+                    (fin[i].max_jp_run >= 6 && pavg < -5.4f) ||
+                    (fin[i].max_jp_run >= 5 && pavg < -5.85f) ||
                     (fin[i].n_typos >= 2 && fin[i].init_bytes >= 2) ||
                     (fin[i].n_typos >= 1 && fin[i].init_bytes >= 3 && pavg < -4.5f) ||
-                    (!has_literal && full2_bytes == 0 && alpha_len >= 6 && fin[i].span_cnt >= 2 &&
-                     (is_rep2_cons || has_vow || pavg < -3.5f || (alpha_len >= 8 && fin[i].span_cnt >= 3))) ||
-                    (alpha_len >= 5 && fin[i].span_cnt >= 2 && (int)fin[i].init_bytes * 2 >= alpha_len && pavg < -4.95f)) {
+                    (!has_literal && full2_bytes == 0 && alpha_len >= 6 && fin[i].span_cnt >= 2 && pavg < -6.35f) ||
+                    (alpha_len >= 5 && fin[i].span_cnt >= 2 && (int)fin[i].init_bytes * 2 >= alpha_len && pavg < -6.45f)) {
                     fin_gibberish[i] = 1;
                     continue;
                 }
@@ -9436,6 +9513,11 @@ static int ime_v4_decode_core(
                     top_clean_is_en = fin[i].is_en ? 1 : 0;
                 }
                 has_clean_full = 1;
+                int cchars = 0;
+                for (const unsigned char *p = (const unsigned char *)fin[i].text; *p; p++) {
+                    if ((*p & 0xC0) != 0x80) cchars++;
+                }
+                if (cchars >= 2) has_clean_multi = 1;
                 if (fin[i].unsep_jp_cnt == 0) {
                     if (!has_strict_clean || fin[i].score > best_strict_clean) best_strict_clean = fin[i].score;
                     has_strict_clean = 1;
@@ -9448,6 +9530,16 @@ static int ime_v4_decode_core(
         int tail_typos[32];
         for (int i = 0; i < nf; i++) {
             if (fin_gibberish[i]) continue;
+            if (fin[i].n_typos > 0 && has_clean_multi) {
+                int tchars = 0;
+                for (const unsigned char *p = (const unsigned char *)fin[i].text; *p; p++) {
+                    if ((*p & 0xC0) != 0x80) tchars++;
+                }
+                if (tchars <= 1) {
+                    tail_typos[n_tail_typo++] = i;
+                    continue;
+                }
+            }
             float ref_clean = has_strict_clean ? best_strict_clean : best_clean_full;
             float req_margin = (top_clean_is_en && !fin[i].is_en) ? 4.80f : (has_strict_clean ? 1.35f : 0.35f);
             if (fin[i].n_typos == 0 || fin[i].verified_typo || !has_clean_full || fin[i].score >= ref_clean + req_margin) {
@@ -9476,10 +9568,11 @@ static int ime_v4_decode_core(
         typedef struct { char text[64]; float sc; int consumed; uint8_t n_syls; } pref_cand_t;
         pref_cand_t pref_words[24];
         int n_pref_words = 0;
-        if (!top_pure_en && min_units >= 2 && n_pos0_lex_arcs > 0) {
+        if (!top_pure_en && !is_keysmash && min_units >= 2 && n_pos0_lex_arcs > 0) {
             for (int li = 0; li < n_pos0_lex_arcs && n_pref_words < 24; li++) {
                 const v4_lex_arc_t *la = &pos0_lex_arcs[li];
-                if (!la->is_exact || la->is_init || la->end_pos >= clen) continue;
+                if (!la->is_exact || la->end_pos >= clen) continue;
+                if (la->is_init && (has_full2_at[0] || la->n_syls < 2 || la->freq < 1500)) continue;
                 if (seg_b && !beam_has_cut(seg_b, la->end_pos)) continue;
                 if (seg_b && la->n_syls >= 1 && la->n_syls <= 12) {
                     int cuts_match = 1;
@@ -9549,7 +9642,7 @@ static int ime_v4_decode_core(
             if (!top_b->is_en && top_b->span_cnt >= 2 && top_b->n_toks >= 4) {
                 int ptoks = top_b->n_toks - 1;
                 float pavg = (top_b->lm_sum - top_b->first_lp) / (float)ptoks;
-                if (pavg < -7.60f || (top_b->init_bytes >= 2 && pavg < -5.80f)) {
+                if (pavg < -7.60f || (top_b->init_bytes >= 2 && pavg < -6.85f)) {
                     lead_full_cap = 0;
                 }
             }
