@@ -252,18 +252,19 @@ endforeach()
 set(PIME_STAGE_SCHEMES)
 foreach(scheme IN LISTS PIME_DEFAULT_SCHEMES)
     list(APPEND PIME_STAGE_SCHEMES
-        COMMAND "${CMAKE_COMMAND}" -E copy_directory
-                "${PIME_SCHEME_DIST}/${scheme}"
-                "${PIME_DIST_DIR}/schemes/${scheme}")
+        COMMAND "${CMAKE_COMMAND}"
+                "-DSRC_DIR=${PIME_SCHEME_DIST}/${scheme}"
+                "-DDST_DIR=${PIME_DIST_DIR}/schemes/${scheme}"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/StageDirectoryHardlink.cmake")
 endforeach()
 
 set(PIME_STAGE_PDICT)
 if(EXISTS "${PIME_PLUGIN_DIR}/data/pinyin/pinyin.pdict")
     list(APPEND PIME_STAGE_PDICT
-        COMMAND "${CMAKE_COMMAND}" -E make_directory "${PIME_DIST_DIR}/dicts"
-        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-                "${PIME_PLUGIN_DIR}/data/pinyin/pinyin.pdict"
-                "${PIME_DIST_DIR}/dicts/pinyin.pdict")
+        COMMAND "${CMAKE_COMMAND}"
+                "-DSRC_DIR=${PIME_PLUGIN_DIR}/data/pinyin"
+                "-DDST_DIR=${PIME_DIST_DIR}/dicts"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/StageDirectoryHardlink.cmake")
 endif()
 
 add_custom_target(pime_dist ALL

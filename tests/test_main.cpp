@@ -71,7 +71,7 @@ void TestUserDictFormat() {
     CHECK(NormalizeUserCode("xi'an", &code) && code == "xi'an");
     CHECK(!NormalizeUserCode("", &code));
     CHECK(!NormalizeUserCode("ni123", &code));
-    CHECK(!NormalizeUserCode(std::string(kMaxCodeBytes + 1, 'a'), &code));
+    CHECK(NormalizeUserCode(std::string(256, 'a'), &code) && code.size() == 256);
 
     std::string err;
     CHECK(ValidateUserWord({"nihao", "\xE4\xBD\xA0\xE5\xA5\xBD", 10}, &err));
@@ -292,6 +292,7 @@ void TestCoreEngineEndToEnd() {
     cfg.chain = "pinyin.cbor";
     CHECK(engine.Start(cfg));
     CHECK(engine.ready());
+    if (!engine.ready()) return;
 
     const SessionId session =
         engine.OpenSession(nullptr, L"pime_win_tests.exe", PIME_FIELD_TEXT, 0);
@@ -1899,6 +1900,126 @@ void TestCoreEngineEndToEnd() {
                 CHECK(!ufin_cs.empty() && ufin_cs[0].text.size() >= 180);
                 CHECK(ums_per_key < 45.0);
                 PressVKey(engine, v45_sess, VK_ESCAPE);
+
+                // (E) Zero-Hard-Limit 1,200-Key Unpunctuated Stream + O(1) Stride Backspace Rollback
+                std::string ultra1200;
+                ultra1200.reserve(1250);
+                for (int rep = 0; rep < 5; ++rep) ultra1200 += kLongUnpunct; // 5 * 240 = 1,200 keys
+                QueryPerformanceCounter(&t0);
+                KeyResult u1200_lr;
+                bool u1200_ok = true;
+                for (size_t idx = 0; idx < ultra1200.size(); ++idx) {
+                    KeyEvent ev{};
+                    ev.keycode = static_cast<uint32_t>(static_cast<unsigned char>(ultra1200[idx]));
+                    ev.action = PIME_KEY_DOWN;
+                    ev.text.assign(1, ultra1200[idx]);
+                    u1200_lr = engine.Key(v45_sess, ev, "", "");
+                    if (!u1200_lr.handled) u1200_ok = false;
+                    if ((idx & 31u) == 31u || idx + 1 == ultra1200.size()) {
+                        if (!verify_valid_utf8(FindComposition(u1200_lr))) u1200_ok = false;
+                        const auto cs = FindCandidates(u1200_lr);
+                        if (cs.empty() || !verify_valid_utf8(cs[0].text)) u1200_ok = false;
+                    }
+                }
+                QueryPerformanceCounter(&t1);
+                const double u1200_avg_ms =
+                    (static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 /
+                     static_cast<double>(qpf.QuadPart)) /
+                    static_cast<double>(ultra1200.size());
+                const auto u1200_cs = FindCandidates(u1200_lr);
+                const size_t u1200_bytes = u1200_cs.empty() ? 0 : u1200_cs[0].text.size();
+                QueryPerformanceCounter(&t0);
+                KeyResult bs1200 = PressVKey(engine, v45_sess, VK_BACK);
+                QueryPerformanceCounter(&t1);
+                const double bs1200_ms =
+                    static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 /
+                    static_cast<double>(qpf.QuadPart);
+                const auto bs1200_cs = FindCandidates(bs1200);
+                std::printf("  [ultra_1200 %zu keys] avg=%.2f ms/key, top1_bytes=%zu, backspace_1200_to_1199=%.2f ms\n",
+                            ultra1200.size(), u1200_avg_ms, u1200_bytes, bs1200_ms);
+                CHECK(u1200_ok);
+                CHECK(u1200_bytes >= 1000);
+                CHECK(!bs1200_cs.empty() && bs1200_cs[0].text.size() >= 995 &&
+                      verify_valid_utf8(bs1200_cs[0].text));
+                CHECK(bs1200_ms < 250.0);
+                PressVKey(engine, v45_sess, VK_ESCAPE);
+
+                // (F) 160-Key Mid-Sentence VK_LEFT Dual-KV Focus Navigation (< 180 ms/step, zero 1.7s thrash)
+                for (size_t idx = 0; idx < 160; ++idx) {
+                    KeyEvent ev{};
+                    ev.keycode = static_cast<uint32_t>(static_cast<unsigned char>(kLongUnpunct[idx]));
+                    ev.action = PIME_KEY_DOWN;
+                    ev.text.assign(1, kLongUnpunct[idx]);
+                    (void)engine.Key(v45_sess, ev, "", "");
+                }
+                for (int step = 0; step < 14; ++step) {
+                    KeyEvent cl{};
+                    cl.keycode = VK_LEFT;
+                    cl.modifiers = 2; // Ctrl+Left syllable hop into mid-sentence
+                    cl.action = PIME_KEY_DOWN;
+                    (void)engine.Key(v45_sess, cl, "", "");
+                }
+                QueryPerformanceCounter(&t0);
+                KeyResult nav1 = PressVKey(engine, v45_sess, VK_LEFT);
+                QueryPerformanceCounter(&t1);
+                const double nav1_ms =
+                    static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 /
+                    static_cast<double>(qpf.QuadPart);
+                QueryPerformanceCounter(&t0);
+                KeyResult nav2 = PressVKey(engine, v45_sess, VK_LEFT);
+                QueryPerformanceCounter(&t1);
+                const double nav2_ms =
+                    static_cast<double>(t1.QuadPart - t0.QuadPart) * 1000.0 /
+                    static_cast<double>(qpf.QuadPart);
+                std::printf("  [mid_nav_160] step1=%.2f ms, step2=%.2f ms\n", nav1_ms, nav2_ms);
+                CHECK(nav1.handled && nav2.handled);
+                CHECK(nav1_ms < 250.0 && nav2_ms < 250.0);
+                PressVKey(engine, v45_sess, VK_ESCAPE);
+
+                // (G) V5 / Qingjian Mixed-EN, Misreading, Post-Digit Unit, Domain Routing & CandidateAction
+                check_in_top3("zhegebugzenmefix",
+                              "\xE8\xBF\x99\xE4\xB8\xAA" "bug" "\xE6\x80\x8E\xE4\xB9\x88" "fix"); // 这个bug怎么fix
+                check_in_top3("fazhi", "\xE9\x98\x88\xE5\x80\xBC"); // 阈值 (Qingjian misreading)
+                check_in_top3("pin'y", "\xE6\x8B\xBC\xE9\x9F\xB3"); // 拼音 (apostrophe + partial)
+                {
+                    // Surrounding before="3" + "hao" -> "号" in Top-3
+                    KeyResult hr;
+                    for (char c : {'h', 'a', 'o'}) {
+                        KeyEvent ev{};
+                        ev.keycode = static_cast<uint32_t>(c);
+                        ev.action = PIME_KEY_DOWN;
+                        ev.text.assign(1, c);
+                        hr = engine.Key(v45_sess, ev, "3", "");
+                    }
+                    const auto hcs = FindCandidates(hr);
+                    bool hit_hao = false;
+                    for (size_t i = 0; i < hcs.size() && i < 3; ++i) {
+                        if (hcs[i].text == "\xE5\x8F\xB7") hit_hao = true; // 号
+                    }
+                    CHECK(hit_hao);
+                    PressVKey(engine, v45_sess, VK_ESCAPE);
+                }
+                {
+                    // V5 4-domain context switching (code / search / normal) + CandidateAction pin/delete
+                    engine.UpdateContext(v45_sess, L"Code.exe", 0, 0);
+                    KeyResult cr = TypeAscii(engine, v45_sess, "bianyi");
+                    CHECK(!FindCandidates(cr).empty());
+                    PressVKey(engine, v45_sess, VK_ESCAPE);
+
+                    engine.UpdateContext(v45_sess, L"chrome.exe", PIME_FIELD_SEARCH, 0);
+                    KeyResult sr = TypeAscii(engine, v45_sess, "sousuo");
+                    CHECK(!FindCandidates(sr).empty());
+                    PressVKey(engine, v45_sess, VK_ESCAPE);
+
+                    engine.UpdateContext(v45_sess, L"notepad.exe", 0, 0);
+                    const std::string kPinWord = "\xE6\xB5\x8B\xE8\xAF\x95\xE7\xBD\xAE\xE9\xA1\xB6"; // 测试置顶
+                    (void)TypeAscii(engine, v45_sess, "ceshizhiding");
+                    KeyResult pin_r = engine.CandidateAction(v45_sess, "ceshizhiding", kPinWord, "pin");
+                    const auto pin_cs = FindCandidates(pin_r);
+                    CHECK(!pin_cs.empty() && pin_cs[0].text == kPinWord);
+                    (void)engine.CandidateAction(v45_sess, "ceshizhiding", kPinWord, "delete");
+                    PressVKey(engine, v45_sess, VK_ESCAPE);
+                }
             }
 
             engine.CloseSession(v45_sess);

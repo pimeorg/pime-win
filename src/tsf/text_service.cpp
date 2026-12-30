@@ -4,6 +4,7 @@
 #include "tsf/text_service.h"
 
 #include <ctffunc.h>
+#include <inputscope.h>
 #include <msctf.h>
 #include <oleauto.h>
 #include <olectl.h>
@@ -39,8 +40,8 @@ constexpr wchar_t kNotifyClassName[] = L"PimeNotifyWindow";
 constexpr DWORD kLangBarSinkCookie = 0x50494D45;  // 'PIME'
 constexpr UINT kMenuSettings = 1;
 // How much text on each side of the caret the predict plugins see.
-constexpr ULONG kSurroundingBefore = 64;
-constexpr ULONG kSurroundingAfter = 32;
+constexpr ULONG kSurroundingBefore = 192;
+constexpr ULONG kSurroundingAfter = 96;
 // TSF has no caret sink: clicks, arrow keys and app-side edits reach us
 // through neither ITfThreadMgrEventSink nor the key sink, and ITfTextLayoutSink
 // only fires when the text layout changes. A timer reads the text around the
@@ -272,7 +273,7 @@ public:
     }
     STDMETHODIMP Deactivate() override {
         if (!thread_mgr_) return S_OK;
-        LeaveDocument();
+        LeaveDocument(true);
         if (minimize_hook_) {
             UnhookWinEvent(minimize_hook_);
             minimize_hook_ = nullptr;
@@ -557,7 +558,7 @@ public:
         if (FAILED(document_->GetTop(&top)) || top == context_) return;
         if (composition_) CancelComposition();
         context_ = top;
-        if (context_ && !session_) StartSession();
+        if (context_) StartSession();
     }
     STDMETHODIMP OnPushContext(ITfContext*) override {
         SyncTopContext();
@@ -1246,25 +1247,108 @@ private:
         }
     }
 
+    uint32_t DetectFieldType() {
+        if (!context_) return PIME_FIELD_TEXT;
+        uint32_t detected = PIME_FIELD_TEXT;
+        RequestEdit(
+            [&](TfEditCookie ec) {
+                TF_SELECTION sel{};
+                ULONG fetched = 0;
+                if (context_->GetSelection(ec, TF_DEFAULT_SELECTION, 1, &sel,
+                                           &fetched) != S_OK ||
+                    fetched == 0 || !sel.range) {
+                    return;
+                }
+                ComPtr<ITfRange> range;
+                range.Attach(sel.range);
+                static constexpr GUID kGuidPropInputScope = {
+                    0x1713dd5a, 0x68e7, 0x4a5b,
+                    {0x9a, 0xf6, 0x59, 0x2a, 0x59, 0x5c, 0x77, 0x8d}};
+                ComPtr<ITfReadOnlyProperty> prop;
+                if (FAILED(context_->GetAppProperty(kGuidPropInputScope,
+                                                    &prop)) ||
+                    !prop) {
+                    return;
+                }
+                VARIANT var;
+                VariantInit(&var);
+                if (SUCCEEDED(prop->GetValue(ec, range.Get(), &var)) &&
+                    var.vt == VT_UNKNOWN && var.punkVal) {
+                    ComPtr<ITfInputScope> scope;
+                    if (SUCCEEDED(var.punkVal->QueryInterface(
+                            IID_PPV_ARGS(&scope))) &&
+                        scope) {
+                        InputScope* scopes = nullptr;
+                        UINT count = 0;
+                        if (SUCCEEDED(
+                                scope->GetInputScopes(&scopes, &count)) &&
+                            scopes) {
+                            for (UINT i = 0; i < count; ++i) {
+                                switch (scopes[i]) {
+                                    case IS_URL:
+                                        detected = PIME_FIELD_URL;
+                                        break;
+                                    case IS_SEARCH:
+                                    case IS_SEARCH_INCREMENTAL:
+                                        detected = PIME_FIELD_SEARCH;
+                                        break;
+                                    case IS_EMAIL_SMTPEMAILADDRESS:
+                                    case IS_EMAIL_USERNAME:
+                                        detected = PIME_FIELD_EMAIL;
+                                        break;
+                                    case IS_PASSWORD:
+                                    case IS_NUMERIC_PIN:
+                                        detected = PIME_FIELD_PASSWORD;
+                                        break;
+                                    case IS_NUMBER:
+                                    case IS_NUMBER_FULLWIDTH:
+                                    case IS_CURRENCY_AMOUNT:
+                                    case IS_CURRENCY_AMOUNTANDSYMBOL:
+                                        detected = PIME_FIELD_NUMBER;
+                                        break;
+                                    case IS_TELEPHONE_FULLTELEPHONENUMBER:
+                                    case IS_TELEPHONE_LOCALNUMBER:
+                                        detected = PIME_FIELD_PHONE;
+                                        break;
+                                    default:
+                                        break;
+                                }
+                                if (detected != PIME_FIELD_TEXT) break;
+                            }
+                            CoTaskMemFree(scopes);
+                        }
+                    }
+                }
+                VariantClear(&var);
+            },
+            true);
+        return detected;
+    }
+
     void StartSession() {
-        if (!engine_ready_ || !context_ || session_) return;
-        app_ = ProcessImageName();
-        // Modern IMEs remember the Chinese/English state per application. The
-        // engine resolves it: a packaged host's own HKCU read is virtualized
-        // and would always miss.
-        bool chinese = chinese_;
-        // Page size comes from the chain (the format plugin declares it), so
-        // the shell asks for the engine's effective value.
-        session_ = IpcClient::Instance().OpenSession(
-            notify_hwnd_, app_, PIME_FIELD_TEXT, kHostCaps, 0, &chinese);
-        chinese_ = chinese;
-        SetOpenClose(chinese_);
-        UpdateLangBar();
+        if (!engine_ready_ || !context_) return;
+        const uint32_t ft = DetectFieldType();
+        if (!session_) {
+            app_ = ProcessImageName();
+            field_type_ = ft;
+            bool chinese = chinese_;
+            session_ = IpcClient::Instance().OpenSession(
+                notify_hwnd_, app_, field_type_, kHostCaps, 0, &chinese);
+            chinese_ = chinese;
+            SetOpenClose(chinese_);
+            UpdateLangBar();
+            if (session_) {
+                WriteLog(LogLevel::Info, "tsf",
+                         "session " + std::to_string(session_) + " for " +
+                             ToUtf8(app_));
+            }
+        } else if (ft != field_type_) {
+            field_type_ = ft;
+            IpcClient::Instance().UpdateContext(session_, app_, field_type_,
+                                                kHostCaps);
+        }
         if (session_) {
             IpcClient::Instance().Focus(session_, true);
-            WriteLog(LogLevel::Info, "tsf",
-                     "session " + std::to_string(session_) + " for " +
-                         ToUtf8(app_));
             reported_before_.clear();
             reported_after_.clear();
             reported_valid_ = false;
@@ -1280,17 +1364,19 @@ private:
         }
     }
 
-    void LeaveDocument() {
+    void LeaveDocument(bool close_session = false) {
         if (composition_) CancelComposition();
         if (notify_hwnd_) KillTimer(notify_hwnd_, kSurroundingTimer);
         if (session_) {
-            // The engine flushes what it owns (an address in the strip) in its
-            // reply; apply it while the old document is still reachable.
             std::vector<UiCommand> commands;
             IpcClient::Instance().Focus(session_, false, &commands);
             ApplyCommands(commands);
-            IpcClient::Instance().CloseSession(session_);
-            session_ = 0;
+            if (close_session) {
+                IpcClient::Instance().CloseSession(session_);
+                session_ = 0;
+            } else {
+                IpcClient::Instance().Reset(session_);
+            }
         }
         composition_.Reset();
         composition_range_.Reset();
@@ -1854,6 +1940,7 @@ private:
     bool engine_ready_ = false;
     int engine_ready_ticks_ = 0;
     std::wstring app_;
+    uint32_t field_type_ = PIME_FIELD_TEXT;
     Settings settings_;
     bool chinese_ = true;
     bool updating_open_close_ = false;

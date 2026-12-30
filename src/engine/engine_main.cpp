@@ -876,6 +876,74 @@ struct EngineUi final : CandidateWindow::Delegate {
         }
         ApplyLocal(session, CoreEngine::Instance().Select(session, index));
     }
+    void OnCandidateContext(int slot, POINT screen) override {
+        if (!g_shown || slot < 0) return;
+        const SessionId session = g_shown;
+        std::wstring wide_word;
+        std::string raw_code;
+        {
+            std::lock_guard<std::mutex> lock(g_state_mutex);
+            const auto it = g_ui.find(session);
+            if (it == g_ui.end()) return;
+            const SessionUi& ui = it->second;
+            if (static_cast<size_t>(slot) >= ui.items.size()) return;
+            wide_word = ui.items[static_cast<size_t>(slot)].text;
+            raw_code = ui.composition;
+        }
+        if (wide_word.empty()) return;
+
+        HMENU menu = CreatePopupMenu();
+        if (!menu) return;
+        constexpr UINT kCmdPin = 1;
+        constexpr UINT kCmdDemote = 2;
+        constexpr UINT kCmdDelete = 3;
+        constexpr UINT kCmdCopy = 4;
+        const bool has_code = !raw_code.empty();
+        AppendMenuW(menu, has_code ? MF_STRING : (MF_STRING | MF_GRAYED),
+                    kCmdPin, L"置顶该词");
+        AppendMenuW(menu, has_code ? MF_STRING : (MF_STRING | MF_GRAYED),
+                    kCmdDemote, L"降低该词权重");
+        AppendMenuW(menu, has_code ? MF_STRING : (MF_STRING | MF_GRAYED),
+                    kCmdDelete, L"从用户词典删除");
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, kCmdCopy, L"复制候选词");
+
+        HWND owner = g_window.hwnd();
+        const UINT cmd = TrackPopupMenu(
+            menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY | TPM_NOANIMATION,
+            screen.x, screen.y, 0, owner, nullptr);
+        DestroyMenu(menu);
+        if (owner) PostMessageW(owner, WM_NULL, 0, 0);
+        if (cmd == 0) return;
+
+        if (cmd == kCmdCopy) {
+            if (OpenClipboard(owner)) {
+                EmptyClipboard();
+                const size_t bytes = (wide_word.size() + 1) * sizeof(wchar_t);
+                if (HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes)) {
+                    if (void* dst = GlobalLock(mem)) {
+                        std::memcpy(dst, wide_word.c_str(), bytes);
+                        GlobalUnlock(mem);
+                        if (!SetClipboardData(CF_UNICODETEXT, mem)) {
+                            GlobalFree(mem);
+                        }
+                    } else {
+                        GlobalFree(mem);
+                    }
+                }
+                CloseClipboard();
+            }
+            return;
+        }
+
+        const char* act = (cmd == kCmdPin)      ? "pin"
+                          : (cmd == kCmdDemote) ? "demote"
+                          : (cmd == kCmdDelete) ? "delete"
+                                                : "";
+        if (!act[0]) return;
+        ApplyLocal(session, CoreEngine::Instance().CandidateAction(
+                                session, raw_code, ToUtf8(wide_word), act));
+    }
     void OnPageRequested(int direction) override {
         if (!g_shown || direction == 0) return;
         const SessionId session = g_shown;
@@ -888,7 +956,11 @@ struct EngineUi final : CandidateWindow::Delegate {
                 if (ui.page == 0) return;
                 --ui.page;
             } else {
-                if (!ui.has_next && ui.all_items.size() < 64) return;
+                if (!ui.has_next &&
+                    ui.all_items.size() <
+                        CoreEngine::Instance().prefetch_budget()) {
+                    return;
+                }
                 ++ui.page;
             }
         }
@@ -1457,6 +1529,7 @@ void HandleMessage(Client* client, const Message& request) {
             bool toggle_mode = false;
             bool toggle_target = false;
             bool literal = false;
+            bool force_literal = false;
             const bool space_selects = CoreEngine::Instance().space_selects();
             const bool number_selects = CoreEngine::Instance().number_selects();
             const bool inline_digits = CoreEngine::Instance().inline_digits();
@@ -1590,16 +1663,43 @@ void HandleMessage(Client* client, const Message& request) {
                         } else if (list_up && !ctrl && !alt &&
                                    (is_explicit_page_prev ||
                                     is_explicit_page_next)) {
+                            const uint32_t pref_budget =
+                                CoreEngine::Instance().prefetch_budget();
+                            const bool single_page =
+                                (ui.page == 0 && !ui.has_next &&
+                                 ui.all_items.size() < pref_budget);
+                            bool top_is_ascii = !ui.items.empty() &&
+                                                !ui.items[0].text.empty();
+                            if (top_is_ascii) {
+                                for (wchar_t wc : ui.items[0].text) {
+                                    if (wc >= 0x80) {
+                                        top_is_ascii = false;
+                                        break;
+                                    }
+                                }
+                            }
                             if (is_explicit_page_prev) {
                                 if (ui.page == 0) {
-                                    handled_locally = true;
+                                    if (single_page && top_is_ascii &&
+                                        is_minus_page && event.text == "-") {
+                                        force_literal = true;
+                                        event.keycode = '-';
+                                    } else {
+                                        handled_locally = true;
+                                    }
                                 } else {
                                     page_step = -1;
                                     --ui.page;
                                 }
                             } else if (!ui.has_next &&
-                                       ui.all_items.size() < 64) {
-                                handled_locally = true;
+                                       ui.all_items.size() < pref_budget) {
+                                if (single_page && top_is_ascii &&
+                                    is_equal_page && event.text == "=") {
+                                    force_literal = true;
+                                    event.keycode = '=';
+                                } else {
+                                    handled_locally = true;
+                                }
                             } else {
                                 page_step = 1;
                                 ++ui.page;
@@ -1685,7 +1785,9 @@ void HandleMessage(Client* client, const Message& request) {
                                             // the Pinyin caret left immediately!
                                         }
                                     } else if (!ui.has_next &&
-                                               ui.all_items.size() < 64) {
+                                               ui.all_items.size() <
+                                                   CoreEngine::Instance()
+                                                       .prefetch_budget()) {
                                         handled_locally = true;
                                     } else {
                                         page_step = 1;
@@ -1707,7 +1809,9 @@ void HandleMessage(Client* client, const Message& request) {
                                     }
                                 } else if (event.keycode == pg_next) {
                                     if (!ui.has_next &&
-                                        ui.all_items.size() < 64) {
+                                        ui.all_items.size() <
+                                            CoreEngine::Instance()
+                                                .prefetch_budget()) {
                                         handled_locally = true;
                                     } else {
                                         page_step = 1;
@@ -1738,7 +1842,9 @@ void HandleMessage(Client* client, const Message& request) {
                                             handled_locally = true;
                                         }
                                     } else if (!ui.has_next &&
-                                               ui.all_items.size() < 64) {
+                                               ui.all_items.size() <
+                                                   CoreEngine::Instance()
+                                                       .prefetch_budget()) {
                                         handled_locally = true;
                                     } else {
                                         page_step = 1;
@@ -1766,8 +1872,14 @@ void HandleMessage(Client* client, const Message& request) {
                             if (list_up && slot < ui.items.size()) {
                                 pick = true;
                                 pick_index = ui.page_start + slot;
+                            } else if (!inline_digits && list_up) {
+                                event.modifiers = 4;
+                                event.keycode =
+                                    static_cast<uint32_t>('0' + digit);
+                                event.text.assign(
+                                    1, static_cast<char>('0' + digit));
                             } else {
-                                handled_locally = true;  // no such slot on this page
+                                handled_locally = true;
                             }
                         } else if (v_mode && ui.candidates_up &&
                                    !ui.items.empty() && event.text.size() == 1 &&
@@ -1794,7 +1906,7 @@ void HandleMessage(Client* client, const Message& request) {
                     // Keys go to the chain as-is; plugins decide what they
                     // mean, and the core replays a Space first when a plugin
                     // asks to commit a preedit (precommit).
-                    literal = false;
+                    literal = force_literal;
                     if (check_right_edge_after_key) {
                         ui.preedit_edge_tick = 1;  // armed; stamped after ApplyCommands
                     }

@@ -113,6 +113,12 @@ public:
                   const std::string& before, const std::string& after,
                   bool literal = false, int32_t selected_index = -1);
     KeyResult Select(SessionId session, uint32_t index);
+    // Candidate context-menu action ("pin", "demote", "delete"): updates the
+    // user dictionary store, bumps usr_ver for live V5 reload, and refreshes
+    // the active candidate list when composing.
+    KeyResult CandidateAction(SessionId session, const std::string& raw_code,
+                              const std::string& word,
+                              const std::string& action);
     // Clipboard events: the host reads the platform clipboard and the chain's
     // plugins keep the history and build the list. UPDATE records `text`,
     // OPEN asks for the candidate list, CLOSE dismisses it.
@@ -149,6 +155,7 @@ public:
 
     // Effective values of the active generation, owned by the plugins.
     uint32_t page_size() const;
+    uint32_t prefetch_budget() const;
     bool default_chinese() const;
     bool remember_app_mode() const;
     bool space_selects() const;

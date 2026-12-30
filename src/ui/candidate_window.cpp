@@ -564,6 +564,7 @@ void CandidateWindow::Destroy() {
     items_.clear();
     layout_cache_.clear();
     clip_hl_cache_.clear();
+    cand_diff_cache_.clear();
     star_filled_geo_.Reset();
     star_hollow_geo_.Reset();
     eye_geo_.Reset();
@@ -753,6 +754,7 @@ void CandidateWindow::CreateFormats() {
     if (!dwrite_) return;
     layout_cache_.clear();
     clip_hl_cache_.clear();
+    cand_diff_cache_.clear();
     preedit_layout_.Reset();
     for (int i = 0; i < 9; ++i) {
         digit_label_layouts_h_[i].Reset();
@@ -1365,7 +1367,8 @@ void CandidateWindow::LayoutCandidates() {
                                    kShadowMargin + 6.0f + widest, y + row - 1.0f);
             y += row;
         }
-        card_width_ = std::min(widest + 12.0f, max_card_w);
+        const float quant_v_w = std::ceil((widest + 12.0f) / 16.0f) * 16.0f;
+        card_width_ = std::min(quant_v_w, max_card_w);
         card_height_ = (y - top) + footer_height + 6.0f;
         if (footer) {
             const float hit_top = y + 3.0f;
@@ -1433,8 +1436,10 @@ void CandidateWindow::LayoutCandidates() {
         }
         const float pre_need =
             preedit_offset > 0.0f ? std::min(preedit_w + 22.0f, max_card_w) : 0.0f;
-        card_width_ =
-            std::min(max_card_w, std::max(x + 8.0f - kShadowMargin, pre_need));
+        const float raw_card_w = std::max(x + 8.0f - kShadowMargin, pre_need);
+        const float quant_card_w =
+            url_ ? raw_card_w : (std::ceil(raw_card_w / 16.0f) * 16.0f);
+        card_width_ = std::min(max_card_w, quant_card_w);
         card_height_ = preedit_offset + row + 4.0f;
     }
 
@@ -1597,6 +1602,7 @@ bool CandidateWindow::EnsureTargets(float width_dip, float height_dip) {
         brush_.Reset();
         hi_brush_.Reset();
         clip_hl_cache_.clear();
+        cand_diff_cache_.clear();
         thumbnails_.clear();
         for (auto& b : backdrops_) {
             b.w = b.h = b.dpi = 0;
@@ -2022,6 +2028,7 @@ void CandidateWindow::PaintClipboard(ID2D1SolidColorBrush* brush) {
     if (!hi_brush_) {
         target_->CreateSolidColorBrush(palette.accent, &hi_brush_);
         clip_hl_cache_.clear();
+        cand_diff_cache_.clear();
     } else {
         hi_brush_->SetColor(palette.accent);
     }
@@ -2911,6 +2918,74 @@ void CandidateWindow::Paint() {
                 }
             }
             IDWriteTextLayout* body_layout = box.text_layout.Get();
+            ComPtr<IDWriteTextLayout> diff_layout;
+            if (!badge_ && !url_ && i > 0 && !items_[0].item.text.empty() &&
+                box.item.text.size() >= 2 &&
+                box.item.text.size() == items_[0].item.text.size() &&
+                box.item.text != items_[0].item.text && dwrite_ && text_format_) {
+                const std::wstring& ref = items_[0].item.text;
+                const std::wstring& cur = box.item.text;
+                bool has_shared_cjk = false;
+                bool has_diff = false;
+                for (size_t ci = 0; ci < cur.size(); ++ci) {
+                    if (cur[ci] == ref[ci]) {
+                        if (cur[ci] >= 0x2E80) has_shared_cjk = true;
+                    } else {
+                        has_diff = true;
+                    }
+                }
+                if (has_shared_cjk && has_diff) {
+                    if (!hi_brush_) {
+                        target_->CreateSolidColorBrush(palette.accent, &hi_brush_);
+                        clip_hl_cache_.clear();
+                        cand_diff_cache_.clear();
+                    } else {
+                        hi_brush_->SetColor(palette.accent);
+                    }
+                    if (hi_brush_) {
+                        IDWriteTextFormat* tf =
+                            (is_selected && text_bold_format_)
+                                ? text_bold_format_.Get()
+                                : text_format_.Get();
+                        const float box_h =
+                            vertical_ ? (row_height_ - 2.0f) : (row_height_ - 4.0f);
+                        const float max_w = std::max(48.0f, box.text_width + 8.0f);
+                        LayoutCacheKey dkey;
+                        dkey.format = tf;
+                        dkey.w_q = static_cast<int32_t>(std::lround(max_w * 4.0f));
+                        dkey.h_q = static_cast<int32_t>(std::lround(box_h * 4.0f));
+                        dkey.text.reserve(cur.size() + 1 + ref.size());
+                        dkey.text.append(cur);
+                        dkey.text.push_back(L'\x01');
+                        dkey.text.append(ref);
+                        const auto dit = cand_diff_cache_.find(dkey);
+                        if (dit != cand_diff_cache_.end()) {
+                            diff_layout = dit->second;
+                        } else if (SUCCEEDED(dwrite_->CreateTextLayout(
+                                       cur.c_str(),
+                                       static_cast<UINT32>(cur.size()), tf,
+                                       static_cast<float>(dkey.w_q) * 0.25f,
+                                       static_cast<float>(dkey.h_q) * 0.25f,
+                                       &diff_layout))) {
+                            for (size_t ci = 0; ci < cur.size(); ++ci) {
+                                if (cur[ci] != ref[ci]) {
+                                    const DWRITE_TEXT_RANGE rng{
+                                        static_cast<UINT32>(ci), 1u};
+                                    diff_layout->SetFontWeight(
+                                        DWRITE_FONT_WEIGHT_SEMI_BOLD, rng);
+                                    diff_layout->SetDrawingEffect(
+                                        hi_brush_.Get(), rng);
+                                }
+                            }
+                            if (cand_diff_cache_.size() >= 256) {
+                                cand_diff_cache_.clear();
+                            }
+                            cand_diff_cache_.emplace(std::move(dkey), diff_layout);
+                        }
+                        if (diff_layout) body_layout = diff_layout.Get();
+                    }
+                }
+            }
             if (body_layout) {
                 brush->SetColor(palette.text);
                 target_->DrawTextLayout(D2D1::Point2F(x, box.rect.top),
@@ -2973,6 +3048,7 @@ void CandidateWindow::Paint() {
     if (FAILED(hr)) {
         thumbnails_.clear();
         clip_hl_cache_.clear();
+        cand_diff_cache_.clear();
         for (auto& b : backdrops_) {
             b.w = b.h = b.dpi = 0;
             b.bitmap.Reset();
@@ -3291,10 +3367,17 @@ LRESULT CandidateWindow::HandleMessage(HWND hwnd, UINT message, WPARAM wparam,
             return 0;
         }
         case WM_RBUTTONUP: {
-            if (!clipboard_ || !delegate_) return 0;
+            if (!delegate_) return 0;
             const int hit = HitTest(GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam));
             POINT screen{GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
             ClientToScreen(hwnd_, &screen);
+            if (!clipboard_) {
+                if (!badge_ && !url_ && hit >= 0 &&
+                    static_cast<size_t>(hit) < items_.size()) {
+                    delegate_->OnCandidateContext(hit, screen);
+                }
+                return 0;
+            }
             suppress_deactivate_close_ = true;
             if (preview_open_) {
                 delegate_->OnClipboardContext(preview_index_, screen);

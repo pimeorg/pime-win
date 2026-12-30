@@ -60,8 +60,6 @@ bool IsSyllable(std::string_view text) {
     return table.count(text) != 0;
 }
 
-// Whole-string UTF-8 check; rejects overlongs and surrogates cheaply enough
-// for the handful of entries a person can type.
 bool ValidUtf8(std::string_view text) {
     size_t i = 0;
     while (i < text.size()) {
@@ -106,7 +104,7 @@ bool NormalizeUserCode(std::string_view input, std::string* out) {
         if (!((c >= 'a' && c <= 'z') || c == '\'')) return false;
         code.push_back(c);
     }
-    if (code.empty() || code.size() > kMaxCodeBytes) return false;
+    if (code.empty()) return false;
     *out = std::move(code);
     return true;
 }
@@ -114,10 +112,6 @@ bool NormalizeUserCode(std::string_view input, std::string* out) {
 bool ValidateUserWord(const UserWord& word, std::string* error) {
     if (word.code.empty()) {
         *error = "拼音码不能为空";
-        return false;
-    }
-    if (word.code.size() > kMaxCodeBytes) {
-        *error = "拼音码太长";
         return false;
     }
     for (char c : word.code) {
@@ -128,10 +122,6 @@ bool ValidateUserWord(const UserWord& word, std::string* error) {
     }
     if (word.word.empty()) {
         *error = "词不能为空";
-        return false;
-    }
-    if (word.word.size() > kMaxWordBytes) {
-        *error = "词太长";
         return false;
     }
     if (!ValidUtf8(word.word)) {
@@ -148,15 +138,12 @@ bool ValidateUserWord(const UserWord& word, std::string* error) {
         *error = "权重需在 1 到 1000000 之间";
         return false;
     }
-    if (MakeUserDictKey(word.code, word.word).size() >= kMaxDictKeyBytes) {
-        *error = "拼音码与词合计太长";
-        return false;
-    }
     return true;
 }
 
 std::string MakeUserDictKey(const std::string& code, const std::string& word) {
     std::string key(kUserDictPrefix);
+    key.reserve(key.size() + code.size() + 1 + word.size());
     key += code;
     key.push_back(kUserDictSep);
     key += word;

@@ -14,8 +14,8 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
-
 #include "common/chain_file.h"
 #include "common/log.h"
 #include "common/store_key.h"
@@ -116,8 +116,86 @@ pime_status DeleteStoreWhere(
         }
     }
     return status;
+    return status;
 }
 
+// Reclaims disk space from obsolete <data_dir>\plugins\<id>\<old-ver> caches
+// that are no longer referenced by any bundled or user-customized scheme.
+void PruneObsoleteInstalledPlugins(const std::wstring& resources_dir,
+                                   const std::wstring& data_dir) {
+    if (data_dir.empty()) return;
+    const std::wstring installed_root = PathJoin(data_dir, L"plugins");
+    if (!DirectoryExists(installed_root)) return;
+
+    std::unordered_set<std::string> active;
+    for (const SchemeInfo& scheme : ListSchemePackages(resources_dir, data_dir)) {
+        for (const PluginMeta& meta :
+             LoadPluginCatalog(PathJoin(scheme.dir, L"plugins"))) {
+            if (!meta.id.empty() && !meta.version.empty()) {
+                active.insert(meta.id + "\x1f" + meta.version);
+            }
+        }
+        const std::wstring chain_path =
+            SchemeChainPath(resources_dir, data_dir, scheme.id);
+        ChainDoc doc;
+        if (!chain_path.empty() && ReadChainFile(chain_path, &doc, nullptr)) {
+            for (const auto& p : doc.plugins) {
+                if (!p.id.empty() && !p.version.empty()) {
+                    active.insert(p.id + "\x1f" + p.version);
+                }
+            }
+            for (const auto& p : doc.disabled) {
+                if (!p.id.empty() && !p.version.empty()) {
+                    active.insert(p.id + "\x1f" + p.version);
+                }
+            }
+        }
+    }
+    if (active.empty()) return;
+
+    WIN32_FIND_DATAW id_fd{};
+    HANDLE h_id = FindFirstFileW(PathJoin(installed_root, L"*").c_str(), &id_fd);
+    if (h_id == INVALID_HANDLE_VALUE) return;
+    int pruned = 0;
+    do {
+        if ((id_fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) continue;
+        if (id_fd.cFileName[0] == L'.') continue;
+        const std::string plugin_id = ToUtf8(id_fd.cFileName);
+        const std::wstring plugin_dir = PathJoin(installed_root, id_fd.cFileName);
+
+        WIN32_FIND_DATAW ver_fd{};
+        HANDLE h_ver = FindFirstFileW(PathJoin(plugin_dir, L"*").c_str(), &ver_fd);
+        if (h_ver == INVALID_HANDLE_VALUE) continue;
+        do {
+            if (ver_fd.cFileName[0] == L'.') continue;
+            const std::wstring entry_name(ver_fd.cFileName);
+            const std::wstring full_entry = PathJoin(plugin_dir, entry_name);
+            if ((ver_fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+                const std::string key = plugin_id + "\x1f" + ToUtf8(entry_name);
+                if (active.count(key) == 0) {
+                    if (DeleteDirectory(full_entry)) ++pruned;
+                    DeleteFileW((full_entry + L".codehash").c_str());
+                }
+            } else if (entry_name.size() > 9 &&
+                       entry_name.compare(entry_name.size() - 9, 9,
+                                          L".codehash") == 0) {
+                const std::wstring ver_stem =
+                    entry_name.substr(0, entry_name.size() - 9);
+                const std::string key = plugin_id + "\x1f" + ToUtf8(ver_stem);
+                if (active.count(key) == 0) {
+                    DeleteFileW(full_entry.c_str());
+                }
+            }
+        } while (FindNextFileW(h_ver, &ver_fd));
+        FindClose(h_ver);
+    } while (FindNextFileW(h_id, &id_fd));
+    FindClose(h_id);
+    if (pruned > 0) {
+        WriteLog(LogLevel::Info, "plugins",
+                 "pruned " + std::to_string(pruned) +
+                     " obsolete cached plugin version(s)");
+    }
+}
 // pime-core stores paths as narrow strings and hands them to
 // std::filesystem, which interprets narrow strings in the ANSI code page.
 // ASCII paths round-trip unchanged; anything else is passed as an 8.3 path.
@@ -486,28 +564,79 @@ struct CoreEngine::Impl {
         pime_status status = pime_generation_build(
             instance, bytes.data(), static_cast<uint32_t>(bytes.size()), &built);
         if (status != PIME_OK) {
-            // If a user's stale custom.cbor references plugins removed in an
-            // upgraded scheme (e.g. V4 streamlined chain), fall back cleanly to
-            // the shipped scheme chain instead of refusing to start.
             const std::wstring shipped_fallback = SchemeChainPath(
                 config.resources_dir, L"", ChainStem(chain));
             std::vector<uint8_t> fallback_bytes;
             if (!shipped_fallback.empty() && shipped_fallback != path &&
                 ReadFileBytes(shipped_fallback, &fallback_bytes)) {
-                WriteLog(LogLevel::Warn, "chain",
-                         "stale user chain for " + chain + " (" +
-                             pime_status_string(status) +
-                             "), migrating to shipped scheme");
-                // Archive stale custom.cbor so PIME Settings UI immediately opens
-                // the upgraded chain and future user setting toggles take effect!
-                const std::wstring archived = path + L".stale";
-                MoveFileExW(path.c_str(), archived.c_str(),
-                            MOVEFILE_REPLACE_EXISTING);
-                bytes = std::move(fallback_bytes);
-                built = 0;
-                status = pime_generation_build(
-                    instance, bytes.data(),
-                    static_cast<uint32_t>(bytes.size()), &built);
+                // Non-destructive custom.cbor repair: preserve user plugin
+                // settings and disabled choices onto the shipped topology
+                // instead of wiping custom.cbor on transient version changes!
+                ChainDoc user_doc, shipped_doc;
+                bool repaired_in_place = false;
+                if (ReadChainFile(path, &user_doc, nullptr) &&
+                    ReadChainFile(shipped_fallback, &shipped_doc, nullptr)) {
+                    CopyFileW(path.c_str(), (path + L".bak").c_str(), FALSE);
+                    std::unordered_map<std::string, const ChainPlugin*> u_active;
+                    std::unordered_map<std::string, const ChainPlugin*> u_disabled;
+                    for (const auto& up : user_doc.plugins) u_active[up.id] = &up;
+                    for (const auto& dp : user_doc.disabled) u_disabled[dp.id] = &dp;
+
+                    ChainDoc merged;
+                    merged.base = shipped_doc.base.empty() ? stem : shipped_doc.base;
+                    for (ChainPlugin sp : shipped_doc.plugins) {
+                        const ChainPlugin* src_u = nullptr;
+                        bool was_disabled = false;
+                        if (auto dit = u_disabled.find(sp.id); dit != u_disabled.end()) {
+                            src_u = dit->second;
+                            was_disabled = true;
+                        } else if (auto ait = u_active.find(sp.id); ait != u_active.end()) {
+                            src_u = ait->second;
+                        }
+                        if (src_u) {
+                            for (const auto& us : src_u->settings) {
+                                bool matched = false;
+                                for (auto& ss : sp.settings) {
+                                    if (ss.key == us.key) {
+                                        ss.value = us.value;
+                                        matched = true;
+                                        break;
+                                    }
+                                }
+                                if (!matched) sp.settings.push_back(us);
+                            }
+                        }
+                        if (was_disabled) merged.disabled.push_back(std::move(sp));
+                        else merged.plugins.push_back(std::move(sp));
+                    }
+                    std::vector<uint8_t> merged_bytes;
+                    if (WriteChainFile(path, merged, nullptr) &&
+                        ReadFileBytes(path, &merged_bytes)) {
+                        built = 0;
+                        status = pime_generation_build(
+                            instance, merged_bytes.data(),
+                            static_cast<uint32_t>(merged_bytes.size()), &built);
+                        if (status == PIME_OK) {
+                            bytes = std::move(merged_bytes);
+                            repaired_in_place = true;
+                            WriteLog(LogLevel::Info, "chain",
+                                     "non-destructively repaired custom.cbor for " +
+                                         chain);
+                        }
+                    }
+                }
+                if (!repaired_in_place) {
+                    WriteLog(LogLevel::Warn, "chain",
+                             "corrupt user chain for " + chain + " (" +
+                                 pime_status_string(status) +
+                                 "), falling back to shipped scheme");
+                    CopyFileW(path.c_str(), (path + L".bak").c_str(), FALSE);
+                    bytes = std::move(fallback_bytes);
+                    built = 0;
+                    status = pime_generation_build(
+                        instance, bytes.data(),
+                        static_cast<uint32_t>(bytes.size()), &built);
+                }
             }
         }
         if (status != PIME_OK) {
@@ -556,7 +685,7 @@ struct CoreEngine::Impl {
                 core, format, static_cast<uint32_t>(std::strlen(format)),
                 page_key, static_cast<uint32_t>(std::strlen(page_key)), &value,
                 &found) == PIME_OK &&
-            found && value > 0 && value <= 64) {
+            found && value > 0) {
             page_size = static_cast<uint32_t>(value);
         } else {
             page_size = 5;
@@ -613,6 +742,8 @@ struct CoreEngine::Impl {
             return false;
         }
         InitLog(config.data_dir);
+        PruneStaleLogs(config.data_dir);
+        PruneObsoleteInstalledPlugins(config.resources_dir, config.data_dir);
         WriteLog(LogLevel::Info, "engine",
                  "start resources=" + ToUtf8(config.resources_dir));
 
@@ -620,6 +751,7 @@ struct CoreEngine::Impl {
         // window; opt out of Windows 11 EcoQoS E-core throttling so interactive
         // keystrokes always schedule onto full-speed cores.
         SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
         PROCESS_POWER_THROTTLING_STATE power_throttling{};
         power_throttling.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
         power_throttling.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
@@ -891,6 +1023,7 @@ bool CoreEngine::Start(const EngineConfig& config) {
         impl_->running = true;
     }
     impl_->worker = std::thread([this] { impl_->WorkerMain(); });
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
 
     bool ok = false;
     impl_->Run([&] { ok = impl_->Initialize(); });
@@ -1091,6 +1224,83 @@ KeyResult CoreEngine::Select(SessionId id, uint32_t index) {
         impl_->capturing = false;
 
         result.handled = status == PIME_OK;
+        result.commands = std::move(impl_->capture);
+        impl_->capture.clear();
+        CollapseCommits(&result.commands);
+    });
+    return result;
+}
+
+KeyResult CoreEngine::CandidateAction(SessionId id,
+                                      const std::string& raw_code,
+                                      const std::string& word,
+                                      const std::string& action) {
+    KeyResult result;
+    if (!impl_ || !impl_->ready || word.empty()) return result;
+
+    std::string clean_code;
+    clean_code.reserve(raw_code.size());
+    for (unsigned char ch : raw_code) {
+        if (ch >= 'A' && ch <= 'Z') {
+            clean_code.push_back(static_cast<char>(ch - 'A' + 'a'));
+        } else if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')) {
+            clean_code.push_back(static_cast<char>(ch));
+        }
+    }
+    if (clean_code.empty()) return result;
+
+    if (action == "delete") {
+        UserDictReply del_reply;
+        UserDictDelete(clean_code, word, &del_reply);
+    }
+
+    impl_->Run([&] {
+        const char* alias = kNeuralDictAlias;
+        uint32_t alias_len = kNeuralDictAliasLen;
+        ResolveUserDictAlias(impl_->core, &alias, &alias_len);
+        const std::string key = MakeUserDictKey(clean_code, word);
+
+        if (action == "pin") {
+            const char val[] = "50:pin";
+            (void)pime_core_store_set(
+                impl_->core, alias, alias_len, key.data(),
+                static_cast<uint32_t>(key.size()), val, sizeof(val) - 1);
+        } else if (action == "demote") {
+            const char val[] = "-1:demote";
+            (void)pime_core_store_set(
+                impl_->core, alias, alias_len, key.data(),
+                static_cast<uint32_t>(key.size()), val, sizeof(val) - 1);
+        } else if (action == "delete") {
+            int deleted = 0;
+            (void)pime_core_store_del(
+                impl_->core, alias, alias_len, key.data(),
+                static_cast<uint32_t>(key.size()), &deleted);
+        } else {
+            return;
+        }
+        BumpNeuralUserDictVersion(impl_->core, alias, alias_len);
+
+        Session* session = impl_->Find(id);
+        if (!session) return;
+        pime_core_candidate_budget(
+            session->session,
+            session->browsing ? impl_->config.candidate_budget
+                              : impl_->config.prefetch_budget);
+        pime_key_event refresh_key{};
+        refresh_key.size = sizeof(refresh_key);
+        refresh_key.version = PIME_ABI_MAJOR;
+        refresh_key.keycode = PIME_KEY_UNKNOWN;
+        refresh_key.action = PIME_KEY_DOWN;
+        refresh_key.time_ms = GetTickCount64();
+
+        impl_->capture.clear();
+        impl_->capturing = true;
+        int handled = 0;
+        (void)pime_core_key(session->session, &refresh_key, &handled);
+        pime_core_pump(impl_->core);
+        impl_->capturing = false;
+
+        result.handled = true;
         result.commands = std::move(impl_->capture);
         impl_->capture.clear();
         CollapseCommits(&result.commands);
@@ -1348,6 +1558,10 @@ void CoreEngine::ReloadActiveChain() {
 
 uint32_t CoreEngine::page_size() const {
     return impl_ ? impl_->page_size : 5;
+}
+
+uint32_t CoreEngine::prefetch_budget() const {
+    return impl_ ? impl_->config.prefetch_budget : 128;
 }
 
 bool CoreEngine::default_chinese() const {

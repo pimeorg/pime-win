@@ -44,6 +44,10 @@ public:
         virtual void OnCandidatePicked(int slot) = 0;
         virtual void OnPageRequested(int direction) = 0;  // -1 previous, +1 next
         virtual void OnModeToggled() = 0;
+        virtual void OnCandidateContext(int slot, POINT screen) {
+            (void)slot;
+            (void)screen;
+        }
         // Clipboard panel callbacks.
         virtual void OnClipboardPicked(int index) { (void)index; }
         virtual void OnClipboardClicked(int index, bool ctrl, bool shift,
@@ -295,6 +299,9 @@ private:
     std::unordered_map<LayoutCacheKey, Microsoft::WRL::ComPtr<IDWriteTextLayout>,
                        LayoutCacheKeyHash>
         clip_hl_cache_;
+    std::unordered_map<LayoutCacheKey, Microsoft::WRL::ComPtr<IDWriteTextLayout>,
+                       LayoutCacheKeyHash>
+        cand_diff_cache_;
 
     // Cached unit icon geometries (centered at origin) to avoid per-frame COM
     // PathGeometry creation & tessellation in Direct2D software rendering.
