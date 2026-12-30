@@ -853,12 +853,13 @@ bool DecodeClipFields(const std::string& text, ClipFields* out) {
     }
     return !out->empty();
 }
-
 ClipFields ClipFieldsFrom(const ClipMeta& meta) {
     ClipFields f;
     Put(&f, "id", meta.id);
     Put(&f, "kind", meta.kind);
     Put(&f, "sub", meta.sub);
+    Put(&f, "lang", meta.lang);
+    Put(&f, "otp", meta.otp);
     Put(&f, "text", meta.text);
     Put(&f, "preview", meta.preview);
     Put(&f, "text_file", meta.text_file);
@@ -874,6 +875,7 @@ ClipFields ClipFieldsFrom(const ClipMeta& meta) {
     Put(&f, "url", meta.url);
     Put(&f, "url_title", meta.url_title);
     Put(&f, "ocr", meta.ocr);
+    PutNumber(&f, "hcat", meta.hcat);
     PutNumber(&f, "img_w", meta.img_w);
     PutNumber(&f, "img_h", meta.img_h);
     PutNumber(&f, "fc", meta.file_count);
@@ -890,6 +892,8 @@ ClipMeta ClipMetaFrom(const ClipFields& fields) {
     meta.id = WideValue(fields, "id");
     meta.kind = WideValue(fields, "kind");
     meta.sub = WideValue(fields, "sub");
+    meta.lang = WideValue(fields, "lang");
+    meta.otp = WideValue(fields, "otp");
     meta.text = WideValue(fields, "text");
     meta.preview = WideValue(fields, "preview");
     meta.text_file = WideValue(fields, "text_file");
@@ -905,6 +909,7 @@ ClipMeta ClipMetaFrom(const ClipFields& fields) {
     meta.url = WideValue(fields, "url");
     meta.url_title = WideValue(fields, "url_title");
     meta.ocr = WideValue(fields, "ocr");
+    meta.hcat = U32Value(fields, "hcat");
     meta.img_w = U32Value(fields, "img_w");
     meta.img_h = U32Value(fields, "img_h");
     meta.file_count = U32Value(fields, "fc");
@@ -927,13 +932,15 @@ ClipMeta ClipMetaFrom(const ClipFields& fields) {
     return meta;
 }
 
-bool ParseClipTabCounts(const ClipFields& fields, int out_counts[6]) {
-    if (!out_counts) return false;
+bool ParseClipTabCounts(const ClipFields& fields, int* out_counts,
+                        int max_slots) {
+    if (!out_counts || max_slots <= 0) return false;
     const std::wstring tc = WideValue(fields, "tc");
     if (tc.empty()) return false;
+    for (int i = 0; i < max_slots; ++i) out_counts[i] = -1;
     size_t start = 0;
     int idx = 0;
-    while (idx < 6 && start <= tc.size()) {
+    while (idx < max_slots && start <= tc.size()) {
         const size_t comma = tc.find(L',', start);
         const std::wstring part =
             tc.substr(start, comma == std::wstring::npos ? std::wstring::npos
@@ -942,10 +949,21 @@ bool ParseClipTabCounts(const ClipFields& fields, int out_counts[6]) {
         if (comma == std::wstring::npos) break;
         start = comma + 1;
     }
-    return idx == 6;
+    return idx >= 6;
 }
 
-// ---- public: paths ---------------------------------------------------------
+void ParseClipListExtras(const ClipFields& fields, int* out_hub_cat,
+                         int* out_undo_count) {
+    if (out_hub_cat) {
+        const std::string hc = Value(fields, "hc");
+        *out_hub_cat = hc.empty() ? 0 : std::clamp(std::atoi(hc.c_str()), 0, 4);
+    }
+    if (out_undo_count) {
+        const std::string undo = Value(fields, "undo");
+        *out_undo_count =
+            undo.empty() ? 0 : std::max(0, std::atoi(undo.c_str()));
+    }
+}
 
 std::wstring ClipboardDir() {
     return PathJoin(DataDirectory(), L"clipboard");
@@ -1807,6 +1825,655 @@ bool SetClipboardDropFiles(const std::vector<std::wstring>& files) {
 
 }  // namespace
 
+std::wstring ReadCurrentOsClipboardText() {
+    std::wstring result;
+    bool opened = false;
+    for (int attempt = 0; attempt < 4 && !opened; ++attempt) {
+        opened = OpenClipboard(nullptr) != FALSE;
+        if (!opened) Sleep(4);
+    }
+    if (!opened) return result;
+    if (IsClipboardFormatAvailable(CF_UNICODETEXT)) {
+        const HANDLE data = GetClipboardData(CF_UNICODETEXT);
+        if (const auto* value = static_cast<const wchar_t*>(GlobalLock(data))) {
+            size_t len = 0;
+            while (len < 65536 && value[len]) ++len;
+            result.assign(value, len);
+            GlobalUnlock(data);
+        }
+    }
+    CloseClipboard();
+    return result;
+}
+
+bool HasClipTemplateVars(const std::wstring& text) {
+    const size_t open = text.find(L"{{");
+    return open != std::wstring::npos &&
+           text.find(L"}}", open + 2) != std::wstring::npos;
+}
+
+std::wstring ExpandClipTemplate(const std::wstring& tpl,
+                                const std::wstring& clipboard_override) {
+    if (!HasClipTemplateVars(tpl)) return tpl;
+
+    SYSTEMTIME local{};
+    GetLocalTime(&local);
+    static const wchar_t* const kWeekdays[7] = {
+        L"星期日", L"星期一", L"星期二", L"星期三",
+        L"星期四", L"星期五", L"星期六",
+    };
+
+    wchar_t date_buf[32] = {};
+    swprintf_s(date_buf, L"%04u-%02u-%02u", local.wYear, local.wMonth,
+               local.wDay);
+    wchar_t date_zh_buf[32] = {};
+    swprintf_s(date_zh_buf, L"%04u年%u月%u日", local.wYear, local.wMonth,
+               local.wDay);
+    wchar_t time_buf[32] = {};
+    swprintf_s(time_buf, L"%02u:%02u:%02u", local.wHour, local.wMinute,
+               local.wSecond);
+    wchar_t dt_buf[64] = {};
+    swprintf_s(dt_buf, L"%s %s", date_buf, time_buf);
+
+    TIME_ZONE_INFORMATION tzi{};
+    const DWORD tz_id = GetTimeZoneInformation(&tzi);
+    LONG bias_min = tzi.Bias;
+    if (tz_id == TIME_ZONE_ID_DAYLIGHT) bias_min += tzi.DaylightBias;
+    else if (tz_id == TIME_ZONE_ID_STANDARD) bias_min += tzi.StandardBias;
+    const LONG offset_min = -bias_min;
+    const wchar_t sign = offset_min >= 0 ? L'+' : L'-';
+    const LONG abs_off = offset_min >= 0 ? offset_min : -offset_min;
+    wchar_t iso_buf[64] = {};
+    swprintf_s(iso_buf, L"%sT%s%c%02ld:%02ld", date_buf, time_buf, sign,
+               abs_off / 60, abs_off % 60);
+
+    const uint64_t unix_sec = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count());
+
+    bool clip_loaded = !clipboard_override.empty();
+    std::wstring clip_val = clipboard_override;
+
+    auto make_uuid = []() {
+        GUID g{};
+        CoCreateGuid(&g);
+        wchar_t u[48] = {};
+        swprintf_s(
+            u,
+            L"%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+            g.Data1, g.Data2, g.Data3, g.Data4[0], g.Data4[1], g.Data4[2],
+            g.Data4[3], g.Data4[4], g.Data4[5], g.Data4[6], g.Data4[7]);
+        return std::wstring(u);
+    };
+
+    std::wstring out;
+    out.reserve(tpl.size() + 64);
+    size_t pos = 0;
+    while (pos < tpl.size()) {
+        const size_t open = tpl.find(L"{{", pos);
+        if (open == std::wstring::npos) {
+            out.append(tpl, pos, std::wstring::npos);
+            break;
+        }
+        out.append(tpl, pos, open - pos);
+        const size_t close = tpl.find(L"}}", open + 2);
+        if (close == std::wstring::npos) {
+            out.append(tpl, open, std::wstring::npos);
+            break;
+        }
+        const std::wstring key = tpl.substr(open + 2, close - (open + 2));
+        if (key == L"date") {
+            out += date_buf;
+        } else if (key == L"date_zh") {
+            out += date_zh_buf;
+        } else if (key == L"time") {
+            out += time_buf;
+        } else if (key == L"datetime") {
+            out += dt_buf;
+        } else if (key == L"weekday") {
+            out += kWeekdays[local.wDayOfWeek % 7];
+        } else if (key == L"iso") {
+            out += iso_buf;
+        } else if (key == L"unix") {
+            out += std::to_wstring(unix_sec);
+        } else if (key == L"uuid") {
+            out += make_uuid();
+        } else if (key == L"clipboard") {
+            if (!clip_loaded) {
+                clip_val = ReadCurrentOsClipboardText();
+                clip_loaded = true;
+            }
+            // Guard against recursive template self-expansion
+            if (HasClipTemplateVars(clip_val)) {
+                out += L"（剪贴板内容）";
+            } else {
+                out += clip_val;
+            }
+        } else {
+            out.append(tpl, open, close + 2 - open);
+        }
+        pos = close + 2;
+    }
+    return out;
+}
+
+namespace {
+
+// Safe recursive-descent math expression evaluator (+ - * / % ^, parens, 0x hex).
+struct MathParser {
+    const wchar_t* p = nullptr;
+    bool ok = true;
+    int depth = 0;
+
+    void SkipWs() {
+        while (*p == L' ' || *p == L'\t') ++p;
+    }
+
+    double ParseExpr() {
+        double v = ParseTerm();
+        for (;;) {
+            SkipWs();
+            if (*p == L'+') {
+                ++p;
+                v += ParseTerm();
+            } else if (*p == L'-') {
+                ++p;
+                v -= ParseTerm();
+            } else {
+                break;
+            }
+        }
+        return v;
+    }
+
+    double ParseTerm() {
+        double v = ParsePower();
+        for (;;) {
+            SkipWs();
+            if (*p == L'*') {
+                ++p;
+                v *= ParsePower();
+            } else if (*p == L'/') {
+                ++p;
+                const double r = ParsePower();
+                if (std::fabs(r) < 1e-15) {
+                    ok = false;
+                    return 0.0;
+                }
+                v /= r;
+            } else if (*p == L'%') {
+                ++p;
+                const double r = ParsePower();
+                if (std::fabs(r) < 1e-15) {
+                    ok = false;
+                    return 0.0;
+                }
+                v = std::fmod(v, r);
+            } else {
+                break;
+            }
+        }
+        return v;
+    }
+
+    double ParsePower() {
+        double base = ParseUnary();
+        SkipWs();
+        if (*p == L'^') {
+            ++p;
+            if (++depth > 24) {
+                ok = false;
+                return 0.0;
+            }
+            const double exp = ParsePower();
+            --depth;
+            base = std::pow(base, exp);
+        }
+        return base;
+    }
+
+    double ParseUnary() {
+        SkipWs();
+        if (*p == L'+') {
+            ++p;
+            return ParseUnary();
+        }
+        if (*p == L'-') {
+            ++p;
+            return -ParseUnary();
+        }
+        if (*p == L'(') {
+            ++p;
+            if (++depth > 24) {
+                ok = false;
+                return 0.0;
+            }
+            const double v = ParseExpr();
+            --depth;
+            SkipWs();
+            if (*p != L')') {
+                ok = false;
+                return 0.0;
+            }
+            ++p;
+            return v;
+        }
+        wchar_t* end = nullptr;
+        if (p[0] == L'0' && (p[1] == L'x' || p[1] == L'X')) {
+            const unsigned long long hv = std::wcstoull(p, &end, 16);
+            if (end == p) {
+                ok = false;
+                return 0.0;
+            }
+            p = end;
+            return static_cast<double>(hv);
+        }
+        const double v = std::wcstod(p, &end);
+        if (end == p) {
+            ok = false;
+            return 0.0;
+        }
+        p = end;
+        return v;
+    }
+};
+
+bool TryEvaluateMath(const std::wstring& raw, std::wstring* result_out,
+                     std::wstring* hex_detail) {
+    if (raw.size() < 3 || raw.size() > 128 ||
+        raw.find(L'\n') != std::wstring::npos) {
+        return false;
+    }
+    std::wstring expr = raw;
+    while (!expr.empty() && iswspace(expr.front())) expr.erase(0, 1);
+    while (!expr.empty() && (iswspace(expr.back()) || expr.back() == L'=')) {
+        expr.pop_back();
+    }
+    if (expr.size() < 3) return false;
+    // Reject ISO dates like 2026-12-30 or phone-like hyphenated strings
+    if (expr.size() == 10 && expr[4] == L'-' && expr[7] == L'-') return false;
+    bool has_op = false;
+    bool has_digit = false;
+    for (size_t i = 0; i < expr.size(); ++i) {
+        const wchar_t c = expr[i];
+        if (c >= L'0' && c <= L'9') has_digit = true;
+        if (c == L'+' || c == L'*' || c == L'/' || c == L'%' || c == L'^' ||
+            (c == L'-' && i > 0)) {
+            has_op = true;
+        }
+    }
+    if (!has_op || !has_digit) return false;
+
+    MathParser parser;
+    parser.p = expr.c_str();
+    const double val = parser.ParseExpr();
+    parser.SkipWs();
+    if (!parser.ok || *parser.p != L'\0' || !std::isfinite(val)) return false;
+
+    const double rounded = std::round(val);
+    if (std::fabs(val - rounded) < 1e-9 &&
+        std::fabs(rounded) <= 9007199254740992.0) {
+        const long long iv = static_cast<long long>(rounded);
+        *result_out = std::to_wstring(iv);
+        if (hex_detail && iv >= 0 && iv <= 0xFFFFFFFFll) {
+            wchar_t hbuf[32] = {};
+            swprintf_s(hbuf, L"HEX: 0x%llX",
+                       static_cast<unsigned long long>(iv));
+            *hex_detail = hbuf;
+        }
+    } else {
+        wchar_t fbuf[64] = {};
+        swprintf_s(fbuf, L"%.8f", val);
+        std::wstring s = fbuf;
+        while (!s.empty() && s.back() == L'0') s.pop_back();
+        if (!s.empty() && s.back() == L'.') s.pop_back();
+        *result_out = std::move(s);
+    }
+    return true;
+}
+
+bool TryDecodeBase64Utf8(const std::wstring& b64, bool url_safe,
+                         std::wstring* out_wide) {
+    if (b64.size() < 8 || b64.size() > 8192) return false;
+    std::wstring norm;
+    norm.reserve(b64.size() + 4);
+    for (wchar_t c : b64) {
+        if (c == L'-' && url_safe) norm.push_back(L'+');
+        else if (c == L'_' && url_safe) norm.push_back(L'/');
+        else if ((c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z') ||
+                 (c >= L'0' && c <= L'9') || c == L'+' || c == L'/' ||
+                 c == L'=') {
+            norm.push_back(c);
+        } else {
+            return false;
+        }
+    }
+    while (norm.size() % 4 != 0) norm.push_back(L'=');
+    DWORD len = 0;
+    if (!CryptStringToBinaryW(norm.c_str(), static_cast<DWORD>(norm.size()),
+                              CRYPT_STRING_BASE64, nullptr, &len, nullptr,
+                              nullptr) ||
+        len == 0) {
+        return false;
+    }
+    std::vector<BYTE> bytes(len);
+    if (!CryptStringToBinaryW(norm.c_str(), static_cast<DWORD>(norm.size()),
+                              CRYPT_STRING_BASE64, bytes.data(), &len, nullptr,
+                              nullptr)) {
+        return false;
+    }
+    // Strictly require valid UTF-8 with printable characters (no random binary)
+    const int wlen = MultiByteToWideChar(
+        CP_UTF8, MB_ERR_INVALID_CHARS,
+        reinterpret_cast<const char*>(bytes.data()), static_cast<int>(len),
+        nullptr, 0);
+    if (wlen <= 0) return false;
+    std::wstring wide(static_cast<size_t>(wlen), L'\0');
+    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                        reinterpret_cast<const char*>(bytes.data()),
+                        static_cast<int>(len), wide.data(), wlen);
+    int printable = 0;
+    for (wchar_t c : wide) {
+        if (c == 0 || (c < 0x20 && c != L'\n' && c != L'\r' && c != L'\t') ||
+            (c >= 0x7F && c < 0xA0)) {
+            return false;
+        }
+        if (!iswspace(c)) ++printable;
+    }
+    if (printable < 2) return false;
+    *out_wide = std::move(wide);
+    return true;
+}
+
+std::wstring ExtractInlineOtp(const std::wstring& text) {
+    if (text.size() < 4 || text.size() > 600) return {};
+    std::wstring lower = text;
+    for (wchar_t& c : lower) c = static_cast<wchar_t>(towlower(c));
+    static const wchar_t* const kKeywords[] = {
+        L"验证码",            L"校验码",       L"动态码",     L"确认码",
+        L"授权码",            L"安全码",       L"随机码",     L"verification code",
+        L"security code",     L"auth code",    L"login code", L"passcode",
+        L"one-time password", L"otp:",         L"otp ",       L"code is ",
+        L"code:",
+    };
+    size_t kw_pos = std::wstring::npos;
+    for (const wchar_t* kw : kKeywords) {
+        const size_t p = lower.find(kw);
+        if (p != std::wstring::npos && (kw_pos == std::wstring::npos || p < kw_pos)) {
+            kw_pos = p;
+        }
+    }
+    if (kw_pos == std::wstring::npos) return {};
+
+    auto scan_digits = [&](size_t from, size_t to) -> std::wstring {
+        for (size_t i = from; i < to;) {
+            if (text[i] < L'0' || text[i] > L'9') {
+                ++i;
+                continue;
+            }
+            size_t j = i;
+            while (j < text.size() && text[j] >= L'0' && text[j] <= L'9') ++j;
+            const size_t len = j - i;
+            const bool prev_alnum =
+                i > 0 && iswalnum(text[i - 1]) != 0;
+            const bool next_alnum =
+                j < text.size() && iswalnum(text[j]) != 0;
+            // Skip durations like "5分钟" / "10min" or years followed by "-"/"年"
+            const bool is_duration =
+                j < text.size() &&
+                (text[j] == L'分' || text[j] == L'秒' || text[j] == L'小' ||
+                 text[j] == L'年' || text[j] == L'月' || text[j] == L'-');
+            if (len >= 4 && len <= 8 && !prev_alnum && !next_alnum &&
+                !is_duration) {
+                return text.substr(i, len);
+            }
+            i = j;
+        }
+        return {};
+    };
+
+    // Prefer digits appearing right after the OTP keyword, then fall back to prefix
+    std::wstring code = scan_digits(kw_pos, text.size());
+    if (code.empty() && kw_pos > 0) code = scan_digits(0, kw_pos);
+    return code;
+}
+
+}  // namespace
+
+ClipInsight EvaluateClipInsight(const ClipMeta& meta,
+                                const std::wstring& full_text) {
+    ClipInsight out;
+    if (meta.kind == L"files") return out;
+    if (meta.kind == L"image" && full_text.empty() && meta.ocr.empty()) {
+        return out;
+    }
+
+    const std::wstring& body =
+        !full_text.empty()
+            ? full_text
+            : (meta.kind == L"image"
+                   ? meta.ocr
+                   : (!meta.text.empty() ? meta.text : meta.preview));
+    if (body.empty()) return out;
+
+    std::wstring trimmed = body;
+    while (!trimmed.empty() && iswspace(trimmed.front())) trimmed.erase(0, 1);
+    while (!trimmed.empty() && iswspace(trimmed.back())) trimmed.pop_back();
+    if (trimmed.empty()) return out;
+
+    // 1. Live Template preview ({{date}}, {{time}}, {{clipboard}}, ...)
+    if (meta.sub == L"template" || HasClipTemplateVars(trimmed)) {
+        const std::wstring expanded = ExpandClipTemplate(body);
+        out.kind = ClipInsightKind::Template;
+        out.badge = L"动态模板实时预览";
+        out.headline = expanded;
+        out.detail = L"粘贴时自动按当前系统时间 / 剪贴板实时展开";
+        out.action_label = L"粘贴展开内容";
+        out.paste_value = expanded;
+        return out;
+    }
+
+    // 2. Color Space multi-format chips (#HEX / RGB / HSL)
+    std::wstring argb_hex = meta.color;
+    if (argb_hex.empty() && meta.sub == L"color") {
+        ParseColorText(trimmed, &argb_hex);
+    }
+    if (!argb_hex.empty() || ParseColorText(trimmed, &argb_hex)) {
+        std::wstring h = argb_hex;
+        if (!h.empty() && h[0] == L'#') h.erase(0, 1);
+        auto hv = [](wchar_t c) -> int {
+            if (c >= L'0' && c <= L'9') return c - L'0';
+            if (c >= L'a' && c <= L'f') return c - L'a' + 10;
+            if (c >= L'A' && c <= L'F') return c - L'A' + 10;
+            return 0;
+        };
+        int a = 255, r = 0, g = 0, b = 0;
+        if (h.size() == 8) {
+            a = hv(h[0]) * 16 + hv(h[1]);
+            r = hv(h[2]) * 16 + hv(h[3]);
+            g = hv(h[4]) * 16 + hv(h[5]);
+            b = hv(h[6]) * 16 + hv(h[7]);
+        } else if (h.size() == 6) {
+            r = hv(h[0]) * 16 + hv(h[1]);
+            g = hv(h[2]) * 16 + hv(h[3]);
+            b = hv(h[4]) * 16 + hv(h[5]);
+        }
+        wchar_t hex_css[16] = {};
+        if (a < 255) swprintf_s(hex_css, L"#%02X%02X%02X%02X", r, g, b, a);
+        else swprintf_s(hex_css, L"#%02X%02X%02X", r, g, b);
+
+        wchar_t rgb_css[48] = {};
+        if (a < 255) {
+            swprintf_s(rgb_css, L"rgba(%d, %d, %d, %.2f)", r, g, b, a / 255.0);
+        } else {
+            swprintf_s(rgb_css, L"rgb(%d, %d, %d)", r, g, b);
+        }
+
+        const double rf = r / 255.0, gf = g / 255.0, bf = b / 255.0;
+        const double cmax = std::max({rf, gf, bf});
+        const double cmin = std::min({rf, gf, bf});
+        const double delta = cmax - cmin;
+        double hue = 0.0;
+        if (delta > 1e-6) {
+            if (cmax == rf) hue = 60.0 * std::fmod((gf - bf) / delta, 6.0);
+            else if (cmax == gf) hue = 60.0 * (((bf - rf) / delta) + 2.0);
+            else hue = 60.0 * (((rf - gf) / delta) + 4.0);
+            if (hue < 0.0) hue += 360.0;
+        }
+        const double light = (cmax + cmin) * 0.5;
+        const double sat =
+            delta < 1e-6 ? 0.0 : delta / (1.0 - std::fabs(2.0 * light - 1.0));
+        wchar_t hsl_css[48] = {};
+        swprintf_s(hsl_css, L"hsl(%d, %d%%, %d%%)",
+                   static_cast<int>(std::lround(hue)),
+                   static_cast<int>(std::lround(sat * 100.0)),
+                   static_cast<int>(std::lround(light * 100.0)));
+
+        out.kind = ClipInsightKind::Color;
+        out.badge = L"色彩格式一键转换";
+        out.color_chips[0] = hex_css;
+        out.color_chips[1] = rgb_css;
+        out.color_chips[2] = hsl_css;
+        out.headline = std::wstring(hex_css) + L"  ·  " + rgb_css;
+        out.detail = hsl_css;
+        out.action_label = L"粘贴 HEX";
+        out.paste_value = hex_css;
+        return out;
+    }
+
+    // 3. Extracted OTP / Verification Code
+    const std::wstring otp_code =
+        !meta.otp.empty() ? meta.otp : ExtractInlineOtp(trimmed);
+    if (!otp_code.empty()) {
+        out.kind = ClipInsightKind::Otp;
+        out.badge = L"智能提取验证码";
+        out.headline = otp_code;
+        out.detail = L"已剥离短信前后缀，点击直接输入纯数字验证码";
+        out.action_label = L"粘贴验证码";
+        out.paste_value = otp_code;
+        return out;
+    }
+
+    // 4. Unix Timestamp (10s or 13ms) -> Local & UTC DateTime
+    if (trimmed.size() == 10 || trimmed.size() == 13) {
+        bool all_digits = true;
+        for (wchar_t c : trimmed) {
+            if (c < L'0' || c > L'9') {
+                all_digits = false;
+                break;
+            }
+        }
+        if (all_digits) {
+            uint64_t ts = _wcstoui64(trimmed.c_str(), nullptr, 10);
+            const bool is_ms = trimmed.size() == 13;
+            const uint64_t sec = is_ms ? (ts / 1000ull) : ts;
+            if (sec >= 946684800ull && sec <= 4102444800ull) {
+                const uint64_t ticks =
+                    sec * 10000000ull + 116444736000000000ull;
+                ULARGE_INTEGER ui{};
+                ui.QuadPart = ticks;
+                FILETIME utc_ft{ui.LowPart, ui.HighPart};
+                FILETIME loc_ft{};
+                SYSTEMTIME utc_st{}, loc_st{};
+                FileTimeToSystemTime(&utc_ft, &utc_st);
+                FileTimeToLocalFileTime(&utc_ft, &loc_ft);
+                FileTimeToSystemTime(&loc_ft, &loc_st);
+                wchar_t loc_buf[64] = {}, utc_buf[64] = {};
+                swprintf_s(loc_buf, L"%04u-%02u-%02u %02u:%02u:%02u",
+                           loc_st.wYear, loc_st.wMonth, loc_st.wDay,
+                           loc_st.wHour, loc_st.wMinute, loc_st.wSecond);
+                swprintf_s(utc_buf, L"UTC: %04u-%02u-%02u %02u:%02u:%02uZ",
+                           utc_st.wYear, utc_st.wMonth, utc_st.wDay,
+                           utc_st.wHour, utc_st.wMinute, utc_st.wSecond);
+                out.kind = ClipInsightKind::Timestamp;
+                out.badge = is_ms ? L"毫秒时间戳解析" : L"秒级时间戳解析";
+                out.headline = loc_buf;
+                out.detail = utc_buf;
+                out.action_label = L"粘贴日期时间";
+                out.paste_value = loc_buf;
+                return out;
+            }
+        }
+    }
+
+    // 5. Math / Hex expression evaluation
+    {
+        std::wstring math_res, math_hex;
+        if (TryEvaluateMath(trimmed, &math_res, &math_hex)) {
+            out.kind = ClipInsightKind::Math;
+            out.badge = L"算式即时求值";
+            out.headline = L"= " + math_res;
+            out.detail = math_hex.empty() ? L"支持四则、乘方(^)、括号与 0x 十六进制"
+                                          : math_hex;
+            out.action_label = L"粘贴结果";
+            out.paste_value = math_res;
+            return out;
+        }
+    }
+
+    // 6. Clean URL (Tracking parameter stripper)
+    if (meta.sub == L"url" || trimmed.rfind(L"http://", 0) == 0 ||
+        trimmed.rfind(L"https://", 0) == 0 ||
+        trimmed.rfind(L"www.", 0) == 0) {
+        if (trimmed.find_first_of(L" \t\r\n") == std::wstring::npos) {
+            const std::wstring clean =
+                TransformClipText(trimmed, ClipTransform::UntrackUrl);
+            if (clean != trimmed) {
+                out.kind = ClipInsightKind::CleanUrl;
+                out.badge = L"链接追踪净化";
+                out.headline = clean;
+                out.detail = L"已自动剥离 utm / spm / vd_source 等推广参数";
+                out.action_label = L"粘贴纯净链接";
+                out.paste_value = clean;
+                return out;
+            }
+        }
+    }
+
+    // 7. JWT offline payload decode (eyJ...)
+    if (trimmed.rfind(L"eyJ", 0) == 0 &&
+        trimmed.find_first_of(L" \t\r\n") == std::wstring::npos) {
+        const size_t dot1 = trimmed.find(L'.');
+        const size_t dot2 =
+            dot1 != std::wstring::npos ? trimmed.find(L'.', dot1 + 1)
+                                       : std::wstring::npos;
+        if (dot1 != std::wstring::npos && dot2 != std::wstring::npos) {
+            std::wstring payload;
+            if (TryDecodeBase64Utf8(trimmed.substr(dot1 + 1, dot2 - dot1 - 1),
+                                    true, &payload)) {
+                const std::wstring pretty =
+                    TransformClipText(payload, ClipTransform::JsonPretty);
+                out.kind = ClipInsightKind::Jwt;
+                out.badge = L"JWT 令牌载荷解码";
+                out.headline = ClipPreview(pretty, 96);
+                out.detail = L"本地离线解码 JSON Payload（未联网）";
+                out.action_label = L"粘贴解码 JSON";
+                out.paste_value = pretty;
+                return out;
+            }
+        }
+    }
+
+    // 8. Pure Base64 printable UTF-8 preview
+    if (trimmed.size() >= 16 && trimmed.size() <= 2048 &&
+        trimmed.find_first_of(L" \t\r\n") == std::wstring::npos &&
+        trimmed.rfind(L"http", 0) != 0) {
+        std::wstring decoded;
+        if (TryDecodeBase64Utf8(trimmed, false, &decoded)) {
+            out.kind = ClipInsightKind::Base64;
+            out.badge = L"Base64 解码预览";
+            out.headline = ClipPreview(decoded, 96);
+            out.detail = L"检测到可读 UTF-8 Base64 文本";
+            out.action_label = L"粘贴解码文本";
+            out.paste_value = decoded;
+            return out;
+        }
+    }
+
+    return out;
+}
+
 bool WriteClipboardPlainText(const std::wstring& text) {
     EnsureClipboardFormats();
     bool opened = false;
@@ -1830,10 +2497,18 @@ bool WriteClipboardEntry(const ClipMeta& meta, bool plain_text) {
     EnsureClipboardFormats();
     std::wstring text;
     ReadClipText(meta, &text);
-    std::vector<uint8_t> html, rtf;
-    if (!plain_text) {
-        ReadClipPayload(meta.html_file, &html);
-        ReadClipPayload(meta.rtf_file, &rtf);
+    const bool is_tpl =
+        (meta.sub == L"template" || HasClipTemplateVars(text));
+    if (is_tpl) {
+        // Read current clipboard BEFORE EmptyClipboard() so {{clipboard}} works!
+        const std::wstring prev_clip = ReadCurrentOsClipboardText();
+        text = ExpandClipTemplate(text, prev_clip);
+    }
+    std::vector<uint8_t> html;
+    std::vector<uint8_t> rtf;
+    if (!plain_text && !is_tpl && meta.kind == L"rich") {
+        if (!meta.html_file.empty()) ReadClipPayload(meta.html_file, &html);
+        if (!meta.rtf_file.empty()) ReadClipPayload(meta.rtf_file, &rtf);
     }
     std::vector<std::wstring> files;
     if (meta.kind == L"files") ReadClipFilePaths(meta, &files);
@@ -2303,6 +2978,240 @@ std::wstring TransformClipText(const std::wstring& text, ClipTransform kind) {
             }
             if (end == std::wstring::npos) break;
             start = end + 1;
+        }
+        return out;
+    }
+
+    if (kind == ClipTransform::PanguSpacing) {
+        auto is_cjk = [](wchar_t ch) {
+            return (ch >= 0x4E00 && ch <= 0x9FFF) ||
+                   (ch >= 0x3400 && ch <= 0x4DBF) ||
+                   (ch >= 0x3040 && ch <= 0x30FF) ||
+                   (ch >= 0xAC00 && ch <= 0xD7AF);
+        };
+        auto is_alnum_ascii = [](wchar_t ch) {
+            return (ch >= L'A' && ch <= L'Z') || (ch >= L'a' && ch <= L'z') ||
+                   (ch >= L'0' && ch <= L'9');
+        };
+        std::wstring out;
+        out.reserve(text.size() + text.size() / 6);
+        for (size_t i = 0; i < text.size(); ++i) {
+            const wchar_t c = text[i];
+            if (!out.empty()) {
+                const wchar_t p = out.back();
+                if ((is_cjk(p) && is_alnum_ascii(c)) ||
+                    (is_alnum_ascii(p) && is_cjk(c))) {
+                    out.push_back(L' ');
+                }
+            }
+            out.push_back(c);
+        }
+        return out;
+    }
+
+    if (kind == ClipTransform::SortUniqueLines) {
+        std::vector<std::wstring> lines;
+        size_t start = 0;
+        while (start <= text.size()) {
+            const size_t end = text.find(L'\n', start);
+            std::wstring line = text.substr(
+                start, end == std::wstring::npos ? std::wstring::npos
+                                                 : end - start);
+            if (!line.empty() && line.back() == L'\r') line.pop_back();
+            while (!line.empty() &&
+                   (line.back() == L' ' || line.back() == L'\t')) {
+                line.pop_back();
+            }
+            if (!line.empty()) lines.push_back(std::move(line));
+            if (end == std::wstring::npos) break;
+            start = end + 1;
+        }
+        if (lines.empty()) return text;
+        std::sort(lines.begin(), lines.end());
+        lines.erase(std::unique(lines.begin(), lines.end()), lines.end());
+        std::wstring out;
+        for (size_t i = 0; i < lines.size(); ++i) {
+            if (i) out.push_back(L'\n');
+            out += lines[i];
+        }
+        return out;
+    }
+
+    if (kind == ClipTransform::NamingCycle) {
+        const std::wstring trimmed = trim_ws(text);
+        if (trimmed.empty() || trimmed.find(L'\n') != std::wstring::npos) {
+            return text;
+        }
+        std::vector<std::wstring> words;
+        std::wstring cur;
+        bool has_under = false, has_dash = false, has_upper = false,
+             has_lower = false;
+        for (size_t i = 0; i < trimmed.size(); ++i) {
+            const wchar_t c = trimmed[i];
+            if (c == L'_' || c == L'-' || iswspace(c)) {
+                if (c == L'_') has_under = true;
+                if (c == L'-') has_dash = true;
+                if (!cur.empty()) {
+                    words.push_back(std::move(cur));
+                    cur.clear();
+                }
+                continue;
+            }
+            if (c >= L'A' && c <= L'Z') {
+                has_upper = true;
+                if (!cur.empty() &&
+                    ((trimmed[i - 1] >= L'a' && trimmed[i - 1] <= L'z') ||
+                     (i + 1 < trimmed.size() && trimmed[i + 1] >= L'a' &&
+                      trimmed[i + 1] <= L'z'))) {
+                    words.push_back(std::move(cur));
+                    cur.clear();
+                }
+            } else if (c >= L'a' && c <= L'z') {
+                has_lower = true;
+            }
+            cur.push_back(static_cast<wchar_t>(towlower(c)));
+        }
+        if (!cur.empty()) words.push_back(std::move(cur));
+        if (words.size() < 2) return text;
+
+        // Cycle: snake_case -> camelCase -> PascalCase -> kebab-case -> UPPER_SNAKE_CASE -> snake_case
+        std::wstring out;
+        if (has_under && !has_upper) {
+            // snake_case -> camelCase
+            out = words[0];
+            for (size_t i = 1; i < words.size(); ++i) {
+                std::wstring w = words[i];
+                if (!w.empty()) w[0] = static_cast<wchar_t>(towupper(w[0]));
+                out += w;
+            }
+        } else if (!has_under && !has_dash && !trimmed.empty() &&
+                   trimmed[0] >= L'a' && trimmed[0] <= L'z') {
+            // camelCase -> PascalCase
+            for (std::wstring w : words) {
+                if (!w.empty()) w[0] = static_cast<wchar_t>(towupper(w[0]));
+                out += w;
+            }
+        } else if (!has_under && !has_dash && has_upper && has_lower) {
+            // PascalCase -> kebab-case
+            for (size_t i = 0; i < words.size(); ++i) {
+                if (i) out.push_back(L'-');
+                out += words[i];
+            }
+        } else if (has_dash) {
+            // kebab-case -> UPPER_SNAKE_CASE
+            for (size_t i = 0; i < words.size(); ++i) {
+                if (i) out.push_back(L'_');
+                for (wchar_t c : words[i]) {
+                    out.push_back(static_cast<wchar_t>(towupper(c)));
+                }
+            }
+        } else {
+            // UPPER_SNAKE_CASE (or space-separated) -> snake_case
+            for (size_t i = 0; i < words.size(); ++i) {
+                if (i) out.push_back(L'_');
+                out += words[i];
+            }
+        }
+        return out;
+    }
+
+    if (kind == ClipTransform::MarkdownCode) {
+        std::wstring body = text;
+        while (!body.empty() && (body.back() == L'\r' || body.back() == L'\n')) {
+            body.pop_back();
+        }
+        return L"```\n" + body + L"\n```";
+    }
+
+    if (kind == ClipTransform::MarkdownQuote) {
+        std::wstring out;
+        size_t start = 0;
+        while (start <= text.size()) {
+            const size_t end = text.find(L'\n', start);
+            std::wstring line = text.substr(
+                start, end == std::wstring::npos ? std::wstring::npos
+                                                 : end - start);
+            if (!line.empty() && line.back() == L'\r') line.pop_back();
+            if (start > 0) out.push_back(L'\n');
+            out += line.empty() ? L">" : (L"> " + line);
+            if (end == std::wstring::npos) break;
+            start = end + 1;
+        }
+        return out;
+    }
+
+    if (kind == ClipTransform::ExtractUrls) {
+        std::vector<std::wstring> urls;
+        size_t pos = 0;
+        while (pos < text.size()) {
+            size_t h1 = text.find(L"https://", pos);
+            size_t h2 = text.find(L"http://", pos);
+            size_t hit = std::min(h1, h2);
+            if (hit == std::wstring::npos) break;
+            size_t end = hit;
+            while (end < text.size() && !iswspace(text[end]) &&
+                   text[end] != L'"' && text[end] != L'\'' &&
+                   text[end] != L'<' && text[end] != L'>' &&
+                   text[end] != L')' && text[end] != L']' &&
+                   text[end] != 0x3001 && text[end] != 0xFF0C &&
+                   text[end] != 0xFF09) {
+                ++end;
+            }
+            while (end > hit && (text[end - 1] == L'.' ||
+                                 text[end - 1] == L',' ||
+                                 text[end - 1] == L';')) {
+                --end;
+            }
+            std::wstring u = text.substr(hit, end - hit);
+            if (u.size() > 10 &&
+                std::find(urls.begin(), urls.end(), u) == urls.end()) {
+                urls.push_back(std::move(u));
+            }
+            pos = std::max(hit + 7, end);
+        }
+        if (urls.empty()) return text;
+        std::wstring out;
+        for (size_t i = 0; i < urls.size(); ++i) {
+            if (i) out.push_back(L'\n');
+            out += urls[i];
+        }
+        return out;
+    }
+
+    if (kind == ClipTransform::ExtractNumbers) {
+        std::vector<std::wstring> nums;
+        size_t i = 0;
+        while (i < text.size()) {
+            if (text[i] >= L'0' && text[i] <= L'9') {
+                const size_t s = i;
+                while (i < text.size() &&
+                       ((text[i] >= L'0' && text[i] <= L'9') ||
+                        (text[i] == L'.' && i + 1 < text.size() &&
+                         text[i + 1] >= L'0' && text[i + 1] <= L'9'))) {
+                    ++i;
+                }
+                nums.push_back(text.substr(s, i - s));
+            } else {
+                ++i;
+            }
+        }
+        if (nums.empty()) return text;
+        // Prefer 4-8 digit OTP when a verification keyword appears in text
+        for (const std::wstring& tok : nums) {
+            if (tok.size() >= 4 && tok.size() <= 8 &&
+                tok.find(L'.') == std::wstring::npos &&
+                (text.find(L"验证码") != std::wstring::npos ||
+                 text.find(L"校验码") != std::wstring::npos ||
+                 text.find(L"动态码") != std::wstring::npos ||
+                 text.find(L"code") != std::wstring::npos ||
+                 text.find(L"Code") != std::wstring::npos)) {
+                return tok;
+            }
+        }
+        std::wstring out;
+        for (size_t k = 0; k < nums.size(); ++k) {
+            if (k) out.push_back(L'\n');
+            out += nums[k];
         }
         return out;
     }

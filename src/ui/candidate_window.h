@@ -1,6 +1,6 @@
-// Candidate strip / mode badge / clipboard quick-paste panel, drawn with
-// Direct2D + DirectWrite into a layered window. No UI toolkit: one Win32
-// window, capacity-pooled WIC/DIB surface, one UpdateLayeredWindow.
+// Candidate strip / mode badge / clipboard quick-paste & Content Hub workspace,
+// drawn with Direct2D + DirectWrite into a layered window. No UI toolkit: one
+// Win32 window, capacity-pooled WIC/DIB surface, one UpdateLayeredWindow.
 #pragma once
 
 #include <windows.h>
@@ -32,10 +32,11 @@ struct CandidateItem {
 
 // Clipboard panel presentation, driven by the chain's clipboard settings.
 struct ClipboardStyle {
-    uint32_t density = 1;  // 0 compact, 1 standard, 2 relaxed
+    uint32_t density = 1;      // 0 compact, 1 standard, 2 relaxed
     bool show_source = true;
     bool paused = false;
-    bool tabs[6] = {true, true, true, true, true, true};
+    bool split_layout = true;  // true: 692 DIP Dual-Column Workspace, false: 428 DIP Compact
+    bool tabs[kClipTabCount] = {true, true, true, true, true, true, true, true};
 };
 
 class CandidateWindow {
@@ -74,6 +75,7 @@ public:
             (void)action;
         }
         virtual void OnClipboardFilter(int filter) { (void)filter; }
+        virtual void OnClipboardHubCategory(int cat) { (void)cat; }
         // Mouse wheel scrolls viewport by `rows` (positive = down).
         virtual void OnClipboardScrolled(int rows) { (void)rows; }
         // Scrollbar drag/click jumps viewport top row to `first`.
@@ -82,6 +84,23 @@ public:
         virtual void OnClipboardClearUnpinned() {}
         virtual void OnClipboardOpenSettings() {}
         virtual void OnClipboardSearchBoxClicked() {}
+        virtual void OnClipboardToggleDigitMode() {}
+        virtual void OnClipboardToggleLayout() {}
+        virtual void OnClipboardCreateNew() {}
+        virtual void OnClipboardUndo() {}
+        virtual void OnClipboardPasteText(const std::wstring& text,
+                                          bool copy_only) {
+            (void)text;
+            (void)copy_only;
+        }
+        virtual void OnClipboardInspectorEdit(int index, bool note_only) {
+            (void)index;
+            (void)note_only;
+        }
+        virtual void OnClipboardInspectorMore(int index, POINT screen) {
+            (void)index;
+            (void)screen;
+        }
         virtual void OnClipboardStandaloneKey(UINT vkey, wchar_t ch, bool ctrl,
                                               bool shift, bool alt) {
             (void)vkey;
@@ -113,19 +132,29 @@ public:
     void ShowUrl(const std::wstring& text, const RECT& caret);
     void ShowModeBadge(bool chinese, const RECT& caret);
 
-    // Clipboard panel: searchable list with tabs, live counts, semantic tags,
-    // thumbnails, color swatches, hover actions, and inline detail preview.
+    // Clipboard & Content Hub workspace: dual-mode master-detail or compact
+    // single-column list with 8 tabs, live counts, Content Hub sub-categories,
+    // multi-line code/text cards, wide thumbnails, smart contextual insights,
+    // syntax-highlighted live inspector, and 1-click undo.
     void ShowClipboard(const std::vector<CandidateItem>& items,
-                       const int tab_counts[6], const std::wstring& query,
-                       uint32_t filter, int selected, int first,
-                       const RECT& caret, bool standalone_focus = false,
-                       bool digit_search_mode = false);
+                       const int tab_counts[kClipTabCount],
+                       const std::wstring& query, uint32_t filter, int selected,
+                       int first, const RECT& caret,
+                       bool standalone_focus = false,
+                       bool digit_search_mode = false, int hub_cat = 0,
+                       int undo_count = 0);
     void OpenClipboardPreview(int index, const ClipMeta& meta,
                               const std::wstring& full_text);
     void CloseClipboardPreview();
     bool clipboard_preview_open() const { return clipboard_ && preview_open_; }
+    bool clipboard_split_layout() const {
+        return style_.split_layout && !preview_open_;
+    }
     int clipboard_preview_index() const { return preview_index_; }
+    int clipboard_inspected_index() const { return inspected_index_; }
     void ScrollClipboardPreview(int lines);
+    void ScrollClipboardInspector(int lines, bool wrap_at_end = false);
+    void FocusPopup();
 
     void ShowClipboardToast(const std::wstring& text);
     void SetClipboardStyle(const ClipboardStyle& style);
@@ -144,17 +173,24 @@ private:
                           LPARAM lparam);
 
     void CreateFormats();
+    void ResetSyntaxBrushes();
+    void EnsureSyntaxBrushes();
+    void SyncInspectorData();
+    void BuildInspectorHits(float insp_left, float insp_top, float insp_right,
+                            float insp_bottom);
     void LayoutCandidates();
     void LayoutClipboard();
     void Paint();
     void PaintClipboard(ID2D1SolidColorBrush* brush);
     void PaintClipboardPreview(ID2D1SolidColorBrush* brush);
+    void PaintClipboardInspectorPane(ID2D1SolidColorBrush* brush,
+                                     const D2D1_RECT_F& pane_rect);
     ID2D1Bitmap* Thumbnail(const std::wstring& relative, bool full_res = false);
     bool EnsureTargets(float width_dip, float height_dip);
     void SetFocusableMode(bool focusable);
     float Scale() const;
     int HitTest(int x, int y) const;
-    void UpdateHover(int hit);
+    void UpdateHover(int hit, float dip_x = -1.0f);
     void ShowAt(const RECT& caret);
     void ClampOriginToMonitor();
 
@@ -181,7 +217,8 @@ private:
     };
     struct LayoutCacheKeyHash {
         size_t operator()(const LayoutCacheKey& k) const noexcept {
-            size_t h = reinterpret_cast<uintptr_t>(k.format) * 0x9e3779b97f4a7c15ull;
+            size_t h =
+                reinterpret_cast<uintptr_t>(k.format) * 0x9e3779b97f4a7c15ull;
             h ^= (static_cast<size_t>(k.w_q) << 32) |
                  static_cast<uint32_t>(k.h_q);
             h *= 0xbf58476d1ce4e5b9ull;
@@ -223,13 +260,34 @@ private:
     POINT drag_start_origin_{};
     float scroll_drag_offset_ = 0.0f;
 
-    // Inline detail preview state
+    // Inline full-pane preview state (Compact Mode or explicit expand)
     bool preview_open_ = false;
     int preview_index_ = -1;
     ClipMeta preview_meta_;
     std::wstring preview_text_;
+    ClipInsight preview_insight_;
     float preview_scroll_ = 0.0f;
     float preview_max_scroll_ = 0.0f;
+
+    // Right-hand Live Inspector state (Split Mode, hover-locked)
+    int inspected_index_ = 0;
+    bool inspector_valid_ = false;
+    ClipMeta inspector_meta_;
+    std::wstring inspector_cached_id_;
+    std::wstring inspector_cached_note_;
+    size_t inspector_cached_ocr_len_ = 0;
+    uint64_t inspector_cached_bytes_ = 0;
+    std::wstring inspector_text_;
+    std::vector<std::wstring> inspector_files_;
+    ClipInsight inspector_insight_;
+    float inspector_scroll_ = 0.0f;
+    float inspector_max_scroll_ = 0.0f;
+    float inspector_pane_left_ = 0.0f;
+    D2D1_RECT_F inspector_pane_rect_{};
+    std::wstring inspector_layout_key_;
+    int32_t inspector_layout_w_q_ = 0;
+    bool inspector_layout_dark_ = false;
+    Microsoft::WRL::ComPtr<IDWriteTextLayout> inspector_body_layout_;
 
     std::wstring url_text_;
     std::wstring preedit_;
@@ -240,7 +298,9 @@ private:
     float preedit_scroll_x_ = 0.0f;
     std::wstring query_;
     uint32_t filter_ = 0;
-    int tab_counts_[6] = {-1, -1, -1, -1, -1, -1};
+    int hub_cat_ = 0;
+    int undo_count_ = 0;
+    int tab_counts_[kClipTabCount] = {-1, -1, -1, -1, -1, -1, -1, -1};
     ClipboardStyle style_;
     int clipboard_first_ = 0;
     int wheel_delta_ = 0;
@@ -258,6 +318,7 @@ private:
     std::vector<CandidateItem> raw_items_;
     std::vector<ItemBox> items_;
     std::vector<HitBox> hits_;
+    std::vector<HitBox> inspector_hits_;
     D2D1_RECT_F chip_rect_{};
     D2D1_RECT_F scrollbar_track_{};
     D2D1_RECT_F scrollbar_thumb_{};
@@ -287,10 +348,14 @@ private:
     Microsoft::WRL::ComPtr<IDWriteTextFormat> center_small_format_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> chip_format_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> clip_format_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> clip_code_format_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> clip_hub_symbol_format_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> clip_search_format_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> clip_tab_format_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> preview_body_format_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> preview_code_format_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> meta_format_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> meta_center_format_;
     Microsoft::WRL::ComPtr<IDWriteTextLayout> digit_label_layouts_h_[9];
     Microsoft::WRL::ComPtr<IDWriteTextLayout> digit_label_layouts_v_[9];
     float digit_label_widths_[9] = {};
@@ -303,8 +368,7 @@ private:
                        LayoutCacheKeyHash>
         cand_diff_cache_;
 
-    // Cached unit icon geometries (centered at origin) to avoid per-frame COM
-    // PathGeometry creation & tessellation in Direct2D software rendering.
+    // Cached unit icon geometries (centered at origin).
     Microsoft::WRL::ComPtr<ID2D1PathGeometry> star_filled_geo_;
     Microsoft::WRL::ComPtr<ID2D1PathGeometry> star_hollow_geo_;
     Microsoft::WRL::ComPtr<ID2D1PathGeometry> eye_geo_;
@@ -314,8 +378,7 @@ private:
     RECT last_caret_{};
     RECT last_work_area_{};
 
-    // Cached card+shadow backdrop bitmaps (4-slot LRU, target-bound) to skip
-    // re-rasterizing the 3-layer elevation shadow and card fill on every frame.
+    // Cached card+shadow backdrop bitmaps (4-slot LRU, target-bound).
     struct CardBackdrop {
         UINT w = 0;
         UINT h = 0;
@@ -326,8 +389,7 @@ private:
     CardBackdrop backdrops_[4];
     int backdrop_next_ = 0;
 
-    // CPU-decoded WIC bitmaps (LRU capped) + target-bound D2D bitmaps cleared
-    // whenever `target_` is recreated so EndDraw never fails across domains.
+    // CPU-decoded WIC bitmaps (LRU capped) + target-bound D2D bitmaps.
     std::map<std::wstring, Microsoft::WRL::ComPtr<IWICBitmap>> wic_cache_;
     std::deque<std::wstring> wic_lru_;
     std::map<std::wstring, Microsoft::WRL::ComPtr<ID2D1Bitmap>> thumbnails_;
@@ -335,6 +397,12 @@ private:
     Microsoft::WRL::ComPtr<ID2D1DCRenderTarget> target_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush_;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> hi_brush_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> syn_kw_brush_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> syn_str_brush_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> syn_cmt_brush_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> syn_num_brush_;
+    Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> syn_pre_brush_;
+    bool syn_brushes_dark_ = false;
     Microsoft::WRL::ComPtr<ID2D1StrokeStyle> round_stroke_;
     HDC memory_dc_ = nullptr;
     HDC bound_dc_ = nullptr;

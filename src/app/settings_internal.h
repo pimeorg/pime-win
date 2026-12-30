@@ -74,6 +74,7 @@ enum : int {
     kImportScheme = 80,
     kImportPlugin = 81,
     kClipOpenDir = 82,
+    kClipSummon = 83,
     kScrollGeneral = 90,
     kScrollPlugins = 91,
     kScrollDict = 92,
@@ -140,6 +141,7 @@ struct Layout {
     Box preset[8];
     int preset_count = 0;
     Box restore;
+    Box clip_summon;
     Box clip_open_dir;
     Box clip_export;
     Box clip_import;

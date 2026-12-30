@@ -46,8 +46,10 @@ struct SessionUi {
     bool clipboard_preserve_sel = false;
     std::string clipboard_query;
     uint32_t clipboard_filter = 0;
+    int clipboard_hub_cat = 0;
+    int clipboard_undo_count = 0;
     int clipboard_first = 0;
-    int clipboard_tab_counts[6] = {-1, -1, -1, -1, -1, -1};
+    int clipboard_tab_counts[kClipTabCount] = {-1, -1, -1, -1, -1, -1, -1, -1};
     uint32_t selected = 0;
     bool editing_preedit = false;
     uint64_t preedit_edge_tick = 0;
@@ -68,22 +70,23 @@ struct SessionUi {
 struct ClipboardPolicy {
     bool enabled = true;
     bool paused = false;
+    bool split_layout = true;
     bool capture_text = true;
     bool capture_images = true;
     bool ocr_images = true;
     bool capture_files = true;
     bool source_app = true;
     bool move_to_top = true;
-    bool fetch_url_titles = false;
-    bool tabs[6] = {true, true, true, true, true, true};
+    bool fetch_url_titles = true;
+    bool tabs[kClipTabCount] = {true, true, true, true, true, true, true, true};
     std::string secret_mode = "mask";
     std::string click_behavior = "paste_single";
     std::string double_copy = "none";
     std::string hotkey = "ctrl_alt_v";
     std::string excluded_apps;
-    uint32_t max_items = 200;
+    uint32_t max_items = 300;
     uint32_t retention_days = 30;
-    uint32_t inline_chars = 2048;
+    uint32_t inline_chars = 4096;
     uint32_t max_image_mb = 32;
     uint32_t density = 1;
 };
@@ -115,15 +118,19 @@ void Render(SessionId session, bool badge = false);
 void ApplyLocal(SessionId session, const KeyResult& result);
 bool CanInterceptAltDigitNow(uint32_t digit_vk, SessionId* out_session);
 void DispatchHookAltDigit(SessionId session, uint32_t digit_vk);
+
 // Clipboard controller (defined in engine_clipboard.cpp).
 ClipboardPolicy CurrentPolicy();
 SessionId ClipboardSession();
+bool ClipboardPanelActive(SessionId* out_session = nullptr);
 void StartClipboardWorker();
 void StopClipboardWorker();
+void FlushSoftDeletedClipAssets();
 void RefreshClipboardPolicy();
 void RefreshClipboardPanel(SessionId session);
 int ClipboardRows();
 ClipboardStyle PanelStyle();
+void ToggleClipboardPanelLayout();
 bool RegisterClipboardHotkey();
 void EnsureClipboardHotkey();
 void ApplyClipboardHotkey();
@@ -155,11 +162,16 @@ std::vector<ClipMeta> SelectedEntries(SessionId session, int fallback);
 void CopyClipboardEntry(SessionId session, const ClipMeta& meta, bool plain);
 void PasteClipboardEntry(SessionId session, const ClipMeta& meta,
                          bool plain = false);
+void PasteRawClipboardText(SessionId session, const std::wstring& text,
+                           bool copy_only);
 void ToggleClipboardPreview(SessionId session, int index);
 void RunClipboardPreviewAction(SessionId session, int index, int action);
 void ExtractAndCopyImageOcr(SessionId session, const ClipMeta& meta);
 void ToggleClipboardPause();
 void OpenClipboardSettingsWindow();
+void CreateNewClipboardEntry(SessionId session);
+void UndoClipboardAction(SessionId session);
+void SetClipboardHubCategory(SessionId session, int cat);
 void DeleteClipboardEntries(SessionId session,
                             const std::vector<ClipMeta>& entries);
 void PinClipboardEntries(SessionId session,

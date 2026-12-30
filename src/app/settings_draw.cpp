@@ -538,10 +538,13 @@ std::wstring SettingLabel(const std::string& key) {
         {"move_to_top", L"复用后置顶"},
         {"click_behavior", L"条目点击"},
         {"density", L"列表密度"},
+        {"panel_layout", L"面板布局"},
+        {"tabs_code", L"代码页签"},
         {"tabs_images", L"图片页签"},
         {"tabs_links", L"链接页签"},
         {"tabs_files", L"文件页签"},
         {"tabs_pinned", L"收藏页签"},
+        {"tabs_hub", L"百宝箱页签"},
         {"hotkey", L"呼出快捷键"},
         {"fetch_url_titles", L"获取链接标题"},
         {"double_copy", L"连续复制手势"},
@@ -681,15 +684,17 @@ void BuildLayout(AppState& s) {
         } else {
             l.general_view = Box{x0 + 8.f, 102.f, x1 - 8.f, 422.f};
             const float left = x0 + 20.f;
-            const float gap = 10.f;
-            const float btn_w = (x1 - 20.f - left - gap * 3.f) / 4.f;
-            l.clip_open_dir = Box{left, 480.f, left + btn_w, 514.f};
-            l.clip_export =
+            const float gap = 8.f;
+            const float btn_w = (x1 - 20.f - left - gap * 4.f) / 5.f;
+            l.clip_summon = Box{left, 480.f, left + btn_w, 514.f};
+            l.clip_open_dir =
                 Box{left + (btn_w + gap), 480.f, left + btn_w * 2.f + gap, 514.f};
-            l.clip_import = Box{left + (btn_w + gap) * 2.f, 480.f,
+            l.clip_export = Box{left + (btn_w + gap) * 2.f, 480.f,
                                 left + btn_w * 3.f + gap * 2.f, 514.f};
-            l.clip_clear = Box{left + (btn_w + gap) * 3.f, 480.f,
-                               left + btn_w * 4.f + gap * 3.f, 514.f};
+            l.clip_import = Box{left + (btn_w + gap) * 3.f, 480.f,
+                                left + btn_w * 4.f + gap * 3.f, 514.f};
+            l.clip_clear = Box{left + (btn_w + gap) * 4.f, 480.f,
+                               left + btn_w * 5.f + gap * 4.f, 514.f};
         }
 
         // Collect the settings the plugins declare for this page, then order
@@ -1000,6 +1005,7 @@ int HitTest(const AppState& s, float x, float y) {
                 return row.control.Contains(x, y) ? row.id : kNone;
             }
         }
+        if (s.layout.clip_summon.Contains(x, y)) return kClipSummon;
         if (s.layout.clip_open_dir.Contains(x, y)) return kClipOpenDir;
         if (s.layout.clip_export.Contains(x, y)) return kClipExport;
         if (s.layout.clip_import.Contains(x, y)) return kClipImport;
@@ -1700,7 +1706,8 @@ void DrawClipboardPage(AppState& s) {
     StrokeBox(s, badge_box, 11.f, p.border, 1.f);
     DrawText(s, s.f_small.Get(), badge_text, badge_box, p.secondary,
              DWRITE_TEXT_ALIGNMENT_CENTER);
-
+    DrawButton(s, s.layout.clip_summon, L"立即呼出面板", kClipSummon,
+               ButtonKind::Primary);
     DrawButton(s, s.layout.clip_open_dir, L"打开缓存目录", kClipOpenDir,
                ButtonKind::Secondary);
     DrawButton(s, s.layout.clip_export, L"导出备份…", kClipExport,

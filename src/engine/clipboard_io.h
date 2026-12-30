@@ -1,10 +1,12 @@
-// Host side of the clipboard history feature.
+// Host side of the clipboard history & Content Hub feature.
 //
 // The engine process owns the platform clipboard: it snapshots enabled formats
 // immediately, materializes byte assets and offline OCR off the UI thread under
-// %LOCALAPPDATA%\PIME\clipboard, and writes an entry back when picked. The
-// chain's clipboard plugin owns ordered history, search and classification;
-// the wire between the two is a flat `k=v&k=v` record (percent-encoded).
+// %LOCALAPPDATA%\PIME\clipboard, evaluates smart contextual insights (math,
+// timestamps, OTP, clean URLs, color spaces, JWT/Base64, live templates), and
+// writes an entry back when picked. The chain's clipboard plugin owns ordered
+// history, search, Content Hub, undo stack and classification; the wire between
+// the two is a flat `k=v&k=v` record (percent-encoded).
 #pragma once
 
 #include <windows.h>
@@ -16,14 +18,18 @@
 
 namespace pimewin {
 
-// One captured entry. Paths are relative to ClipboardDir (payloads/, images/,
-// thumbs/) so a backup can be moved to another machine unchanged.
+constexpr int kClipTabCount = 8;
+
+// One captured or Content Hub entry. Paths are relative to ClipboardDir
+// (payloads/, images/, thumbs/) so a backup can be moved unchanged.
 struct ClipMeta {
-    std::wstring id;          // content hash, also the asset file stem
-    std::wstring kind;        // text | rich | files | image
-    std::wstring sub;         // plain | url | color | email | path | html | rtf | code
-    std::wstring text;        // full plain text when it fits inline_chars
-    std::wstring preview;     // single-line preview, always present
+    std::wstring id;          // content hash or hub id, also asset file stem
+    std::wstring kind;        // text | rich | files | image | hub
+    std::wstring sub;         // plain | url | color | email | path | html | rtf | code | math | timestamp | otp | ip | template | phrase | symbol | kaomoji
+    std::wstring lang;        // detected code language (C++, Python, JSON, ...)
+    std::wstring otp;         // extracted verification code digits
+    std::wstring text;        // inline full text when present
+    std::wstring preview;     // multi-line UTF-8 character-safe preview
     std::wstring text_file;   // payloads/<id>.txt when text is external
     std::wstring html_file;   // payloads/<id>.html (native "HTML Format" bytes)
     std::wstring rtf_file;    // payloads/<id>.rtf
@@ -33,11 +39,12 @@ struct ClipMeta {
     std::wstring color;       // #RRGGBB or #AARRGGBB for a color entry
     std::wstring app;         // source application display name
     std::wstring app_path;    // source executable path
-    std::wstring note;        // user note / search alias
+    std::wstring note;        // user note / search alias / hub description
     std::wstring url;         // URL when sub == url
     std::wstring url_title;   // fetched page title
     std::wstring ocr;         // extracted image text (offline Windows OCR)
     std::vector<std::wstring> files;
+    uint32_t hcat = 0;        // Content Hub category (1 tpl, 2 phrase, 3 sym, 4 kao)
     uint32_t img_w = 0;
     uint32_t img_h = 0;
     uint32_t file_count = 0;
@@ -59,15 +66,24 @@ std::string ClipEscape(const std::wstring& text);
 std::wstring ClipUnescape(const std::string& text);
 ClipFields ClipFieldsFrom(const ClipMeta& meta);
 ClipMeta ClipMetaFrom(const ClipFields& fields);
-// Parses optional `tc=c0,c1,c2,c3,c4,c5` tab counts from a candidate record.
-bool ParseClipTabCounts(const ClipFields& fields, int out_counts[6]);
+
+// Parses optional `tc=c0,c1,...` tab counts (supports 6 or 8 slots).
+bool ParseClipTabCounts(const ClipFields& fields, int* out_counts,
+                        int max_slots);
+template <size_t N>
+inline bool ParseClipTabCounts(const ClipFields& fields,
+                               int (&out_counts)[N]) {
+    return ParseClipTabCounts(fields, out_counts, static_cast<int>(N));
+}
+void ParseClipListExtras(const ClipFields& fields, int* out_hub_cat,
+                         int* out_undo_count);
 
 struct CaptureOptions {
     bool capture_text = true;
     bool capture_images = true;
     bool capture_files = true;
     uint32_t max_image_mb = 32;
-    uint32_t inline_chars = 2048;
+    uint32_t inline_chars = 4096;
 };
 
 // Raw in-memory clipboard snapshot taken quickly while holding OpenClipboard,
@@ -131,6 +147,42 @@ void RemoveClipAssets(const std::wstring& id);
 void CollectClipAssets(uint32_t max_items, uint32_t retention_days);
 void ClipboardCacheStats(uint32_t* entry_count, uint64_t* total_bytes);
 
+// Reads current OS plain-text clipboard (used for search paste & {{clipboard}}).
+std::wstring ReadCurrentOsClipboardText();
+
+// Live template expansion ({{date}}, {{date_zh}}, {{time}}, {{datetime}},
+// {{weekday}}, {{iso}}, {{unix}}, {{uuid}}, {{clipboard}}).
+bool HasClipTemplateVars(const std::wstring& text);
+std::wstring ExpandClipTemplate(
+    const std::wstring& tpl,
+    const std::wstring& clipboard_override = std::wstring());
+
+// Smart contextual insight derived offline for the Inspector & quick paste.
+enum class ClipInsightKind {
+    None = 0,
+    Template,
+    Otp,
+    Math,
+    Timestamp,
+    CleanUrl,
+    Color,
+    Jwt,
+    Base64,
+};
+
+struct ClipInsight {
+    ClipInsightKind kind = ClipInsightKind::None;
+    std::wstring badge;         // e.g. "算式结果", "提取验证码", "纯净链接"
+    std::wstring headline;      // primary derived output
+    std::wstring detail;        // secondary explanation / UTC / hex
+    std::wstring action_label;  // e.g. "粘贴结果", "粘贴验证码", "粘贴纯净链接"
+    std::wstring paste_value;   // exact string to paste/copy when clicked
+    std::wstring color_chips[3];  // [0]=#RRGGBB, [1]=rgb(...), [2]=hsl(...)
+};
+
+ClipInsight EvaluateClipInsight(const ClipMeta& meta,
+                                const std::wstring& full_text);
+
 // Writes an entry back to the platform clipboard; plain_text drops rich formats.
 bool WriteClipboardEntry(const ClipMeta& meta, bool plain_text);
 bool WriteClipboardPlainText(const std::wstring& text);
@@ -168,6 +220,13 @@ enum class ClipTransform {
     UntrackUrl,
     MergePdfLines,
     CleanWhitespace,
+    PanguSpacing,
+    SortUniqueLines,
+    NamingCycle,
+    MarkdownCode,
+    MarkdownQuote,
+    ExtractUrls,
+    ExtractNumbers,
     ToUpper,
     ToLower,
     Base64Encode,

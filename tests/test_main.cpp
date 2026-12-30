@@ -594,19 +594,19 @@ void TestCoreEngineEndToEnd() {
             // Secret preview must be masked with ellipsis in candidate text
             CHECK(open_cands[0].text.find("abcdefghij") == std::string::npos);
 
-            // Verify live tab counts (`tc=all,text,img,url,files,pin`)
+            // Verify live 8-slot tab counts (`tc=all,text,code,img,url,files,pin,hub`)
             ClipFields label_fields;
-            int tc[6] = {-1, -1, -1, -1, -1, -1};
+            int tc[kClipTabCount] = {-1, -1, -1, -1, -1, -1, -1, -1};
             CHECK(DecodeClipFields(open_cands[0].label, &label_fields));
             CHECK(ParseClipTabCounts(label_fields, tc));
-            CHECK(tc[0] >= 5 && tc[2] == 1 && tc[3] >= 1);
+            CHECK(tc[0] >= 5 && tc[3] == 1 && tc[4] >= 1 && tc[7] >= 60);
         }
         ClipFields label_fields;
 
-        // Pinyin initials search: "hyjy" -> "项目会议纪要 2026"
+        // Pinyin initials search: "hyjy" -> history "项目会议纪要 2026" ranks first (Hub "会议纪要" template may follow)
         r = engine.Clipboard(session, PIME_CLIPBOARD_SEARCH, "hyjy");
         auto s_cands = FindCandidates(r);
-        CHECK(s_cands.size() == 1);
+        CHECK(!s_cands.empty());
         CHECK(DecodeClipFields(s_cands[0].label, &label_fields) &&
               label_fields["id"] == "doc_hyjy_1");
 
@@ -661,11 +661,99 @@ void TestCoreEngineEndToEnd() {
                          EncodeClipFields(set_note, true));
         r = engine.Clipboard(session, PIME_CLIPBOARD_SEARCH, "bxd");
         s_cands = FindCandidates(r);
-        CHECK(s_cands.size() == 1 &&
+        CHECK(!s_cands.empty() &&
               DecodeClipFields(s_cands[0].label, &label_fields) &&
               label_fields["id"] == "img_ocr_1");
 
-        // Batch pin + Pinned filter tab (filter = 5)
+        // Multi-line Code detection & Code tab (filter = 2) preserving real '\n'
+        r = engine.Clipboard(session, PIME_CLIPBOARD_SEARCH, "");
+        ClipFields add_code;
+        add_code["op"] = "add";
+        add_code["id"] = "code_cpp_1";
+        add_code["kind"] = "text";
+        add_code["text"] = ClipEscape(
+            L"#include <vector>\nint main() {\n    return 0;\n}");
+        engine.Clipboard(session, PIME_CLIPBOARD_UPDATE,
+                         EncodeClipFields(add_code, true));
+        r = engine.ClipboardAction(session, PIME_CLIPBOARD_FILTER, 0, 2);
+        s_cands = FindCandidates(r);
+        CHECK(!s_cands.empty() &&
+              DecodeClipFields(s_cands[0].label, &label_fields) &&
+              label_fields["id"] == "code_cpp_1" &&
+              label_fields["sub"] == "code" &&
+              !label_fields["lang"].empty() &&
+              ClipUnescape(label_fields["preview"]).find(L'\n') !=
+                  std::wstring::npos);
+
+        // Content Hub tab (filter = 7): 68 built-in items + sub-category filter (`op=hub_cat`)
+        r = engine.ClipboardAction(session, PIME_CLIPBOARD_FILTER, 0, 7);
+        s_cands = FindCandidates(r);
+        CHECK(s_cands.size() >= 12 &&
+              DecodeClipFields(s_cands[0].label, &label_fields) &&
+              label_fields["kind"] == "hub");
+        ClipFields set_hcat;
+        set_hcat["op"] = "hub_cat";
+        set_hcat["cat"] = "4";  // Kaomoji
+        r = engine.Clipboard(session, PIME_CLIPBOARD_COMMAND,
+                             EncodeClipFields(set_hcat, true));
+        s_cands = FindCandidates(r);
+        int hcat_val = -1, undo_val = -1;
+        CHECK(!s_cands.empty() &&
+              DecodeClipFields(s_cands[0].label, &label_fields));
+        ParseClipListExtras(label_fields, &hcat_val, &undo_val);
+        CHECK(hcat_val == 4 && label_fields["sub"] == "kaomoji");
+        set_hcat["cat"] = "0";
+        engine.Clipboard(session, PIME_CLIPBOARD_COMMAND,
+                         EncodeClipFields(set_hcat, true));
+
+        // Custom snippet creation (`op=create`) + Delete + Lossless Undo (`op=undo`)
+        r = engine.ClipboardAction(session, PIME_CLIPBOARD_FILTER, 0, 0);
+        ClipFields create_cmd;
+        create_cmd["op"] = "create";
+        create_cmd["text"] = ClipEscape(L"Custom Snippet {{date}}");
+        create_cmd["note"] = ClipEscape(L"日报签名");
+        create_cmd["pin"] = "1";
+        r = engine.Clipboard(session, PIME_CLIPBOARD_COMMAND,
+                             EncodeClipFields(create_cmd, true));
+        s_cands = FindCandidates(r);
+        CHECK(!s_cands.empty() &&
+              DecodeClipFields(s_cands[0].label, &label_fields) &&
+              ClipUnescape(label_fields["note"]) == L"日报签名" &&
+              label_fields["pinned"] == "1");
+        const std::string created_id = label_fields["id"];
+
+        ClipFields del_cmd;
+        del_cmd["op"] = "batch";
+        del_cmd["action"] = "delete";
+        del_cmd["ids"] = created_id;
+        r = engine.Clipboard(session, PIME_CLIPBOARD_COMMAND,
+                             EncodeClipFields(del_cmd, true));
+        s_cands = FindCandidates(r);
+        CHECK(!s_cands.empty() &&
+              DecodeClipFields(s_cands[0].label, &label_fields) &&
+              label_fields["id"] != created_id);
+        ParseClipListExtras(label_fields, &hcat_val, &undo_val);
+        CHECK(undo_val >= 1);
+
+        ClipFields undo_cmd;
+        undo_cmd["op"] = "undo";
+        r = engine.Clipboard(session, PIME_CLIPBOARD_COMMAND,
+                             EncodeClipFields(undo_cmd, true));
+        s_cands = FindCandidates(r);
+        CHECK(!s_cands.empty() &&
+              DecodeClipFields(s_cands[0].label, &label_fields) &&
+              label_fields["id"] == created_id &&
+              label_fields["pinned"] == "1");
+        // Unpin created_id so clear_unpinned test below sees only img_ocr_1 pinned
+        ClipFields unpin_created;
+        unpin_created["op"] = "batch";
+        unpin_created["action"] = "pin";
+        unpin_created["value"] = "0";
+        unpin_created["ids"] = created_id;
+        engine.Clipboard(session, PIME_CLIPBOARD_COMMAND,
+                         EncodeClipFields(unpin_created, true));
+
+        // Batch pin + Pinned filter tab (filter = 6)
         r = engine.Clipboard(session, PIME_CLIPBOARD_SEARCH, "");
         ClipFields pin_cmd;
         pin_cmd["op"] = "batch";
@@ -674,7 +762,7 @@ void TestCoreEngineEndToEnd() {
         pin_cmd["ids"] = "img_ocr_1";
         engine.Clipboard(session, PIME_CLIPBOARD_COMMAND,
                          EncodeClipFields(pin_cmd, true));
-        r = engine.ClipboardAction(session, PIME_CLIPBOARD_FILTER, 0, 5);
+        r = engine.ClipboardAction(session, PIME_CLIPBOARD_FILTER, 0, 6);
         s_cands = FindCandidates(r);
         CHECK(s_cands.size() == 1 &&
               DecodeClipFields(s_cands[0].label, &label_fields) &&
@@ -724,7 +812,7 @@ void TestCoreEngineEndToEnd() {
         r = engine.Clipboard(session, PIME_CLIPBOARD_SEARCH, "2f6bff");
         r = engine.Clipboard(session, PIME_CLIPBOARD_SEARCH, "rgb(47");
         s_cands = FindCandidates(r);
-        CHECK(s_cands.size() == 1 &&
+        CHECK(!s_cands.empty() &&
               DecodeClipFields(s_cands[0].label, &label_fields) &&
               label_fields["id"] == "edit_url_1" &&
               label_fields["sub"] == "color" &&
@@ -746,7 +834,6 @@ void TestCoreEngineEndToEnd() {
 
         engine.Clipboard(session, PIME_CLIPBOARD_CLOSE, "");
     }
-
     // 7. Scheme switch to english.cbor and back
     CHECK(engine.SwitchChain("english.cbor"));
     r = TypeAscii(engine, session, "hello");
@@ -2031,21 +2118,27 @@ void TestCoreEngineEndToEnd() {
 }
 
 void TestClipboardIoAndOcr() {
-    // 1. Flat wire record coding + sentinel + tab counts
+    // 1. Flat wire record coding + sentinel + 6/8-slot tab counts + list extras
     ClipFields fields;
     fields["id"] = "abc123";
     fields["text"] = ClipEscape(L"Hello & World = 100% 你好");
-    fields["tc"] = "12,7,2,1,2,3";
+    fields["tc"] = "12,7,3,2,1,2,3,68";
+    fields["hc"] = "2";
+    fields["undo"] = "4";
     const std::string encoded = EncodeClipFields(fields, true);
     CHECK(encoded.rfind("\x1ePIMECLIP1&", 0) == 0);
     ClipFields decoded;
     CHECK(DecodeClipFields(encoded, &decoded));
     CHECK(decoded["id"] == "abc123");
     CHECK(ClipUnescape(decoded["text"]) == L"Hello & World = 100% 你好");
-    int counts[6] = {};
+    int counts[kClipTabCount] = {};
     CHECK(ParseClipTabCounts(decoded, counts));
-    CHECK(counts[0] == 12 && counts[1] == 7 && counts[2] == 2 &&
-          counts[3] == 1 && counts[4] == 2 && counts[5] == 3);
+    CHECK(counts[0] == 12 && counts[1] == 7 && counts[2] == 3 &&
+          counts[3] == 2 && counts[4] == 1 && counts[5] == 2 &&
+          counts[6] == 3 && counts[7] == 68);
+    int hub_cat = -1, undo_cnt = -1;
+    ParseClipListExtras(decoded, &hub_cat, &undo_cnt);
+    CHECK(hub_cat == 2 && undo_cnt == 4);
 
     // 2. CSS color extraction (#RGB, #RGBA, #RRGGBB, #RRGGBBAA, rgb/rgba, hsl/hsla)
     std::wstring hex;
@@ -2059,7 +2152,7 @@ void TestClipboardIoAndOcr() {
           hex == L"#8000FF00");
     CHECK(!ParseColorText(L"not a color #12", &hex));
 
-    // 3. Text transforms
+    // 3. Text transforms (all 18 modes)
     const std::wstring pretty =
         TransformClipText(L"{\"a\":1,\"b\":[\"x\",true]}",
                           ClipTransform::JsonPretty);
@@ -2084,6 +2177,36 @@ void TestClipboardIoAndOcr() {
 
     CHECK(TransformClipText(L"a   \nb  \n\n\n\nc",
                             ClipTransform::CleanWhitespace) == L"a\nb\n\nc");
+    CHECK(TransformClipText(L"在Windows11中使用Direct2D渲染UI",
+                            ClipTransform::PanguSpacing) ==
+          L"在 Windows11 中使用 Direct2D 渲染 UI");
+    CHECK(TransformClipText(L"beta\nalpha\nbeta\n\ngamma",
+                            ClipTransform::SortUniqueLines) ==
+          L"alpha\nbeta\ngamma");
+    {
+        const std::wstring s1 =
+            TransformClipText(L"getUserProfile", ClipTransform::NamingCycle);
+        const std::wstring s2 = TransformClipText(s1, ClipTransform::NamingCycle);
+        const std::wstring s3 = TransformClipText(s2, ClipTransform::NamingCycle);
+        const std::wstring s4 = TransformClipText(s3, ClipTransform::NamingCycle);
+        const std::wstring s5 = TransformClipText(s4, ClipTransform::NamingCycle);
+        CHECK(s1 == L"GetUserProfile");
+        CHECK(s2 == L"get-user-profile");
+        CHECK(s3 == L"GET_USER_PROFILE");
+        CHECK(s4 == L"get_user_profile");
+        CHECK(s5 == L"getUserProfile");
+    }
+    CHECK(TransformClipText(L"int x = 1;", ClipTransform::MarkdownCode)
+              .find(L"```") == 0);
+    CHECK(TransformClipText(L"line1\nline2", ClipTransform::MarkdownQuote) ==
+          L"> line1\n> line2");
+    CHECK(TransformClipText(
+              L"Docs: https://pime.dev/guide and https://github.com/pime.",
+              ClipTransform::ExtractUrls) ==
+          L"https://pime.dev/guide\nhttps://github.com/pime");
+    CHECK(TransformClipText(L"Total: 12.50 + 8 = 20.50",
+                            ClipTransform::ExtractNumbers) ==
+          L"12.50\n8\n20.50");
     CHECK(TransformClipText(L"Abc 123", ClipTransform::ToUpper) == L"ABC 123");
     CHECK(TransformClipText(L"Abc 123", ClipTransform::ToLower) == L"abc 123");
 
@@ -2097,6 +2220,76 @@ void TestClipboardIoAndOcr() {
         TransformClipText(sample, ClipTransform::UrlEncode);
     CHECK(url_enc.find(L"%") != std::wstring::npos);
     CHECK(TransformClipText(url_enc, ClipTransform::UrlDecode) == sample);
+
+    // 3b. Dynamic template expansion & Smart Contextual Insights
+    CHECK(HasClipTemplateVars(L"Now: {{datetime}} / {{uuid}}"));
+    CHECK(!HasClipTemplateVars(L"Plain text without variables"));
+    const std::wstring expanded = ExpandClipTemplate(
+        L"Date={{date}} UUID={{uuid}} Clip={{clipboard}}", L"CLIP_OK");
+    CHECK(expanded.find(L"CLIP_OK") != std::wstring::npos);
+    CHECK(expanded.find(L"{{") == std::wstring::npos);
+    // UUID v4 has 36 chars (8-4-4-4-12)
+    CHECK(ExpandClipTemplate(L"{{uuid}}").size() == 36);
+
+    {
+        ClipMeta m;
+        m.kind = L"hub";
+        m.sub = L"template";
+        ClipInsight ins =
+            EvaluateClipInsight(m, L"签到：{{date_zh}} {{weekday}}");
+        CHECK(ins.kind == ClipInsightKind::Template &&
+              !ins.paste_value.empty() &&
+              ins.paste_value.find(L"{{") == std::wstring::npos);
+
+        m = ClipMeta{};
+        m.kind = L"text";
+        ins = EvaluateClipInsight(m, L"(128 + 256) * 3 - 0x10");
+        CHECK(ins.kind == ClipInsightKind::Math && ins.paste_value == L"1136");
+
+        ins = EvaluateClipInsight(m, L"0x1A2B + 16");
+        CHECK(ins.kind == ClipInsightKind::Math && ins.paste_value == L"6715");
+
+        ins = EvaluateClipInsight(
+            m, L"【阿里云】您的登录验证码是 582914，5分钟内有效。");
+        CHECK(ins.kind == ClipInsightKind::Otp && ins.paste_value == L"582914");
+
+        ins = EvaluateClipInsight(m, L"1767052800");
+        CHECK(ins.kind == ClipInsightKind::Timestamp &&
+              ins.paste_value.find(L"202") != std::wstring::npos);
+
+        ins = EvaluateClipInsight(m, L"1767052800000");
+        CHECK(ins.kind == ClipInsightKind::Timestamp &&
+              ins.paste_value.find(L"202") != std::wstring::npos);
+
+        ins = EvaluateClipInsight(
+            m,
+            L"https://example.com/item?id=42&utm_source=wechat&spm=1001.2014");
+        CHECK(ins.kind == ClipInsightKind::CleanUrl &&
+              ins.paste_value == L"https://example.com/item?id=42");
+
+        m.color = L"#2F6BFF";
+        ins = EvaluateClipInsight(m, L"#2f6bff");
+        CHECK(ins.kind == ClipInsightKind::Color &&
+              ins.color_chips[0] == L"#2F6BFF" &&
+              ins.color_chips[1] == L"rgb(47, 107, 255)" &&
+              ins.color_chips[2].rfind(L"hsl(", 0) == 0);
+
+        m = ClipMeta{};
+        m.kind = L"text";
+        ins = EvaluateClipInsight(
+            m,
+            L"eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
+            L"eyJzdWIiOiJwaW1lIiwiYWRtaW4iOnRydWV9.c2ln");
+        CHECK(ins.kind == ClipInsightKind::Jwt &&
+              ins.paste_value.find(L"\"pime\"") != std::wstring::npos &&
+              ins.paste_value.find(L"\"admin\"") != std::wstring::npos);
+
+        const std::wstring b64_msg = TransformClipText(
+            L"PIME Clipboard Smart Insight 2026", ClipTransform::Base64Encode);
+        ins = EvaluateClipInsight(m, b64_msg);
+        CHECK(ins.kind == ClipInsightKind::Base64 &&
+              ins.paste_value == L"PIME Clipboard Smart Insight 2026");
+    }
 
     // Surrogate-pair safe ClipPreview
     const std::wstring emoji_str = L"A\xD83D\xDE80" L"BC";

@@ -55,6 +55,9 @@ void ActivateById(AppState& s, HWND window, int id) {
             }
             Invalidate(s, window);
             return;
+        case kClipSummon:
+            RunClipboardOp(s, window, ClipboardOp::Summon);
+            return;
         case kClipOpenDir:
             OpenClipboardCacheDir(s, window);
             return;
@@ -333,6 +336,7 @@ std::vector<int> FocusOrder(const AppState& s) {
         for (const GeneralRow& row : s.layout.general_rows) {
             order.push_back(row.id);
         }
+        order.push_back(kClipSummon);
         order.push_back(kClipOpenDir);
         order.push_back(kClipExport);
         order.push_back(kClipImport);

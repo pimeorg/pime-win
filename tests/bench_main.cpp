@@ -385,12 +385,13 @@ void BenchUi() {
         clips[i].clip.time_ms = 1760000000000ull;
         clips[i].clip.pinned = (i < 2);
     }
-    const int tab_counts[6] = {24, 16, 0, 6, 0, 2};
+    const int tab_counts[kClipTabCount] = {24, 12, 4, 0, 6, 0, 2, 68};
     constexpr int kClipFrames = 150;
     const auto t_clip = Clock::now();
     for (int i = 0; i < kClipFrames; ++i) {
-        win.ShowClipboard(clips, tab_counts, (i & 1) ? L"Direct2D" : L"", 0,
-                          i % 6, i % 4, caret, false, false);
+        win.ShowClipboard(clips, tab_counts, (i & 1) ? L"Direct2D" : L"",
+                          static_cast<uint32_t>(i % kClipTabCount), i % 6,
+                          i % 4, caret, false, false, i % 5, 2);
     }
     const double clip_ms = MsSince(t_clip);
     std::printf("[BENCH] ui_d2d_clipboard_150f      : %8.2f ms total | avg=%6.2f us/frame\n",

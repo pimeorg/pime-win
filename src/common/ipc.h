@@ -65,6 +65,7 @@ enum class ClipboardOp : uint32_t {
     Export = 0,  // payload: {path}; reply: {status, message}
     Import = 1,
     Clear = 2,
+    Summon = 3,
 };
 
 enum class UserDictOp : uint32_t {
