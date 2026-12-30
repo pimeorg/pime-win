@@ -19,6 +19,8 @@
 #include "common/win_util.h"
 #include "engine/clipboard_io.h"
 #include "engine/core_engine.h"
+#include "engine/page_slicer.h"
+#include "ui/candidate_window.h"
 
 #include <wincodec.h>
 #include <wrl/client.h>
@@ -2450,6 +2452,98 @@ void TestPdictCompiler() {
     CHECK(std::memcmp(raw.data(), "PDI1", 4) == 0);
 }
 
+void TestMultiRowFlexWrapLayout() {
+    auto make_cand = [](const wchar_t* text) {
+        CandidateItem c;
+        c.text = text;
+        c.label = L"1";
+        return c;
+    };
+
+    // 1. Short words (default page_size = 5): stay on 1 compact horizontal row with 5 items.
+    std::vector<CandidateItem> short_batch = {
+        make_cand(L"你好"), make_cand(L"拟好"), make_cand(L"你号"),
+        make_cand(L"泥好"), make_cand(L"祢好"), make_cand(L"你"),
+        make_cand(L"拟"),   make_cand(L"泥"),
+    };
+    const PageSliceResult short_p0 =
+        ComputeCandidatePageSlice(short_batch, 0, 5, false, true, false);
+    CHECK(short_p0.visual_rows == 1);
+    CHECK(short_p0.items.size() == 5);
+    CHECK(short_p0.has_next);
+
+    // 2. Long-sentence input: previously collapsed to <= 2 items on 1 row; now
+    //    expands automatically to 3-4 rows with up to 9 labeled slots (`1..9`).
+    std::vector<CandidateItem> long_batch = {
+        make_cand(L"这种能不能自动多几行这种长文本"),
+        make_cand(L"这种能不能自动多级行这种长文本"),
+        make_cand(L"这种能不能自动多几行"),
+        make_cand(L"这种能不能自动"),
+        make_cand(L"这种能不能"),
+        make_cand(L"这种"),
+        make_cand(L"这中能不能自动多几行这种长文本"),
+        make_cand(L"这种能不能自动多机行"),
+        make_cand(L"这"),
+        make_cand(L"浙"),
+    };
+    const PageSliceResult long_p0 =
+        ComputeCandidatePageSlice(long_batch, 0, 5, false, true, false);
+    CHECK(long_p0.visual_rows >= 3 && long_p0.visual_rows <= 4);
+    CHECK(long_p0.items.size() >= 6 && long_p0.items.size() <= 9);
+    CHECK(long_p0.items.front().label == L"1");
+    CHECK(long_p0.items.back().label ==
+          std::wstring(1, static_cast<wchar_t>(L'0' + long_p0.items.size())));
+    CHECK(long_p0.has_next);
+
+    // 3. Giant 20-char sentences: never exceed 4 rows per page.
+    std::vector<CandidateItem> giant_batch;
+    for (int i = 0; i < 10; ++i) {
+        giant_batch.push_back(
+            make_cand(L"人工智能大模型在现代软件工程与桌面输入法中的流式应用"));
+    }
+    const PageSliceResult giant_p0 =
+        ComputeCandidatePageSlice(giant_batch, 0, 5, false, true, false);
+    CHECK(giant_p0.visual_rows == 4);
+    CHECK(giant_p0.items.size() == 4);
+
+    // 4. DirectWrite CandidateWindow layout verification (1-row short vs multi-row long + wrapped preedit).
+    struct DummyDelegate : CandidateWindow::Delegate {
+        void OnCandidatePicked(int) override {}
+        void OnPageRequested(int) override {}
+        void OnModeToggled() override {}
+    } delegate;
+
+    CandidateWindow win;
+    if (win.Create(&delegate)) {
+        RECT caret{200, 200, 202, 224};
+        win.ShowCandidates(short_p0.items, 0, false, true, caret, 0, L"ni'hao",
+                           6, false);
+        std::vector<CandidateWindow::VisualSlot> slots;
+        int vrows = 0;
+        win.CopyVisualGrid(&slots, &vrows);
+        CHECK(slots.size() == 5 && vrows == 1);
+        CHECK(!win.preedit_wrapped());
+        const float short_pre_h = win.preedit_height();
+        const float short_card_h = win.card_height();
+
+        const std::wstring long_preedit =
+            L"zhe'zhong'neng'bu'neng'zi'dong'duo'ji'hang'zhe'zhong'chang'wen'"
+            L"ben'ren'gong'zhi'neng'da'mo'xing'zai'xian'dai'ruan'jian'gong'"
+            L"cheng'zhong'de'ying'yong";
+        win.ShowCandidates(long_p0.items, 0, false, true, caret, 0,
+                           long_preedit,
+                           static_cast<uint32_t>(long_preedit.size()), false);
+        win.CopyVisualGrid(&slots, &vrows);
+        CHECK(slots.size() == long_p0.items.size());
+        CHECK(vrows >= 2 && vrows <= 4);
+        CHECK(win.preedit_wrapped());
+        CHECK(win.preedit_height() > short_pre_h + 10.0f);
+        CHECK(win.card_height() > short_card_h + 50.0f);
+        win.Hide();
+        win.Destroy();
+    }
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -2468,6 +2562,7 @@ int wmain(int argc, wchar_t** argv) {
     RunCase("ChainFileAndManifest", TestChainFileAndManifest);
     RunCase("RimeDictRoundTrip", TestRimeDictRoundTrip);
     RunCase("PdictCompiler", TestPdictCompiler);
+    RunCase("MultiRowFlexWrapLayout", TestMultiRowFlexWrapLayout);
     RunCase("ClipboardIoAndOcr", TestClipboardIoAndOcr);
     RunCase("CoreEngineEndToEnd", TestCoreEngineEndToEnd);
 

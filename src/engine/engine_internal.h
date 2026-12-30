@@ -58,6 +58,9 @@ struct SessionUi {
     uint32_t composition_cursor = 0;
     std::vector<CandidateItem> all_items;
     std::vector<CandidateItem> items;
+    std::vector<int> item_rows;
+    std::vector<float> item_centers;
+    int visual_rows = 1;
     uint32_t page_start = 0;
     bool has_next = false;
     bool show_labels = true;

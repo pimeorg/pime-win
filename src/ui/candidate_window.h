@@ -7,6 +7,7 @@
 #include <atomic>
 #include <deque>
 #include <map>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -189,6 +190,11 @@ public:
     void ScrollClipboardPreview(int lines);
     void FocusPopup();
 
+    struct VisualSlot {
+        int row = 0;
+        float center_x = 0.0f;
+    };
+
     void ShowClipboardToast(const std::wstring& text);
     void SetClipboardStyle(const ClipboardStyle& style);
     void InvalidateThumbnails();
@@ -197,6 +203,12 @@ public:
     bool visible() const { return visible_; }
     bool showing_clipboard() const { return visible_ && clipboard_; }
     bool showing_badge() const { return visible_ && badge_; }
+    void CopyVisualGrid(std::vector<VisualSlot>* out_slots, int* out_rows,
+                        std::wstring* out_first_text = nullptr) const;
+    bool preedit_wrapped() const { return preedit_wrapped_; }
+    float preedit_height() const { return preedit_height_; }
+    float card_width() const { return card_width_; }
+    float card_height() const { return card_height_; }
 
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT message, WPARAM wparam,
                                     LPARAM lparam);
@@ -232,11 +244,14 @@ private:
         D2D1_RECT_F rect{};
         CandidateItem item;
         int index = 0;       // absolute index in raw_items_
+        int row = 0;         // 0-based visual row index in candidate grid
         int quick_slot = 0;  // 1..9 quick slot shown in top-right micro-header
         std::wstring single_image_path;  // previewable image file path when kind==files
         float label_width = 0.0f;
         float text_width = 0.0f;
         float comment_width = 0.0f;
+        float box_height = 0.0f;
+        bool wrapped_text = false;
         Microsoft::WRL::ComPtr<IDWriteTextLayout> label_layout;
         Microsoft::WRL::ComPtr<IDWriteTextLayout> text_layout;
         Microsoft::WRL::ComPtr<IDWriteTextLayout> comment_layout;
@@ -331,9 +346,17 @@ private:
     std::wstring preedit_;
     uint32_t preedit_cursor_ = 0;
     bool editing_preedit_ = false;
+    bool preedit_wrapped_ = false;
     float preedit_height_ = 0.0f;
     float preedit_caret_x_ = -1.0f;
+    float preedit_caret_y_ = 0.0f;
+    float preedit_caret_h_ = 0.0f;
     float preedit_scroll_x_ = 0.0f;
+    float preedit_scroll_y_ = 0.0f;
+    mutable std::mutex grid_mutex_;
+    std::vector<VisualSlot> visual_grid_;
+    std::wstring visual_first_text_;
+    int visual_row_count_ = 1;
     std::wstring query_;
     uint32_t filter_ = 0;
     uint32_t last_filter_ = 0;
@@ -352,6 +375,7 @@ private:
     int selected_ = -1;
     bool has_prev_ = false;
     bool has_next_ = false;
+    bool arrows_in_footer_ = false;
     UINT dpi_ = 96;
     RECT caret_{};
     std::vector<CandidateItem> raw_items_;
@@ -383,7 +407,10 @@ private:
     Microsoft::WRL::ComPtr<IWICImagingFactory> wic_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> text_format_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> text_bold_format_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> text_wrap_format_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> text_bold_wrap_format_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> preedit_format_;
+    Microsoft::WRL::ComPtr<IDWriteTextFormat> preedit_wrap_format_;
     Microsoft::WRL::ComPtr<IDWriteTextLayout> preedit_layout_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> label_format_;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> comment_format_;

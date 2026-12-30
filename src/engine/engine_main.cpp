@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <deque>
 #include <functional>
 #include <map>
@@ -29,6 +30,7 @@
 #include "common/win_util.h"
 #include "engine/clipboard_io.h"
 #include "engine/core_engine.h"
+#include "engine/page_slicer.h"
 #include "ui/candidate_window.h"
 #include "engine/engine_internal.h"
 
@@ -138,35 +140,11 @@ uint32_t PageAfter(uint32_t page, uint32_t vkey, bool minus_equal,
     }
 }
 
-bool IsWideChar(wchar_t c) {
-    const uint32_t v = static_cast<uint32_t>(c);
-    return (v >= 0x1100 && v <= 0x115F) || (v >= 0x2E80 && v <= 0x303E) ||
-           (v >= 0x3041 && v <= 0x33FF) || (v >= 0x3400 && v <= 0x4DBF) ||
-           (v >= 0x4E00 && v <= 0x9FFF) || (v >= 0xA000 && v <= 0xA4CF) ||
-           (v >= 0xAC00 && v <= 0xD7A3) || (v >= 0xF900 && v <= 0xFAFF) ||
-           (v >= 0xFE30 && v <= 0xFE4F) || (v >= 0xFF00 && v <= 0xFF60) ||
-           (v >= 0xFFE0 && v <= 0xFFE6);
-}
-
-// Rough display width in half-width cells: a CJK/full-width glyph counts as
-// two, everything else as one. The strip budget is 36 cells, i.e. the width
-// of nine two-character words.
-uint32_t DisplayCells(const std::wstring& text) {
-    uint32_t cells = 0;
-    for (size_t i = 0; i < text.size(); ++i) {
-        const wchar_t c = text[i];
-        if (c >= 0xD800 && c <= 0xDBFF && i + 1 < text.size()) {
-            ++i;  // a surrogate pair is one wide glyph
-            cells += 2;
-        } else {
-            cells += IsWideChar(c) ? 2 : 1;
-        }
-    }
-    return cells ? cells : 1;
-}
-
 void ClearCandidates(SessionUi& ui) {
     ui.items.clear();
+    ui.item_rows.clear();
+    ui.item_centers.clear();
+    ui.visual_rows = 1;
     ui.all_items.clear();
     ui.candidates_up = false;
     ui.page = 0;
@@ -177,67 +155,24 @@ void ClearCandidates(SessionUi& ui) {
     ui.preedit_edge_tick = 0;
 }
 
-// Cuts the visible page out of the chain's full batch. A row holds as many
-// candidates as fit in its length budget; the chain's page-size setting is
-// the reference count of two-character words (nine by default), so the count
-// itself is never fixed. Every shown candidate must carry a selection key, so
-// the row never exceeds the page-size setting (the key ceiling). When a single
-// long-sentence candidate already fills the row budget (>= 32 display cells),
-// stop instead of cramming 3 giant sentences onto one horizontal strip.
+// Cuts the visible page out of the chain's full batch. Short words stay on a
+// compact single horizontal strip (`page_size` items), while long sentences
+// automatically flex-wrap across up to 4 rows (up to 9 labeled slots `1..9`).
 void SlicePage(SessionUi& ui) {
-    ui.items.clear();
-    ui.page_start = 0;
-    ui.has_next = false;
-    const uint32_t total = static_cast<uint32_t>(ui.all_items.size());
-    if (total == 0) {
-        ui.page = 0;
-        return;
-    }
-    const uint32_t reference = ui.page_size ? ui.page_size : 5;
-    const uint32_t min_cands = reference < 3u ? reference : 3u;
-    const uint32_t row_cells =
-        reference * 8u > 56u ? reference * 8u : 56u;
-    const uint32_t cap = reference;
-    uint32_t start = 0;
-    uint32_t page = 0;
-    for (;;) {
-        uint32_t count = 0;
-        uint32_t cells = 0;
-        while (start + count < total && count < cap) {
-            const uint32_t width =
-                DisplayCells(ui.all_items[start + count].text);
-            const uint32_t eff_min = (cells >= 32u) ? 1u : min_cands;
-            if (!ui.vertical && count >= eff_min &&
-                cells + width > row_cells) {
-                break;
-            }
-            cells += width;
-            ++count;
-        }
-        const bool last = start + count >= total;
-        if (page == ui.page || last) {
-            ui.page = page;
-            ui.page_start = start;
-            ui.items.assign(ui.all_items.begin() + start,
-                            ui.all_items.begin() + start + count);
-            if (ui.show_labels) {
-                const wchar_t first = IsVMode(ui.composition) ? L'a' : L'1';
-                for (size_t i = 0; i < ui.items.size(); ++i) {
-                    ui.items[i].label =
-                        i < 9u ? std::wstring(1, static_cast<wchar_t>(first + i))
-                               : std::wstring();
-                }
-            }
-            ui.has_next = !last;
-            if (ui.selected >= ui.items.size()) {
-                ui.selected = ui.items.empty()
-                                  ? 0
-                                  : static_cast<uint32_t>(ui.items.size() - 1);
-            }
-            return;
-        }
-        start += count;
-        ++page;
+    PageSliceResult sliced = ComputeCandidatePageSlice(
+        ui.all_items, ui.page, ui.page_size, ui.vertical, ui.show_labels,
+        IsVMode(ui.composition));
+    ui.page = sliced.page;
+    ui.page_start = sliced.page_start;
+    ui.has_next = sliced.has_next;
+    ui.visual_rows = sliced.visual_rows;
+    ui.items = std::move(sliced.items);
+    ui.item_rows = std::move(sliced.item_rows);
+    ui.item_centers = std::move(sliced.item_centers);
+    if (ui.selected >= ui.items.size()) {
+        ui.selected = ui.items.empty()
+                          ? 0
+                          : static_cast<uint32_t>(ui.items.size() - 1);
     }
 }
 
@@ -2009,28 +1944,106 @@ void HandleMessage(Client* client, const Message& request) {
                                         ++ui.page;
                                         roll_edge = true;
                                     }
-                                } else if (event.keycode == pg_prev) {
-                                    if (ui.page > 0) {
-                                        page_step = -1;
-                                        --ui.page;
-                                    } else {
-                                        // At Page 1: Up (horizontal) or Left (vertical)
-                                        // seamlessly enters Preedit Caret Mode!
-                                        ui.editing_preedit = true;
-                                        ui.preedit_edge_tick = 0;
-                                        if (!ui.vertical) {
-                                            handled_locally = true;
+                                } else if (event.keycode == pg_prev ||
+                                           event.keycode == pg_next) {
+                                    bool moved_in_grid = false;
+                                    int grid_rows = ui.visual_rows;
+                                    std::vector<CandidateWindow::VisualSlot>
+                                        grid_slots;
+                                    if (!ui.vertical && !ui.items.empty()) {
+                                        std::wstring win_first;
+                                        int win_rows = 1;
+                                        g_window.CopyVisualGrid(
+                                            &grid_slots, &win_rows, &win_first);
+                                        if (grid_slots.size() ==
+                                                ui.items.size() &&
+                                            win_first == ui.items[0].text) {
+                                            grid_rows = win_rows;
+                                        } else {
+                                            grid_slots.clear();
+                                            grid_slots.reserve(ui.items.size());
+                                            for (size_t gi = 0;
+                                                 gi < ui.items.size(); ++gi) {
+                                                const int r =
+                                                    gi < ui.item_rows.size()
+                                                        ? ui.item_rows[gi]
+                                                        : 0;
+                                                const float cx =
+                                                    gi < ui.item_centers.size()
+                                                        ? ui.item_centers[gi]
+                                                        : 0.0f;
+                                                grid_slots.push_back(
+                                                    CandidateWindow::VisualSlot{
+                                                        r, cx});
+                                            }
+                                        }
+                                        if (grid_rows > 1 &&
+                                            !grid_slots.empty()) {
+                                            const size_t cur = std::min<size_t>(
+                                                ui.selected,
+                                                grid_slots.size() - 1);
+                                            const int cur_row =
+                                                grid_slots[cur].row;
+                                            const float cur_cx =
+                                                grid_slots[cur].center_x;
+                                            const int target_row =
+                                                event.keycode == pg_prev
+                                                    ? (cur_row - 1)
+                                                    : (cur_row + 1);
+                                            if (target_row >= 0 &&
+                                                target_row < grid_rows) {
+                                                size_t best = cur;
+                                                float best_dist = 1e9f;
+                                                for (size_t gi = 0;
+                                                     gi < grid_slots.size();
+                                                     ++gi) {
+                                                    if (grid_slots[gi].row !=
+                                                        target_row) {
+                                                        continue;
+                                                    }
+                                                    const float d = std::fabs(
+                                                        grid_slots[gi]
+                                                            .center_x -
+                                                        cur_cx);
+                                                    if (d < best_dist) {
+                                                        best_dist = d;
+                                                        best = gi;
+                                                    }
+                                                }
+                                                ui.selected =
+                                                    static_cast<uint32_t>(best);
+                                                handled_locally = true;
+                                                moved_in_grid = true;
+                                            }
                                         }
                                     }
-                                } else if (event.keycode == pg_next) {
-                                    if (!ui.has_next &&
-                                        ui.all_items.size() <
-                                            CoreEngine::Instance()
-                                                .prefetch_budget()) {
-                                        handled_locally = true;
-                                    } else {
-                                        page_step = 1;
-                                        ++ui.page;
+                                    if (!moved_in_grid) {
+                                        if (event.keycode == pg_prev) {
+                                            if (ui.page > 0) {
+                                                page_step = -1;
+                                                --ui.page;
+                                                if (!ui.vertical &&
+                                                    grid_rows > 1) {
+                                                    page_last = true;
+                                                }
+                                            } else {
+                                                ui.editing_preedit = true;
+                                                ui.preedit_edge_tick = 0;
+                                                if (!ui.vertical) {
+                                                    handled_locally = true;
+                                                }
+                                            }
+                                        } else {
+                                            if (!ui.has_next &&
+                                                ui.all_items.size() <
+                                                    CoreEngine::Instance()
+                                                        .prefetch_budget()) {
+                                                handled_locally = true;
+                                            } else {
+                                                page_step = 1;
+                                                ++ui.page;
+                                            }
+                                        }
                                     }
                                 }
                             } else {

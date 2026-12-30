@@ -318,14 +318,15 @@ if(PIME_WIN_BUILD_TESTS)
         tests/test_main.cpp
         src/app/rime_dict.cpp
         src/engine/clipboard_io.cpp
+        src/ui/candidate_window.cpp
     )
     target_compile_definitions(pime_win_tests PRIVATE
         UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
     target_include_directories(pime_win_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     target_compile_options(pime_win_tests PRIVATE /utf-8 /W4 /permissive-)
     target_link_libraries(pime_win_tests PRIVATE
-        pime_host advapi32 shell32 ole32 user32 gdi32 shcore windowscodecs
-        comdlg32 winhttp crypt32 runtimeobject)
+        pime_host advapi32 shell32 ole32 user32 gdi32 imm32 shcore d2d1 dwrite
+        dwmapi windowscodecs comdlg32 winhttp crypt32 runtimeobject)
     add_dependencies(pime_win_tests pime_dist)
     add_test(NAME pime_win_tests
         COMMAND pime_win_tests --res "${PIME_DIST_DIR}")

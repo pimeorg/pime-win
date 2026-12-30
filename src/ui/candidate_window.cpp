@@ -1115,7 +1115,10 @@ void CandidateWindow::Destroy() {
     cap_width_ = cap_height_ = 0;
     text_format_.Reset();
     text_bold_format_.Reset();
+    text_wrap_format_.Reset();
+    text_bold_wrap_format_.Reset();
     preedit_format_.Reset();
+    preedit_wrap_format_.Reset();
     preedit_layout_.Reset();
     label_format_.Reset();
     comment_format_.Reset();
@@ -1314,10 +1317,36 @@ void CandidateWindow::CreateFormats() {
                                    DWRITE_TEXT_ALIGNMENT_LEADING,
                                    DWRITE_FONT_WEIGHT_SEMI_BOLD);
     attach_ellipsis(text_bold_format_.Get());
+    text_wrap_format_ = MakeFormat(dwrite_.Get(), L"Microsoft YaHei UI", size,
+                                   DWRITE_TEXT_ALIGNMENT_LEADING);
+    if (text_wrap_format_) {
+        text_wrap_format_->SetWordWrapping(DWRITE_WORD_WRAPPING_CHARACTER);
+        text_wrap_format_->SetParagraphAlignment(
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        attach_ellipsis(text_wrap_format_.Get());
+    }
+    text_bold_wrap_format_ = MakeFormat(
+        dwrite_.Get(), L"Microsoft YaHei UI", size,
+        DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_FONT_WEIGHT_SEMI_BOLD);
+    if (text_bold_wrap_format_) {
+        text_bold_wrap_format_->SetWordWrapping(DWRITE_WORD_WRAPPING_CHARACTER);
+        text_bold_wrap_format_->SetParagraphAlignment(
+            DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        attach_ellipsis(text_bold_wrap_format_.Get());
+    }
     preedit_format_ = MakeFormat(dwrite_.Get(), L"Microsoft YaHei UI",
                                  std::max(12.0f, size * 0.86f),
                                  DWRITE_TEXT_ALIGNMENT_LEADING,
                                  DWRITE_FONT_WEIGHT_MEDIUM);
+    preedit_wrap_format_ = MakeFormat(dwrite_.Get(), L"Microsoft YaHei UI",
+                                      std::max(12.0f, size * 0.86f),
+                                      DWRITE_TEXT_ALIGNMENT_LEADING,
+                                      DWRITE_FONT_WEIGHT_MEDIUM);
+    if (preedit_wrap_format_) {
+        preedit_wrap_format_->SetWordWrapping(DWRITE_WORD_WRAPPING_CHARACTER);
+        preedit_wrap_format_->SetParagraphAlignment(
+            DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+    }
     label_format_ = MakeFormat(dwrite_.Get(), L"Segoe UI",
                                std::max(10.5f, size * 0.78f),
                                DWRITE_TEXT_ALIGNMENT_CENTER,
@@ -2303,17 +2332,32 @@ void CandidateWindow::LayoutClipboard() {
     }
 }
 
+void CandidateWindow::CopyVisualGrid(std::vector<VisualSlot>* out_slots,
+                                     int* out_rows,
+                                     std::wstring* out_first_text) const {
+    std::lock_guard<std::mutex> lock(grid_mutex_);
+    if (out_slots) *out_slots = visual_grid_;
+    if (out_rows) *out_rows = visual_row_count_;
+    if (out_first_text) *out_first_text = visual_first_text_;
+}
+
 void CandidateWindow::LayoutCandidates() {
     items_.clear();
     hits_.clear();
     items_.reserve(raw_items_.size());
     preedit_layout_.Reset();
+    preedit_wrapped_ = false;
     preedit_height_ = 0.0f;
     preedit_caret_x_ = -1.0f;
+    preedit_caret_y_ = 0.0f;
+    preedit_caret_h_ = 0.0f;
     preedit_scroll_x_ = 0.0f;
+    preedit_scroll_y_ = 0.0f;
+    arrows_in_footer_ = false;
     const float top = kShadowMargin;
     const float row = row_height_;
     const float box_h = vertical_ && !url_ ? (row - 2.0f) : (row - 4.0f);
+    const float font_scale = static_cast<float>(font_dip_) / 15.0f;
 
     float work_w_dip = 1080.0f;
     {
@@ -2333,34 +2377,11 @@ void CandidateWindow::LayoutCandidates() {
     const float max_card_w = std::clamp(work_w_dip - 36.0f, 440.0f, 1080.0f);
     const float max_item_text_w = std::max(220.0f, max_card_w - 88.0f);
 
-    float preedit_w = 0.0f;
-    float preedit_offset = 0.0f;
-    if (!url_ && !preedit_.empty() && preedit_format_) {
-        preedit_height_ =
-            std::max(22.0f, std::ceil(static_cast<float>(font_dip_) * 1.42f));
-        preedit_layout_ = CachedLayout(preedit_format_.Get(), preedit_, 4096.0f,
-                                       preedit_height_, &preedit_w);
-        if (preedit_layout_) {
-            const UINT32 cur = std::min<UINT32>(
-                preedit_cursor_, static_cast<UINT32>(preedit_.size()));
-            FLOAT px = 0.0f, py = 0.0f;
-            DWRITE_HIT_TEST_METRICS htm{};
-            if (SUCCEEDED(preedit_layout_->HitTestTextPosition(
-                    cur, FALSE, &px, &py, &htm))) {
-                preedit_caret_x_ = px;
-            } else {
-                preedit_caret_x_ = preedit_w;
-            }
-            preedit_offset = preedit_height_ + 3.0f;
-        } else {
-            preedit_height_ = 0.0f;
-        }
-    }
-
     auto make_box = [&](const CandidateItem& item,
                         int idx) -> std::pair<ItemBox, float> {
         ItemBox box;
         box.item = item;
+        box.box_height = box_h;
         if (!item.label.empty() && label_format_) {
             if (!url_ && item.label.size() == 1 && item.label[0] >= L'1' &&
                 item.label[0] <= L'9') {
@@ -2391,6 +2412,31 @@ void CandidateWindow::LayoutCandidates() {
                     : text_format_.Get();
             box.text_layout = CachedLayout(tf, item.text, max_item_text_w, box_h,
                                            &box.text_width);
+            if (!url_ && !vertical_ &&
+                box.text_width >= max_item_text_w - 1.0f &&
+                item.text.size() > 16) {
+                IDWriteTextFormat* wtf =
+                    (idx == selected_ && text_bold_wrap_format_)
+                        ? text_bold_wrap_format_.Get()
+                        : text_wrap_format_.Get();
+                if (wtf) {
+                    const float two_line_h = std::ceil(
+                        box_h + static_cast<float>(font_dip_) * 1.48f);
+                    float ww = 0.0f;
+                    float wh = 0.0f;
+                    ComPtr<IDWriteTextLayout> wlayout = CachedLayout(
+                        wtf, item.text, max_item_text_w, two_line_h, &ww, &wh);
+                    if (wlayout) {
+                        box.text_layout = wlayout;
+                        box.text_width = std::min(max_item_text_w, ww);
+                        if (wh > static_cast<float>(font_dip_) * 1.62f) {
+                            box.box_height =
+                                std::max(box_h, std::ceil(wh + 6.0f));
+                            box.wrapped_text = true;
+                        }
+                    }
+                }
+            }
             if (box.text_width > max_item_text_w) {
                 box.text_width = max_item_text_w;
             }
@@ -2412,6 +2458,90 @@ void CandidateWindow::LayoutCandidates() {
         return {std::move(box), width};
     };
 
+    float preedit_offset = 0.0f;
+    auto finalize_preedit_and_width = [&](float cands_raw_w, bool quantize_16) {
+        if (url_ || preedit_.empty() || !preedit_format_) {
+            const float quant_w =
+                quantize_16 ? (std::ceil(cands_raw_w / 16.0f) * 16.0f)
+                            : cands_raw_w;
+            card_width_ = std::min(max_card_w, quant_w);
+            return;
+        }
+        const float line_h =
+            std::max(22.0f, std::ceil(static_cast<float>(font_dip_) * 1.42f));
+        float single_pre_w = 0.0f;
+        ComPtr<IDWriteTextLayout> single_layout = CachedLayout(
+            preedit_format_.Get(), preedit_, 4096.0f, line_h, &single_pre_w);
+        const float wrap_cap_w = std::min(
+            max_card_w,
+            std::max(cands_raw_w, std::round(580.0f * font_scale)));
+
+        if (!preedit_wrap_format_ || single_pre_w + 22.0f <= wrap_cap_w) {
+            const float raw_w =
+                std::max(cands_raw_w, std::min(single_pre_w + 22.0f, max_card_w));
+            card_width_ =
+                std::min(max_card_w, std::ceil(raw_w / 16.0f) * 16.0f);
+            preedit_layout_ = single_layout;
+            preedit_height_ = preedit_layout_ ? line_h : 0.0f;
+            preedit_wrapped_ = false;
+        } else {
+            card_width_ =
+                std::min(max_card_w, std::ceil(wrap_cap_w / 16.0f) * 16.0f);
+            const float avail_pre = std::max(120.0f, card_width_ - 20.0f);
+            float wrapped_w = 0.0f;
+            float wrapped_h = 0.0f;
+            preedit_layout_ = CachedLayout(preedit_wrap_format_.Get(), preedit_,
+                                           avail_pre, 4096.0f, &wrapped_w,
+                                           &wrapped_h);
+            if (preedit_layout_) {
+                const float max_vis_h = std::ceil(line_h * 2.95f);
+                preedit_height_ = std::clamp(std::ceil(wrapped_h + 5.0f),
+                                             line_h, max_vis_h);
+                preedit_wrapped_ = true;
+            }
+        }
+
+        if (preedit_layout_ && preedit_height_ > 0.0f) {
+            const UINT32 cur = std::min<UINT32>(
+                preedit_cursor_, static_cast<UINT32>(preedit_.size()));
+            FLOAT px = 0.0f, py = 0.0f;
+            DWRITE_HIT_TEST_METRICS htm{};
+            if (SUCCEEDED(preedit_layout_->HitTestTextPosition(
+                    cur, FALSE, &px, &py, &htm))) {
+                preedit_caret_x_ = px;
+                preedit_caret_y_ = py;
+                preedit_caret_h_ =
+                    htm.height > 1.0f ? htm.height : (line_h - 6.0f);
+            } else {
+                preedit_caret_x_ = single_pre_w;
+                preedit_caret_y_ = 0.0f;
+                preedit_caret_h_ = line_h - 6.0f;
+            }
+            if (preedit_wrapped_) {
+                const float vis_body_h =
+                    std::max(line_h - 2.0f, preedit_height_ - 4.0f);
+                if (preedit_caret_y_ + preedit_caret_h_ > vis_body_h) {
+                    preedit_scroll_y_ =
+                        (preedit_caret_y_ + preedit_caret_h_) - vis_body_h +
+                        2.0f;
+                }
+            } else {
+                const float avail_pre = std::max(80.0f, card_width_ - 20.0f);
+                if (single_pre_w > avail_pre) {
+                    const float margin = std::min(36.0f, avail_pre * 0.25f);
+                    if (preedit_caret_x_ > avail_pre - margin) {
+                        preedit_scroll_x_ = std::min(
+                            single_pre_w - avail_pre + 6.0f,
+                            preedit_caret_x_ - (avail_pre - margin));
+                    }
+                    if (preedit_scroll_x_ < 0.0f) preedit_scroll_x_ = 0.0f;
+                }
+            }
+            preedit_offset = preedit_height_ + 3.0f;
+        }
+    };
+
+    int total_visual_rows = 1;
     if (vertical_ && !url_) {
         float widest = kMinVerticalWidth;
         for (const auto& item : raw_items_) {
@@ -2419,24 +2549,24 @@ void CandidateWindow::LayoutCandidates() {
             auto [box, w] = make_box(item, idx);
             widest = std::max(widest, std::min(w, max_card_w - 12.0f));
             box.index = idx;
+            box.row = idx;
             items_.push_back(std::move(box));
         }
+        total_visual_rows = std::max(1, static_cast<int>(items_.size()));
+        finalize_preedit_and_width(widest + 12.0f, true);
+        widest = std::max(widest, card_width_ - 12.0f);
+
         const bool footer = has_prev_ || has_next_;
         const float footer_height = footer ? std::max(26.0f, row * 0.72f) : 0.0f;
-        if (preedit_offset > 0.0f) {
-            widest = std::max(widest,
-                              std::min(preedit_w + 14.0f, max_card_w - 12.0f));
-        }
         float y = top + preedit_offset + (preedit_offset > 0.0f ? 3.0f : 6.0f);
         for (auto& box : items_) {
             box.rect = D2D1::RectF(kShadowMargin + 6.0f, y + 1.0f,
                                    kShadowMargin + 6.0f + widest, y + row - 1.0f);
             y += row;
         }
-        const float quant_v_w = std::ceil((widest + 12.0f) / 16.0f) * 16.0f;
-        card_width_ = std::min(quant_v_w, max_card_w);
         card_height_ = (y - top) + footer_height + 6.0f;
         if (footer) {
+            arrows_in_footer_ = true;
             const float hit_top = y + 3.0f;
             const float hit_bottom = y + footer_height - 1.0f;
             float right = kShadowMargin + card_width_ - 6.0f;
@@ -2457,69 +2587,198 @@ void CandidateWindow::LayoutCandidates() {
             }
         }
     } else {
-        const float c_top = top + preedit_offset;
-        const float bottom = c_top + row + 4.0f;
-        const float arrows_reserve =
-            (!raw_items_.empty() && (has_prev_ || has_next_))
-                ? (5.0f + (has_prev_ ? (kArrowWidth + 1.0f) : 0.0f) +
-                   (has_next_ ? kArrowWidth : 0.0f))
-                : 0.0f;
-        const float max_items_right =
-            kShadowMargin + max_card_w - 8.0f - arrows_reserve;
-        float x = kShadowMargin + 8.0f;
-        for (const auto& item : raw_items_) {
-            const int idx = static_cast<int>(items_.size());
-            auto [box, width] = make_box(item, idx);
-            if (idx > 0 && x + 48.0f > max_items_right) break;
-            if (x + width > max_items_right) {
-                width = std::max(48.0f, max_items_right - x);
-            }
-            box.rect = D2D1::RectF(x, c_top + 4.0f, x + width, bottom - 4.0f);
-            box.index = idx;
-            items_.push_back(std::move(box));
-            x += width + kItemGap;
+        std::vector<std::pair<ItemBox, float>> measured;
+        measured.reserve(raw_items_.size());
+        float sum_w = 0.0f;
+        float widest_item_w = 0.0f;
+        for (size_t i = 0; i < raw_items_.size(); ++i) {
+            auto pair = make_box(raw_items_[i], static_cast<int>(i));
+            pair.second = std::min(pair.second, max_card_w - 16.0f);
+            sum_w += pair.second;
+            widest_item_w = std::max(widest_item_w, pair.second);
+            measured.push_back(std::move(pair));
         }
-        if (!items_.empty() && (has_prev_ || has_next_)) {
-            x += 5.0f;
+
+        const bool has_arrows = !measured.empty() && (has_prev_ || has_next_);
+        const float arrows_w =
+            (has_prev_ ? kArrowWidth : 0.0f) +
+            ((has_prev_ && has_next_) ? 1.0f : 0.0f) +
+            (has_next_ ? kArrowWidth : 0.0f);
+        const float arrows_reserve = has_arrows ? (9.0f + arrows_w) : 0.0f;
+        const float gaps_w =
+            measured.size() > 1
+                ? static_cast<float>(measured.size() - 1) * kItemGap
+                : 0.0f;
+        const float single_row_need = 16.0f + sum_w + gaps_w + arrows_reserve;
+        const float single_row_cap =
+            std::min(max_card_w, std::round(660.0f * font_scale));
+
+        float cands_raw_w = 0.0f;
+        float cands_h = row + 4.0f;
+        float arrow_rel_top = 4.0f;
+        float arrow_rel_bottom = row;
+        float inline_arrow_min_x = kShadowMargin + 8.0f;
+
+        if (url_ || measured.size() <= 1 || single_row_need <= single_row_cap) {
+            // Single-row compact horizontal strip.
+            const float max_items_right =
+                kShadowMargin + max_card_w - 8.0f - arrows_reserve;
+            float x = kShadowMargin + 8.0f;
+            float max_bh = row - 4.0f;
+            for (size_t idx = 0; idx < measured.size(); ++idx) {
+                ItemBox& box = measured[idx].first;
+                float width = measured[idx].second;
+                if (idx > 0 && x + 48.0f > max_items_right) break;
+                if (x + width > max_items_right) {
+                    width = std::max(48.0f, max_items_right - x);
+                }
+                const float bh = std::max(row - 4.0f, box.box_height);
+                max_bh = std::max(max_bh, bh);
+                box.rect = D2D1::RectF(x, 4.0f, x + width, 4.0f + bh);
+                box.index = static_cast<int>(idx);
+                box.row = 0;
+                items_.push_back(std::move(box));
+                x += width + kItemGap;
+            }
+            for (auto& b : items_) {
+                const float bh = b.rect.bottom - b.rect.top;
+                const float dy = (max_bh - bh) * 0.5f;
+                b.rect.top = 4.0f + dy;
+                b.rect.bottom = 4.0f + dy + bh;
+            }
+            const float items_end_x = items_.empty() ? x : (x - kItemGap);
+            inline_arrow_min_x = items_end_x + 9.0f;
+            arrow_rel_top = 4.0f;
+            arrow_rel_bottom = 4.0f + max_bh;
+            cands_raw_w =
+                (has_arrows ? (inline_arrow_min_x + arrows_w) : items_end_x) +
+                8.0f - kShadowMargin;
+            cands_h = max_bh + 8.0f;
+            total_visual_rows = 1;
+        } else {
+            // Multi-row flex-wrap layout (up to 3-4 rows on long sentences).
+            const float wrap_target_w = std::min(
+                max_card_w,
+                std::max(std::round(580.0f * font_scale),
+                         std::min(widest_item_w + 16.0f, max_card_w)));
+            const float row_limit_x = kShadowMargin + wrap_target_w - 8.0f;
+            struct RowSpan {
+                size_t first = 0;
+                size_t last = 0;
+                float top_y = 0.0f;
+                float height = 0.0f;
+                float end_x = 0.0f;
+            };
+            std::vector<RowSpan> row_spans;
+            float x = kShadowMargin + 8.0f;
+            float rel_y = 4.0f;
+            int cur_row = 0;
+            float max_right = x;
+
+            for (size_t idx = 0; idx < measured.size(); ++idx) {
+                ItemBox& box = measured[idx].first;
+                const float w = measured[idx].second;
+                const float bh = std::max(row - 4.0f, box.box_height);
+                if (idx > 0 && x + w > row_limit_x) {
+                    rel_y += row_spans.back().height + 3.0f;
+                    ++cur_row;
+                    x = kShadowMargin + 8.0f;
+                }
+                if (row_spans.size() <= static_cast<size_t>(cur_row)) {
+                    row_spans.push_back(RowSpan{idx, idx, rel_y, bh, x + w});
+                } else {
+                    RowSpan& rs = row_spans.back();
+                    rs.last = idx;
+                    rs.height = std::max(rs.height, bh);
+                    rs.end_x = x + w;
+                }
+                box.index = static_cast<int>(idx);
+                box.row = cur_row;
+                box.rect = D2D1::RectF(x, rel_y, x + w, rel_y + bh);
+                items_.push_back(std::move(box));
+                max_right = std::max(max_right, x + w);
+                x += w + kItemGap;
+            }
+            for (const RowSpan& rs : row_spans) {
+                for (size_t k = rs.first; k <= rs.last; ++k) {
+                    const float bh = items_[k].rect.bottom - items_[k].rect.top;
+                    const float dy = (rs.height - bh) * 0.5f;
+                    items_[k].rect.top = rs.top_y + dy;
+                    items_[k].rect.bottom = rs.top_y + dy + bh;
+                }
+            }
+
+            total_visual_rows = std::max(1, static_cast<int>(row_spans.size()));
+            const RowSpan& last_rs = row_spans.back();
+            if (has_arrows) {
+                if (last_rs.end_x + arrows_reserve + 8.0f - kShadowMargin <=
+                    max_card_w) {
+                    inline_arrow_min_x = last_rs.end_x + 9.0f;
+                    max_right =
+                        std::max(max_right, inline_arrow_min_x + arrows_w);
+                    arrow_rel_top = last_rs.top_y;
+                    arrow_rel_bottom = last_rs.top_y + last_rs.height;
+                    cands_h = last_rs.top_y + last_rs.height + 4.0f;
+                } else {
+                    arrows_in_footer_ = true;
+                    const float footer_h = std::max(26.0f, row * 0.72f);
+                    const float footer_y =
+                        last_rs.top_y + last_rs.height + 4.0f;
+                    arrow_rel_top = footer_y + 3.0f;
+                    arrow_rel_bottom = footer_y + footer_h - 1.0f;
+                    cands_h = footer_y + footer_h + 4.0f;
+                }
+            } else {
+                cands_h = last_rs.top_y + last_rs.height + 4.0f;
+            }
+            cands_raw_w = max_right + 8.0f - kShadowMargin;
+        }
+
+        finalize_preedit_and_width(cands_raw_w, !url_);
+
+        const float y_shift = top + preedit_offset;
+        for (auto& box : items_) {
+            box.rect.top += y_shift;
+            box.rect.bottom += y_shift;
+        }
+        if (has_arrows) {
+            const float right_anchor =
+                kShadowMargin + card_width_ - 8.0f - arrows_w;
+            float ax = arrows_in_footer_
+                           ? right_anchor
+                           : std::max(inline_arrow_min_x, right_anchor);
             if (has_prev_) {
                 HitBox hit;
-                hit.rect = D2D1::RectF(x, c_top + 4.0f, x + kArrowWidth,
-                                       bottom - 4.0f);
+                hit.rect = D2D1::RectF(ax, y_shift + arrow_rel_top,
+                                       ax + kArrowWidth,
+                                       y_shift + arrow_rel_bottom);
                 hit.kind = -2;
                 hits_.push_back(hit);
-                x += kArrowWidth + 1.0f;
+                ax += kArrowWidth + 1.0f;
             }
             if (has_next_) {
                 HitBox hit;
-                hit.rect = D2D1::RectF(x, c_top + 4.0f, x + kArrowWidth,
-                                       bottom - 4.0f);
+                hit.rect = D2D1::RectF(ax, y_shift + arrow_rel_top,
+                                       ax + kArrowWidth,
+                                       y_shift + arrow_rel_bottom);
                 hit.kind = -1;
                 hits_.push_back(hit);
-                x += kArrowWidth;
             }
-        } else if (!items_.empty()) {
-            x -= kItemGap;
         }
-        const float pre_need =
-            preedit_offset > 0.0f ? std::min(preedit_w + 22.0f, max_card_w) : 0.0f;
-        const float raw_card_w = std::max(x + 8.0f - kShadowMargin, pre_need);
-        const float quant_card_w =
-            url_ ? raw_card_w : (std::ceil(raw_card_w / 16.0f) * 16.0f);
-        card_width_ = std::min(max_card_w, quant_card_w);
-        card_height_ = preedit_offset + row + 4.0f;
+        card_height_ = preedit_offset + cands_h;
     }
 
-    if (preedit_height_ > 0.0f && preedit_caret_x_ >= 0.0f) {
-        const float avail_pre = std::max(80.0f, card_width_ - 20.0f);
-        if (preedit_w > avail_pre) {
-            const float margin = std::min(36.0f, avail_pre * 0.25f);
-            if (preedit_caret_x_ > avail_pre - margin) {
-                preedit_scroll_x_ = std::min(
-                    preedit_w - avail_pre + 6.0f,
-                    preedit_caret_x_ - (avail_pre - margin));
-            }
-            if (preedit_scroll_x_ < 0.0f) preedit_scroll_x_ = 0.0f;
+    {
+        std::lock_guard<std::mutex> lock(grid_mutex_);
+        visual_grid_.clear();
+        visual_grid_.reserve(items_.size());
+        for (const auto& box : items_) {
+            visual_grid_.push_back(VisualSlot{
+                box.row, (box.rect.left + box.rect.right) * 0.5f});
         }
+        visual_first_text_ =
+            items_.empty() ? std::wstring() : items_.front().item.text;
+        visual_row_count_ = total_visual_rows;
     }
 
     window_width_ = card_width_ + kShadowMargin * 2.0f;
@@ -4587,17 +4846,32 @@ void CandidateWindow::Paint() {
             target_->PushAxisAlignedClip(pre_clip,
                                          D2D1_ANTIALIAS_MODE_ALIASED);
             brush->SetColor(palette.text);
-            target_->DrawTextLayout(D2D1::Point2F(px - preedit_scroll_x_, py),
-                                    preedit_layout_.Get(), brush);
+            const float draw_py =
+                preedit_wrapped_ ? (py + 2.0f - preedit_scroll_y_) : py;
+            target_->DrawTextLayout(
+                D2D1::Point2F(px - preedit_scroll_x_, draw_py),
+                preedit_layout_.Get(), brush);
             if (preedit_caret_x_ >= 0.0f) {
                 const float cx =
                     std::clamp(px + preedit_caret_x_ - preedit_scroll_x_,
                                pre_clip.left + 1.2f, pre_clip.right - 1.2f);
                 const float half_w = editing_preedit_ ? 1.15f : 0.7f;
-                const D2D1_RECT_F caret_bar = D2D1::RectF(
-                    cx - half_w, py + (editing_preedit_ ? 2.8f : 4.2f),
-                    cx + half_w,
-                    py + preedit_height_ - (editing_preedit_ ? 2.8f : 4.2f));
+                D2D1_RECT_F caret_bar{};
+                if (preedit_wrapped_) {
+                    const float cy_top = draw_py + preedit_caret_y_ +
+                                         (editing_preedit_ ? 1.2f : 2.2f);
+                    const float cy_bot =
+                        draw_py + preedit_caret_y_ + preedit_caret_h_ -
+                        (editing_preedit_ ? 1.2f : 2.2f);
+                    caret_bar = D2D1::RectF(cx - half_w, cy_top, cx + half_w,
+                                            std::max(cy_top + 8.0f, cy_bot));
+                } else {
+                    caret_bar = D2D1::RectF(
+                        cx - half_w, py + (editing_preedit_ ? 2.8f : 4.2f),
+                        cx + half_w,
+                        py + preedit_height_ -
+                            (editing_preedit_ ? 2.8f : 4.2f));
+                }
                 D2D1_COLOR_F cc = palette.accent;
                 if (!editing_preedit_) cc.a = dark_ ? 0.42f : 0.36f;
                 brush->SetColor(cc);
@@ -4713,14 +4987,22 @@ void CandidateWindow::Paint() {
                         hi_brush_->SetColor(palette.accent_fg);
                     }
                     if (hi_brush_) {
-                        IDWriteTextFormat* tf =
-                            (is_selected && text_bold_format_)
-                                ? text_bold_format_.Get()
-                                : text_format_.Get();
-                        const float box_h = vertical_ ? (row_height_ - 2.0f)
-                                                      : (row_height_ - 4.0f);
+                        IDWriteTextFormat* tf = nullptr;
+                        if (box.wrapped_text) {
+                            tf = (is_selected && text_bold_wrap_format_)
+                                     ? text_bold_wrap_format_.Get()
+                                     : text_wrap_format_.Get();
+                        }
+                        if (!tf) {
+                            tf = (is_selected && text_bold_format_)
+                                     ? text_bold_format_.Get()
+                                     : text_format_.Get();
+                        }
+                        const float box_h =
+                            std::max(16.0f, box.rect.bottom - box.rect.top);
                         const float max_w =
-                            std::max(48.0f, box.text_width + 8.0f);
+                            std::max(48.0f, box.text_width +
+                                                (box.wrapped_text ? 2.0f : 8.0f));
                         LayoutCacheKey dkey;
                         dkey.format = tf;
                         dkey.w_q =
@@ -4729,7 +5011,7 @@ void CandidateWindow::Paint() {
                             static_cast<int32_t>(std::lround(box_h * 4.0f));
                         dkey.text.reserve(cur.size() + 1 + ref.size());
                         dkey.text.append(cur);
-                        dkey.text.push_back(L'\x01');
+                        dkey.text.push_back(box.wrapped_text ? L'\x02' : L'\x01');
                         dkey.text.append(ref);
                         const auto dit = cand_diff_cache_.find(dkey);
                         if (dit != cand_diff_cache_.end()) {
@@ -4775,7 +5057,7 @@ void CandidateWindow::Paint() {
 
         if (!hits_.empty()) {
             brush->SetColor(palette.border);
-            if (vertical_) {
+            if (vertical_ || arrows_in_footer_) {
                 const float divider_y =
                     std::floor(hits_.front().rect.top - 4.0f) + 0.5f;
                 target_->DrawLine(
@@ -4786,11 +5068,11 @@ void CandidateWindow::Paint() {
             } else {
                 const float divider_x =
                     std::floor(hits_.front().rect.left - 4.0f) + 0.5f;
-                const float div_top =
-                    top + (preedit_height_ > 0.0f ? (preedit_height_ + 7.0f)
-                                                  : 8.0f);
+                const float div_top = hits_.front().rect.top + 3.5f;
+                const float div_bot = hits_.front().rect.bottom - 3.5f;
                 target_->DrawLine(D2D1::Point2F(divider_x, div_top),
-                                  D2D1::Point2F(divider_x, bottom - 8.0f),
+                                  D2D1::Point2F(divider_x,
+                                                std::max(div_top + 4.0f, div_bot)),
                                   brush, 1.0f);
             }
             for (const HitBox& hit : hits_) {
