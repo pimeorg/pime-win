@@ -538,6 +538,7 @@ void TestCoreEngineEndToEnd() {
         add1["text"] = ClipEscape(L"\u9879\u76EE\u4F1A\u8BAE\u7EAA\u8981 2026");
         add1["preview"] = ClipEscape(L"\u9879\u76EE\u4F1A\u8BAE\u7EAA\u8981 2026");
         add1["app"] = ClipEscape(L"Notepad");
+        add1["app_path"] = ClipEscape(L"C:\\Windows\\notepad.exe");
         engine.Clipboard(session, PIME_CLIPBOARD_UPDATE,
                          EncodeClipFields(add1, true));
 
@@ -608,7 +609,9 @@ void TestCoreEngineEndToEnd() {
         auto s_cands = FindCandidates(r);
         CHECK(!s_cands.empty());
         CHECK(DecodeClipFields(s_cands[0].label, &label_fields) &&
-              label_fields["id"] == "doc_hyjy_1");
+              label_fields["id"] == "doc_hyjy_1" &&
+              ClipUnescape(label_fields["app_path"]) ==
+                  L"C:\\Windows\\notepad.exe");
 
         // Polyphone initials search: "yhhz" -> "银行行长审批通过"
         r = engine.Clipboard(session, PIME_CLIPBOARD_SEARCH, "yhhz");
@@ -705,6 +708,34 @@ void TestCoreEngineEndToEnd() {
         set_hcat["cat"] = "0";
         engine.Clipboard(session, PIME_CLIPBOARD_COMMAND,
                          EncodeClipFields(set_hcat, true));
+
+        // Hub alias search matches `riqi` while keeping `note` pure Chinese (no leaked ASCII tokens)
+        r = engine.Clipboard(session, PIME_CLIPBOARD_SEARCH, "riqi");
+        s_cands = FindCandidates(r);
+        CHECK(!s_cands.empty() &&
+              DecodeClipFields(s_cands[0].label, &label_fields) &&
+              ClipUnescape(label_fields["note"]).find(L"riqi") ==
+                  std::wstring::npos);
+        r = engine.Clipboard(session, PIME_CLIPBOARD_SEARCH, "");
+
+        // Chinese LaTeX/physics prose with `{` and `;` must NOT be misclassified as code
+        ClipFields prose_note;
+        prose_note["op"] = "add";
+        prose_note["id"] = "prose_latex_1";
+        prose_note["kind"] = "text";
+        prose_note["sub"] = "plain";
+        prose_note["text"] = ClipEscape(
+            L"平面动量矩定理完整解题大纲\n公式：\\frac{1}{2}mv^2; 注意正方向");
+        engine.Clipboard(session, PIME_CLIPBOARD_UPDATE,
+                         EncodeClipFields(prose_note, true));
+        r = engine.ClipboardAction(session, PIME_CLIPBOARD_FILTER, 0, 2);
+        s_cands = FindCandidates(r);
+        for (const auto& cand : s_cands) {
+            ClipFields cf;
+            if (DecodeClipFields(cand.label, &cf)) {
+                CHECK(cf["id"] != "prose_latex_1");
+            }
+        }
 
         // Custom snippet creation (`op=create`) + Delete + Lossless Undo (`op=undo`)
         r = engine.ClipboardAction(session, PIME_CLIPBOARD_FILTER, 0, 0);

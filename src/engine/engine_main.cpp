@@ -241,6 +241,11 @@ void SlicePage(SessionUi& ui) {
     }
 }
 
+bool IsUiThread() {
+    return g_wake &&
+           GetCurrentThreadId() == GetWindowThreadProcessId(g_wake, nullptr);
+}
+
 // Runs `task` on the UI thread, where the layered window and D2D live.
 void PostUi(std::function<void()> task) {
     {
@@ -291,7 +296,15 @@ void PushModeChanged(SessionId session, bool chinese) {
 // list mechanically and decides nothing itself.
 InputState CurrentInputState(const SessionUi& ui) {
     InputState state;
-    const bool clip_active = ui.clipboard_mode || ClipboardPanelActive(nullptr);
+    const bool modal_open = ClipboardModalOpen();
+    if (!modal_open && IsSelfEngineApp(ui.app)) {
+        // Never let pime_tsf.dll loaded inside pime_engine.exe intercept
+        // CandidateWindow's own standalone keyboard input or trigger
+        // synchronous self-IPC pipe calls on the UI thread.
+        return state;
+    }
+    const bool clip_active =
+        !modal_open && (ui.clipboard_mode || ClipboardPanelActive(nullptr));
     if (ui.chinese) state.flags |= kInputChinese;
     if (!ui.composition.empty()) state.flags |= kInputComposing;
     if (ui.candidates_up) state.flags |= kInputCandidates;
@@ -302,7 +315,8 @@ InputState CurrentInputState(const SessionUi& ui) {
                       kKeyClassEnter | kKeyClassEscape | kKeyClassBackspace |
                       kKeyClassDelete | kKeyClassArrow | kKeyClassPaging |
                       kKeyClassHomeEnd | kKeyClassTab | kKeyClassPrintable;
-        // Clipboard workspace shortcuts: Ctrl+P/C/O/E/F/V/Z/N/L, Alt+Enter/Arrows, F2/F4, Alt+1..9.
+        // Clipboard workspace shortcuts: Ctrl+A/P/C/O/E/F/V/Z/N/L, Alt+Enter/Arrows, F2/F4, Alt/Ctrl+1..9.
+        state.claim_keys.push_back(InputClaimKey{'A', 2});
         state.claim_keys.push_back(InputClaimKey{'P', 2});
         state.claim_keys.push_back(InputClaimKey{'C', 2});
         state.claim_keys.push_back(InputClaimKey{'O', 2});
@@ -320,6 +334,7 @@ InputState CurrentInputState(const SessionUi& ui) {
         state.claim_keys.push_back(InputClaimKey{VK_F2, 0});
         state.claim_keys.push_back(InputClaimKey{VK_F4, 0});
         for (uint32_t k = '1'; k <= '9'; ++k) {
+            state.claim_keys.push_back(InputClaimKey{k, 2});
             state.claim_keys.push_back(InputClaimKey{k, 4});
         }
     } else if (ui.url_mode) {
@@ -522,33 +537,48 @@ std::vector<UiCommand> ApplyCommands(SessionId session, const std::vector<UiComm
             if (clipboard_was) {
                 ui.clipboard_mode = false;
                 ui.clipboard_standalone = false;
-                ui.clipboard_digit_search = false;
+                ui.clipboard_search_open = false;
                 ui.clipboard_query.clear();
                 ui.clipboard_filter = 0;
                 ui.clipboard_hub_cat = 0;
                 ui.clipboard_first = 0;
-                ui.clipboard_multi.clear();
+                ui.clipboard_multi_mode = false;
+                ui.clipboard_multi_order.clear();
+                ui.clipboard_multi_anchor.clear();
                 clipboard_closed = true;
             }
         } else {
             ui.all_items = std::move(items);
-            for (CandidateItem& item : ui.all_items) {
-                item.clip_selected =
-                    !item.clip.id.empty() &&
-                    ui.clipboard_multi.count(item.clip.id) != 0;
+            if (!ui.clipboard_multi_order.empty()) {
+                std::set<std::wstring> alive;
+                for (const CandidateItem& item : ui.all_items) {
+                    if (item.clip_entry && !item.clip.id.empty()) {
+                        alive.insert(item.clip.id);
+                    }
+                }
+                ui.clipboard_multi_order.erase(
+                    std::remove_if(ui.clipboard_multi_order.begin(),
+                                   ui.clipboard_multi_order.end(),
+                                   [&](const std::wstring& id) {
+                                       return alive.count(id) == 0;
+                                   }),
+                    ui.clipboard_multi_order.end());
+                if (ui.clipboard_multi_order.empty()) {
+                    ui.clipboard_multi_mode = false;
+                }
             }
             ui.show_labels =
                 !ui.all_items.empty() && !ui.all_items[0].label.empty();
             ui.candidates_up = true;
             if (clipboard_was && preserve_sel && !ui.all_items.empty()) {
                 const int total = static_cast<int>(ui.all_items.size());
-                const int vis = std::max(1, std::min(total, ClipboardRows()));
                 ui.selected = std::min<uint32_t>(
                     prev_selected, static_cast<uint32_t>(total - 1));
                 ui.clipboard_first =
-                    std::clamp(prev_first, 0, std::max(0, total - vis));
+                    std::clamp(prev_first, 0, std::max(0, total - 1));
             } else {
                 ui.selected = 0;
+                ui.clipboard_scroll_to_sel = true;
             }
             // Keep idle prediction suppressed on desktop whenever composition
             // returns to empty so cursor clicks/arrows never flash unsolicited popups.
@@ -559,11 +589,13 @@ std::vector<UiCommand> ApplyCommands(SessionId session, const std::vector<UiComm
             if (clipboard_was && composition_changed) {
                 ui.clipboard_mode = false;
                 ui.clipboard_standalone = false;
-                ui.clipboard_digit_search = false;
+                ui.clipboard_search_open = false;
                 ui.clipboard_query.clear();
                 ui.clipboard_filter = 0;
                 ui.clipboard_first = 0;
-                ui.clipboard_multi.clear();
+                ui.clipboard_multi_mode = false;
+                ui.clipboard_multi_order.clear();
+                ui.clipboard_multi_anchor.clear();
                 clipboard_closed = true;
             }
             SlicePage(ui);
@@ -571,7 +603,7 @@ std::vector<UiCommand> ApplyCommands(SessionId session, const std::vector<UiComm
         if (committed || ui.composition.empty()) ui.suppress_prediction = true;
     }
     if (clipboard_closed) {
-        SyncClipboardMouseHook(false);
+        NotifyClipboardClosedByCommands(session);
         WriteLog(LogLevel::Info, "clipboard", "list closed");
     }
     if (committed) {
@@ -595,11 +627,14 @@ void HideStrip(SessionId session) {
             ClearCandidates(it->second);
             it->second.clipboard_mode = false;
             it->second.clipboard_standalone = false;
-            it->second.clipboard_digit_search = false;
+            it->second.clipboard_search_open = false;
             it->second.clipboard_preserve_sel = false;
             it->second.clipboard_query.clear();
             it->second.clipboard_filter = 0;
             it->second.clipboard_first = 0;
+            it->second.clipboard_multi_mode = false;
+            it->second.clipboard_multi_order.clear();
+            it->second.clipboard_multi_anchor.clear();
             it->second.composition.clear();
             it->second.composition_cursor = 0;
             it->second.editing_preedit = false;
@@ -608,7 +643,7 @@ void HideStrip(SessionId session) {
             it->second.url_text.clear();
         }
     }
-    if (was_clip) SyncClipboardMouseHook(false);
+    if (was_clip) NotifyClipboardClosedByCommands(session);
     PostUi([session] {
         if (g_shown == session) {
             g_window.CloseClipboardPreview();
@@ -660,15 +695,25 @@ void Render(SessionId session, bool badge) {
             }
             return;
         }
+        bool queue_active = false;
+        int queue_count = 0;
+        std::wstring queue_preview;
+        PopulateClipboardOverlayMarks(&ui, &queue_active, &queue_count,
+                                      &queue_preview);
         g_window.SetClipboardStyle(PanelStyle());
+        g_window.SetClipboardQueueState(queue_active, queue_count,
+                                        queue_preview);
         g_window.ShowClipboard(ui.all_items, ui.clipboard_tab_counts,
                                ToWide(ui.clipboard_query), ui.clipboard_filter,
                                static_cast<int>(ui.selected),
-                               ui.clipboard_first, caret,
+                               ui.clipboard_first, ui.caret,
                                ui.clipboard_standalone,
-                               ui.clipboard_digit_search,
+                               ui.clipboard_search_open,
                                ui.clipboard_hub_cat,
-                               ui.clipboard_undo_count);
+                               ui.clipboard_undo_count,
+                               ui.clipboard_multi_mode,
+                               static_cast<int>(ui.clipboard_multi_order.size()),
+                               ui.clipboard_scroll_to_sel);
         g_shown = session;
         return;
     }
@@ -760,12 +805,14 @@ std::vector<UiCommand> ChangeMode(SessionId session, bool chinese,
             ClearCandidates(ui);
             ui.clipboard_mode = false;
             ui.clipboard_standalone = false;
-            ui.clipboard_digit_search = false;
+            ui.clipboard_search_open = false;
             ui.clipboard_preserve_sel = false;
             ui.clipboard_query.clear();
             ui.clipboard_filter = 0;
             ui.clipboard_first = 0;
-            ui.clipboard_multi.clear();
+            ui.clipboard_multi_mode = false;
+            ui.clipboard_multi_order.clear();
+            ui.clipboard_multi_anchor.clear();
         }
         ui.chinese = chinese;
         if (badge_caret) ui.caret = *badge_caret;
@@ -796,13 +843,15 @@ void ApplyLocal(SessionId session, const KeyResult& result) {
 // ONLY when an active composition or clipboard panel is currently open.
 bool CanInterceptAltDigitNow(uint32_t digit_vk, SessionId* out_session) {
     if (digit_vk < '0' || digit_vk > '9') return false;
-    SessionId active_clip = 0;
-    if (ClipboardPanelActive(&active_clip) && active_clip) {
-        if (digit_vk >= '1' && digit_vk <= '9') {
-            if (out_session) *out_session = active_clip;
-            return true;
+    if (!ClipboardModalOpen()) {
+        SessionId active_clip = 0;
+        if (ClipboardPanelActive(&active_clip) && active_clip) {
+            if (digit_vk >= '1' && digit_vk <= '9') {
+                if (out_session) *out_session = active_clip;
+                return true;
+            }
+            return false;
         }
-        return false;
     }
     std::lock_guard<std::mutex> lock(g_state_mutex);
     const SessionId sid = g_shown ? g_shown : g_active_session;
@@ -1032,6 +1081,25 @@ struct EngineUi final : CandidateWindow::Delegate {
         }
         PasteClipboardEntry(g_shown, meta);
     }
+    void OnClipboardQuickPaste(int index, bool plain) override {
+        if (!g_shown) return;
+        ClipMeta meta;
+        if (!RowMeta(g_shown, index, &meta)) {
+            CloseClipboardList(g_shown);
+            return;
+        }
+        PasteClipboardEntry(g_shown, meta, plain);
+    }
+    void OnClipboardCopy(int index, bool plain) override {
+        if (!g_shown) return;
+        ClipMeta meta;
+        if (!RowMeta(g_shown, index, &meta)) return;
+        CopyClipboardEntry(g_shown, meta, plain);
+    }
+    void OnClipboardQuickAction(int index) override {
+        if (!g_shown) return;
+        RunClipboardQuickAction(g_shown, index);
+    }
     void OnClipboardClicked(int index, bool ctrl, bool shift,
                             bool double_click) override {
         if (!g_shown) return;
@@ -1041,22 +1109,16 @@ struct EngineUi final : CandidateWindow::Delegate {
             CloseClipboardList(session);
             return;
         }
-        if (ctrl) {
-            {
-                std::lock_guard<std::mutex> lock(g_state_mutex);
-                const auto it = g_ui.find(session);
-                if (it != g_ui.end()) {
-                    std::set<std::wstring>& multi =
-                        it->second.clipboard_multi;
-                    if (multi.count(meta.id)) {
-                        multi.erase(meta.id);
-                    } else {
-                        multi.insert(meta.id);
-                    }
-                    it->second.selected = static_cast<uint32_t>(index);
-                }
+        bool in_multi_mode = false;
+        {
+            std::lock_guard<std::mutex> lock(g_state_mutex);
+            const auto it = g_ui.find(session);
+            if (it != g_ui.end()) in_multi_mode = it->second.clipboard_multi_mode;
+        }
+        if (ctrl || in_multi_mode) {
+            if (!double_click) {
+                ToggleMultiSelectItem(session, index, shift);
             }
-            Render(session);
             return;
         }
         const ClipboardPolicy policy = CurrentPolicy();
@@ -1074,6 +1136,7 @@ struct EngineUi final : CandidateWindow::Delegate {
                     const auto it = g_ui.find(session);
                     if (it != g_ui.end()) {
                         it->second.selected = static_cast<uint32_t>(index);
+                        it->second.clipboard_scroll_to_sel = false;
                     }
                 }
                 Render(session);
@@ -1088,6 +1151,7 @@ struct EngineUi final : CandidateWindow::Delegate {
                 const auto it = g_ui.find(session);
                 if (it != g_ui.end()) {
                     it->second.selected = static_cast<uint32_t>(index);
+                    it->second.clipboard_scroll_to_sel = false;
                 }
             }
             Render(session);
@@ -1149,9 +1213,11 @@ struct EngineUi final : CandidateWindow::Delegate {
             const auto it = g_ui.find(session);
             if (it != g_ui.end()) {
                 it->second.clipboard_filter = static_cast<uint32_t>(filter);
+                it->second.clipboard_search_open = false;
                 if (filter != 7) it->second.clipboard_hub_cat = 0;
                 it->second.selected = 0;
                 it->second.clipboard_first = 0;
+                it->second.clipboard_scroll_to_sel = true;
             }
         }
         ApplyLocal(session, CoreEngine::Instance().ClipboardAction(
@@ -1164,6 +1230,9 @@ struct EngineUi final : CandidateWindow::Delegate {
     void OnClipboardScrolled(int rows) override {
         if (!g_shown || rows == 0) return;
         const SessionId session = g_shown;
+        const int cur_first = g_window.clipboard_rendered_first();
+        const int full_vis =
+            std::max(1, g_window.clipboard_rendered_full_count());
         {
             std::lock_guard<std::mutex> lock(g_state_mutex);
             const auto it = g_ui.find(session);
@@ -1171,18 +1240,21 @@ struct EngineUi final : CandidateWindow::Delegate {
             SessionUi& ui = it->second;
             const int total = static_cast<int>(ui.all_items.size());
             if (total == 0) return;
-            const int vis = std::max(1, std::min(total, ClipboardRows()));
-            const int max_first = std::max(0, total - vis);
+            const int max_first = std::max(0, total - full_vis);
             const int next_first =
-                std::clamp(ui.clipboard_first + rows, 0, max_first);
-            if (next_first == ui.clipboard_first) return;
+                std::clamp(cur_first + rows, 0, max_first);
+            if (next_first == cur_first && !ui.clipboard_scroll_to_sel) return;
             ui.clipboard_first = next_first;
+            ui.clipboard_scroll_to_sel = false;
         }
         Render(session);
     }
     void OnClipboardScrollTo(int first) override {
         if (!g_shown) return;
         const SessionId session = g_shown;
+        const int cur_first = g_window.clipboard_rendered_first();
+        const int full_vis =
+            std::max(1, g_window.clipboard_rendered_full_count());
         {
             std::lock_guard<std::mutex> lock(g_state_mutex);
             const auto it = g_ui.find(session);
@@ -1190,11 +1262,11 @@ struct EngineUi final : CandidateWindow::Delegate {
             SessionUi& ui = it->second;
             const int total = static_cast<int>(ui.all_items.size());
             if (total == 0) return;
-            const int vis = std::max(1, std::min(total, ClipboardRows()));
-            const int max_first = std::max(0, total - vis);
+            const int max_first = std::max(0, total - full_vis);
             const int next_first = std::clamp(first, 0, max_first);
-            if (next_first == ui.clipboard_first) return;
+            if (next_first == cur_first && !ui.clipboard_scroll_to_sel) return;
             ui.clipboard_first = next_first;
+            ui.clipboard_scroll_to_sel = false;
         }
         Render(session);
     }
@@ -1210,29 +1282,90 @@ struct EngineUi final : CandidateWindow::Delegate {
     }
     void OnClipboardSearchBoxClicked() override {
         if (!g_shown) return;
+        {
+            std::lock_guard<std::mutex> lock(g_state_mutex);
+            const auto it = g_ui.find(g_shown);
+            if (it != g_ui.end() && it->second.clipboard_mode) {
+                it->second.clipboard_standalone = true;
+                it->second.clipboard_search_open = true;
+            }
+        }
+        Render(g_shown);
         g_window.FocusPopup();
         Render(g_shown);
     }
-    void OnClipboardToggleDigitMode() override {
+    void OnClipboardToggleSearch(bool open) override {
         if (!g_shown) return;
         const SessionId session = g_shown;
-        bool digit_mode = false;
+        bool need_clear = false;
         {
             std::lock_guard<std::mutex> lock(g_state_mutex);
             const auto it = g_ui.find(session);
             if (it == g_ui.end() || !it->second.clipboard_mode) return;
-            it->second.clipboard_digit_search =
-                !it->second.clipboard_digit_search;
-            digit_mode = it->second.clipboard_digit_search;
+            it->second.clipboard_search_open = open;
+            if (!open && !it->second.clipboard_query.empty()) {
+                it->second.clipboard_query.clear();
+                it->second.selected = 0;
+                it->second.clipboard_first = 0;
+                it->second.clipboard_scroll_to_sel = true;
+                it->second.page = 0;
+                need_clear = true;
+            }
         }
-        Render(session);
-        g_window.ShowClipboardToast(
-            digit_mode
-                ? L"已开启数字搜索模式（空搜索框按 0-9 直接检索，Alt+1-9 粘贴）"
-                : L"已恢复空搜索框 1-9 快捷粘贴（输入字母后 0-9 仍自然打字）");
+        if (need_clear) {
+            ApplyLocal(session,
+                       CoreEngine::Instance().Clipboard(
+                           session, PIME_CLIPBOARD_SEARCH, std::string()));
+        } else {
+            Render(session);
+        }
     }
     void OnClipboardToggleLayout() override {
         ToggleClipboardPanelLayout();
+    }
+    void OnClipboardTogglePasteQueue() override {
+        if (!g_shown) return;
+        ToggleLivePasteQueue(g_shown);
+    }
+    void OnClipboardQueueNext(bool plain) override {
+        if (!g_shown) return;
+        PasteNextFromQueue(g_shown, plain);
+    }
+    void OnClipboardQueueSkip() override {
+        if (!g_shown) return;
+        SkipPasteQueueHead(g_shown);
+    }
+    void OnClipboardQueueStop() override {
+        if (!g_shown) return;
+        StopPasteQueue(g_shown);
+    }
+    void OnClipboardMultiMergeCopy(bool show_menu, POINT screen) override {
+        if (!g_shown) return;
+        MergeCopySelectedEntries(g_shown, show_menu, screen);
+    }
+    void OnClipboardMultiEnqueue() override {
+        if (!g_shown) return;
+        EnqueuePasteQueueEntries(g_shown, SelectedEntries(g_shown, -1));
+    }
+    void OnClipboardMultiPin() override {
+        if (!g_shown) return;
+        const std::vector<ClipMeta> sel = SelectedEntries(g_shown, -1);
+        if (sel.empty()) return;
+        bool all_pinned = true;
+        for (const ClipMeta& m : sel) {
+            if (!m.pinned) all_pinned = false;
+        }
+        PinClipboardEntries(g_shown, sel, !all_pinned);
+    }
+    void OnClipboardMultiDelete() override {
+        if (!g_shown) return;
+        const std::vector<ClipMeta> sel = SelectedEntries(g_shown, -1);
+        if (sel.empty()) return;
+        DeleteClipboardEntries(g_shown, sel);
+    }
+    void OnClipboardMultiExit() override {
+        if (!g_shown) return;
+        ExitMultiSelectMode(g_shown);
     }
     void OnClipboardCreateNew() override {
         if (!g_shown) return;
@@ -1273,9 +1406,9 @@ struct EngineUi final : CandidateWindow::Delegate {
             const auto it = g_ui.find(session);
             if (it == g_ui.end() || !it->second.clipboard_mode) return;
             it->second.clipboard_query.clear();
-            it->second.clipboard_digit_search = false;
             it->second.selected = 0;
             it->second.clipboard_first = 0;
+            it->second.clipboard_scroll_to_sel = true;
             it->second.page = 0;
         }
         ApplyLocal(session, CoreEngine::Instance().Clipboard(
@@ -1559,18 +1692,22 @@ void HandleMessage(Client* client, const Message& request) {
                 !reader.Str(&before) || !reader.Str(&after)) {
                 return;
             }
-            // Delegate clipboard-mode keys to the shared clipboard controller.
+            // Delegate clipboard-mode keys to the shared clipboard controller,
+            // except while a modal PromptText / file dialog is open.
+            const bool modal_open = ClipboardModalOpen();
             SessionId clip_target = 0;
-            bool in_clipboard_mode = ClipboardPanelActive(&clip_target);
+            bool in_clipboard_mode =
+                !modal_open && ClipboardPanelActive(&clip_target);
             {
                 std::lock_guard<std::mutex> lock(g_state_mutex);
                 const auto it = g_ui.find(request.session);
                 if (it != g_ui.end()) {
                     const SessionUi& ui = it->second;
-                    if (!IsSelfEngineApp(ui.app) || ClipboardModalOpen()) {
+                    if (!IsSelfEngineApp(ui.app) || modal_open) {
                         g_active_session = request.session;
                     }
-                    if (!ui.url_mode && ui.clipboard_mode && ui.candidates_up) {
+                    if (!modal_open && !ui.url_mode && ui.clipboard_mode &&
+                        ui.candidates_up) {
                         in_clipboard_mode = true;
                         clip_target = request.session;
                     }
@@ -2115,6 +2252,7 @@ void HandleMessage(Client* client, const Message& request) {
             if (!focused) {
                 // A global hotkey must not leave the list floating over an app
                 // that no longer owns the input focus.
+                OnTargetSessionFocusLost(request.session);
                 CloseClipboardList(request.session);
                 {
                     std::lock_guard<std::mutex> lock(g_state_mutex);
@@ -2128,12 +2266,14 @@ void HandleMessage(Client* client, const Message& request) {
                         ClearCandidates(ui);
                         ui.clipboard_mode = false;
                         ui.clipboard_standalone = false;
-                        ui.clipboard_digit_search = false;
+                        ui.clipboard_search_open = false;
                         ui.clipboard_preserve_sel = false;
                         ui.clipboard_query.clear();
                         ui.clipboard_filter = 0;
                         ui.clipboard_first = 0;
-                        ui.clipboard_multi.clear();
+                        ui.clipboard_multi_mode = false;
+                        ui.clipboard_multi_order.clear();
+                        ui.clipboard_multi_anchor.clear();
                     }
                 }
                 CoreEngine::Instance().Reset(request.session);
@@ -2177,15 +2317,17 @@ void HandleMessage(Client* client, const Message& request) {
                     ClearCandidates(it->second);
                     it->second.clipboard_mode = false;
                     it->second.clipboard_standalone = false;
-                    it->second.clipboard_digit_search = false;
+                    it->second.clipboard_search_open = false;
                     it->second.clipboard_preserve_sel = false;
                     it->second.clipboard_query.clear();
                     it->second.clipboard_filter = 0;
                     it->second.clipboard_first = 0;
-                    it->second.clipboard_multi.clear();
+                    it->second.clipboard_multi_mode = false;
+                    it->second.clipboard_multi_order.clear();
+                    it->second.clipboard_multi_anchor.clear();
                 }
             }
-            if (was_clip) SyncClipboardMouseHook(false);
+            if (was_clip) NotifyClipboardClosedByCommands(request.session);
             PushInputState(request.session);
             PostUi([session = request.session] {
                 if (g_shown == session) {

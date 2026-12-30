@@ -42,8 +42,9 @@ struct SessionUi {
     bool candidates_up = false;
     bool clipboard_mode = false;
     bool clipboard_standalone = false;
-    bool clipboard_digit_search = false;
+    bool clipboard_search_open = false;
     bool clipboard_preserve_sel = false;
+    bool clipboard_scroll_to_sel = true;
     std::string clipboard_query;
     uint32_t clipboard_filter = 0;
     int clipboard_hub_cat = 0;
@@ -64,13 +65,15 @@ struct SessionUi {
     std::wstring url_text;
     RECT caret{};
     bool suppress_prediction = true;
-    std::set<std::wstring> clipboard_multi;
+    bool clipboard_multi_mode = false;
+    std::vector<std::wstring> clipboard_multi_order;
+    std::wstring clipboard_multi_anchor;
 };
 
 struct ClipboardPolicy {
     bool enabled = true;
     bool paused = false;
-    bool split_layout = true;
+    bool split_layout = true;  // true: Standard Polymorphic Card View, false: Compact 1-Line View
     bool capture_text = true;
     bool capture_images = true;
     bool ocr_images = true;
@@ -108,6 +111,7 @@ extern HHOOK g_copy_hook;
 extern bool g_clipboard_hotkey;
 
 // Engine UI & command helpers (defined in engine_main.cpp).
+bool IsUiThread();
 void PostUi(std::function<void()> task);
 void ClearCandidates(SessionUi& ui);
 void PushHostCommands(SessionId session, const std::vector<UiCommand>& commands);
@@ -123,11 +127,16 @@ void DispatchHookAltDigit(SessionId session, uint32_t digit_vk);
 ClipboardPolicy CurrentPolicy();
 SessionId ClipboardSession();
 bool ClipboardPanelActive(SessionId* out_session = nullptr);
+std::wstring CurrentLiveClipboardId();
+void PopulateClipboardOverlayMarks(SessionUi* ui, bool* out_queue_active,
+                                   int* out_queue_count,
+                                   std::wstring* out_queue_preview);
 void StartClipboardWorker();
 void StopClipboardWorker();
 void FlushSoftDeletedClipAssets();
 void RefreshClipboardPolicy();
 void RefreshClipboardPanel(SessionId session);
+int ClipboardRowsForDensity(uint32_t density);
 int ClipboardRows();
 ClipboardStyle PanelStyle();
 void ToggleClipboardPanelLayout();
@@ -149,6 +158,8 @@ void OnClipboardCaptureTick();
 void OnDeferredPasteTick();
 void OpenClipboardList();
 void CloseClipboardList(SessionId session);
+void OnTargetSessionFocusLost(SessionId lost_session);
+void NotifyClipboardClosedByCommands(SessionId session);
 void SyncClipboardMouseHook(bool want);
 bool ClipboardModalOpen();
 
@@ -166,6 +177,7 @@ void PasteRawClipboardText(SessionId session, const std::wstring& text,
                            bool copy_only);
 void ToggleClipboardPreview(SessionId session, int index);
 void RunClipboardPreviewAction(SessionId session, int index, int action);
+void RunClipboardQuickAction(SessionId session, int index);
 void ExtractAndCopyImageOcr(SessionId session, const ClipMeta& meta);
 void ToggleClipboardPause();
 void OpenClipboardSettingsWindow();
@@ -180,6 +192,15 @@ void ClearClipboardUnpinned(SessionId session);
 void EditClipboardEntry(SessionId session, int index, const ClipMeta& meta,
                         bool note_only);
 void ImportClipboardFiles(SessionId session);
+void ToggleMultiSelectItem(SessionId session, int index, bool range_select);
+void ExitMultiSelectMode(SessionId session);
+void MergeCopySelectedEntries(SessionId session, bool show_menu, POINT screen);
+void ToggleLivePasteQueue(SessionId session);
+void EnqueuePasteQueueEntries(SessionId session,
+                              const std::vector<ClipMeta>& entries);
+void PasteNextFromQueue(SessionId session, bool plain);
+void SkipPasteQueueHead(SessionId session);
+void StopPasteQueue(SessionId session);
 void PasteQueueStep();
 void StartPasteQueue(SessionId session, std::vector<ClipMeta> entries);
 void ShowClipboardEntryMenu(SessionId session, int index, POINT screen);
