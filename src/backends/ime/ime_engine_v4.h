@@ -40,6 +40,8 @@ extern "C" {
 #define IME_V4_TOK_APP_DOC    7
 #define IME_V4_TOK_APP_CODE   8
 #define IME_V4_TOK_APP_SEARCH 9
+#define IME_V4_TOK_PY         10
+#define IME_V4_TOK_OUT        11
 #define IME_V4_TOK_APP_MAIL   10
 #define IME_V4_TOK_APP_TERM   11
 

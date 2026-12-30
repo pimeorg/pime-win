@@ -578,7 +578,7 @@ static pime_status backend_load(const uint8_t *desc, uint32_t len, uint64_t *out
 
     int is_v4 = g_models[midx].is_v4;
     if (is_v4) {
-        ime_v4_ctx_t *ctx4 = ime_v4_ctx_create(g_models[midx].model_v4, 4);
+        ime_v4_ctx_t *ctx4 = ime_v4_ctx_create(g_models[midx].model_v4, 0);
         ime_v4_user_dict_t *ud4 = ime_v4_user_dict_create();
         if (!ctx4 || !ud4) {
             if (ctx4) ime_v4_ctx_free(ctx4);
