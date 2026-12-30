@@ -48,7 +48,7 @@ constexpr ULONG kSurroundingAfter = 96;
 // caret while the document is idle and reports it when it differs from the
 // last report.
 constexpr UINT_PTR kSurroundingTimer = 1;
-constexpr UINT kSurroundingPollMs = 500;
+constexpr UINT kSurroundingPollMs = 180;
 // The engine is started off the UI thread; this timer polls until the pipe
 // handshake completes so activation never blocks the host on engine startup.
 constexpr UINT_PTR kEngineReadyTimer = 2;
@@ -530,8 +530,11 @@ public:
         reported_before_ = context_before_;
         reported_after_ = context_after_;
         if (baseline) return;
-        IpcClient::Instance().Surrounding(session_, ToUtf8(context_before_),
-                                          ToUtf8(context_after_));
+        const bool moved_to_empty =
+            context_before_.empty() && context_after_.empty();
+        IpcClient::Instance().Surrounding(
+            session_, moved_to_empty ? "\n" : ToUtf8(context_before_),
+            ToUtf8(context_after_));
     }
 
     // ---- ITfThreadMgrEventSink ------------------------------------------

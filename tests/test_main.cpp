@@ -1931,6 +1931,66 @@ void TestCoreEngineEndToEnd() {
             check_in_top3("yongdockerbushu",
                           "\xE7\x94\xA8" "Docker" "\xE9\x83\xA8\xE7\xBD\xB2"); // 用Docker部署
 
+            // (C2) Universal Mixed Quanpin + Jianpin (leading, trailing, mid-word, CV-pair acronym, & 2-word compound)
+            check_in_top3("cmwangliang", "\xE9\xAD\x91\xE9\xAD\x85\xE9\xAD\x8D\xE9\xAD\x89");   // 魑魅魍魉
+            check_in_top3("chimeiwl", "\xE9\xAD\x91\xE9\xAD\x85\xE9\xAD\x8D\xE9\xAD\x89");      // 魑魅魍魉
+            check_in_top3("chimwangliang", "\xE9\xAD\x91\xE9\xAD\x85\xE9\xAD\x8D\xE9\xAD\x89"); // 魑魅魍魉
+            check_in_top3("kxzidian", "\xE5\xBA\xB7\xE7\x86\x99\xE5\xAD\x97\xE5\x85\xB8");      // 康熙字典
+            check_in_top3("kangxizd", "\xE5\xBA\xB7\xE7\x86\x99\xE5\xAD\x97\xE5\x85\xB8");      // 康熙字典
+            check_in_top3("zjtiaodong", "\xE5\xAD\x97\xE8\x8A\x82\xE8\xB7\xB3\xE5\x8A\xA8");    // 字节跳动
+            check_in_top3("pajj", "\xE6\x8B\x8D\xE6\xA1\x88\xE5\x8F\xAB\xE7\xBB\x9D");          // 拍案叫绝
+            check_in_top3("wzrongyao", "\xE7\x8E\x8B\xE8\x80\x85\xE8\x8D\xA3\xE8\x80\x80");     // 王者荣耀
+            check_in_top3("lbkuaipao", "\xE8\x90\x9D\xE5\x8D\x9C\xE5\xBF\xAB\xE8\xB7\x91");     // 萝卜快跑
+            check_in_top3("sgshurufa", "\xE6\x90\x9C\xE7\x8B\x97\xE8\xBE\x93\xE5\x85\xA5\xE6\xB3\x95"); // 搜狗输入法
+
+            // (C3) User-dict boundary anti-hallucination & Preedit/Surrounding cursor FIM focus
+            {
+                // Commit "自动态分配" into user dict, then ensure complete 2-syl "zidong" never hallucinates extra chars
+                TypeAscii(engine, v45_sess, "zidongtaifenpei");
+                PressVKey(engine, v45_sess, VK_SPACE);
+                engine.Surrounding(v45_sess, "\n", "");
+
+                KeyResult zd_res = TypeAscii(engine, v45_sess, "zhezhongnengbunengzidong");
+                const auto zd_cs = FindCandidates(zd_res);
+                CHECK(!zd_cs.empty() &&
+                      zd_cs[0].text == "\xE8\xBF\x99\xE7\xA7\x8D\xE8\x83\xBD\xE4\xB8\x8D\xE8\x83\xBD\xE8\x87\xAA\xE5\x8A\xA8"); // 这种能不能自动
+                bool has_extra_tai = false;
+                for (const auto& c : zd_cs) {
+                    if (c.text.find("\xE8\x87\xAA\xE5\x8A\xA8\xE6\x80\x81") != std::string::npos) { // 自动态
+                        has_extra_tai = true;
+                        break;
+                    }
+                }
+                CHECK(!has_extra_tai);
+                PressVKey(engine, v45_sess, VK_ESCAPE);
+
+                // Preedit cursor 2-syllable FIM word focus (Home -> "这是", 5x Left -> "输入")
+                TypeAscii(engine, v45_sess, "zheshiweixinshurufa");
+                KeyResult hm_res = PressVKey(engine, v45_sess, VK_HOME);
+                const auto hm_cs = FindCandidates(hm_res);
+                bool found_zheshi = false;
+                for (size_t i = 1; i < hm_cs.size() && i <= 4; ++i) {
+                    if (hm_cs[i].text == "\xE8\xBF\x99\xE6\x98\xAF") { // 这是
+                        found_zheshi = true;
+                        break;
+                    }
+                }
+                CHECK(found_zheshi);
+                PressVKey(engine, v45_sess, VK_END);
+                KeyResult shu_res;
+                for (int k = 0; k < 5; ++k) shu_res = PressVKey(engine, v45_sess, VK_LEFT);
+                const auto shu_cs = FindCandidates(shu_res);
+                bool found_shuru = false;
+                for (size_t i = 1; i < shu_cs.size() && i <= 4; ++i) {
+                    if (shu_cs[i].text == "\xE8\xBE\x93\xE5\x85\xA5") { // 输入
+                        found_shuru = true;
+                        break;
+                    }
+                }
+                CHECK(found_shuru);
+                PressVKey(engine, v45_sess, VK_ESCAPE);
+            }
+
             // (D) ~295-byte Multi-Clause & ~240-byte Unpunctuated Long-Paragraph Stress Test:
             //     Zero UTF-8 truncation mojibake (U+FFFD / \xEF\xBF\xBD) + < 35 ms/key average latency!
             {
