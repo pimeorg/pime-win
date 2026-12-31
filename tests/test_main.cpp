@@ -2519,6 +2519,147 @@ void TestCoreEngineEndToEnd() {
                     CHECK(r_www_comma.handled &&
                           find_comp_text(r_www_comma).find("，") != std::string::npos);
                     PressVKey(engine, v45_sess, VK_ESCAPE);
+                    // 7) Active-frontier trailing initial/prefix protection (-ng+g / -n+n boundaries &
+                    //    extendable short valid tails) without degrading real typo corrections
+                    {
+                        const SessionId fr_sess =
+                            engine.OpenSession(nullptr, L"Notepad.exe", PIME_FIELD_TEXT, 0);
+                        CHECK(fr_sess != 0);
+                        auto verify_frontier = [&](const char* keys,
+                                                   const char* exp_comp,
+                                                   const char* exp_top1,
+                                                   const char* exp_pref_word,
+                                                   const char* exp_pref_char) {
+                            KeyResult kr = TypeAsciiWithCtx(engine, fr_sess, keys, "", "");
+                            const std::string comp = find_comp_text(kr);
+                            const auto cs = FindCandidates(kr);
+                            if (comp != exp_comp) {
+                                std::fprintf(stderr, "  [frontier_comp] keys='%s' comp='%s' exp='%s'\n",
+                                             keys, comp.c_str(), exp_comp);
+                            }
+                            CHECK(comp == exp_comp);
+                            CHECK(cs.size() >= 5);
+                            if (!cs.empty()) {
+                                if (exp_top1 && exp_top1[0]) {
+                                    if (cs[0].text != exp_top1) {
+                                        std::fprintf(stderr, "  [frontier_top1] keys='%s' got='%s' (%s) exp='%s'\n",
+                                                     keys, cs[0].text.c_str(), cs[0].comment.c_str(), exp_top1);
+                                    }
+                                    CHECK(cs[0].text == exp_top1);
+                                } else {
+                                    // Must be >= 3 CJK chars (>= 9 UTF-8 bytes), not a 2-char truncated typo!
+                                    if (cs[0].text.size() < 9) {
+                                        std::fprintf(stderr, "  [frontier_len] keys='%s' got='%s' (%s)\n",
+                                                     keys, cs[0].text.c_str(), cs[0].comment.c_str());
+                                    }
+                                    CHECK(cs[0].text.size() >= 9);
+                                }
+                                CHECK(cs[0].comment.find("纠错") == std::string::npos);
+                            }
+                            if (exp_pref_word && exp_pref_word[0]) {
+                                bool found_pw = false;
+                                for (size_t i = 0; i < cs.size() && i < 5; ++i) {
+                                    if (cs[i].text == exp_pref_word &&
+                                        cs[i].comment.find("纠错") == std::string::npos) {
+                                        found_pw = true;
+                                        break;
+                                    }
+                                }
+                                CHECK(found_pw);
+                            }
+                            if (exp_pref_char && exp_pref_char[0]) {
+                                bool found_pc = false;
+                                for (size_t i = 0; i < cs.size() && i < 5; ++i) {
+                                    if (cs[i].text == exp_pref_char) {
+                                        found_pc = true;
+                                        break;
+                                    }
+                                }
+                                CHECK(found_pc);
+                            }
+                            PressVKey(engine, fr_sess, VK_ESCAPE);
+                        };
+
+                        verify_frontier("shinengg", "shi'neng'g", "是能够", "是能", "是");
+                        verify_frontier("bunengg", "bu'neng'g", "", "不能", "不");
+                        verify_frontier("kenengg", "ke'neng'g", "", "可能", "可");
+                        verify_frontier("zhinengg", "zhi'neng'g", "", "只能", nullptr);
+                        verify_frontier("gongnengg", "gong'neng'g", "", "功能", "公");
+                        verify_frontier("beijingg", "bei'jing'g", "", "北京", "北");
+                        verify_frontier("jintiann", "jin'tian'n", "", "今天", "今");
+                        verify_frontier("womenn", "wo'men'n", "", "我们", "我");
+
+                        // Also verify with non-empty left context ("这个" + "shinengg" -> "是能够", never "是能(纠错)")
+                        {
+                            KeyResult ctx_sn = TypeAsciiWithCtx(engine, fr_sess, "shinengg", "这个", "");
+                            CHECK(find_comp_text(ctx_sn) == "shi'neng'g");
+                            const auto csn = FindCandidates(ctx_sn);
+                            CHECK(!csn.empty() && csn[0].text == "是能够" &&
+                                  csn[0].comment.find("纠错") == std::string::npos);
+                            PressVKey(engine, fr_sess, VK_ESCAPE);
+                        }
+
+                        // Clean prefix completion on short valid extendable tails (zero bogus 纠错 badge)
+                        auto verify_clean_prefix = [&](const char* keys,
+                                                       const char* exp_comp,
+                                                       const char* exp_top1,
+                                                       const char* alt_top1 = nullptr,
+                                                       const char* alt_comp = nullptr) {
+                            KeyResult kr = TypeAsciiWithCtx(engine, fr_sess, keys, "", "");
+                            const std::string got_comp = find_comp_text(kr);
+                            if (got_comp != exp_comp && !(alt_comp && got_comp == alt_comp)) {
+                                std::fprintf(stderr, "  [clean_prefix_comp] keys='%s' comp='%s' exp='%s'\n",
+                                             keys, got_comp.c_str(), exp_comp);
+                            }
+                            CHECK(got_comp == exp_comp || (alt_comp && got_comp == alt_comp));
+                            const auto cs = FindCandidates(kr);
+                            const bool match_txt = !cs.empty() &&
+                                (cs[0].text == exp_top1 || (alt_top1 && cs[0].text == alt_top1));
+                            if (!match_txt || cs[0].comment.find("纠错") != std::string::npos) {
+                                std::fprintf(stderr, "  [clean_prefix] keys='%s' got='%s' (%s) exp='%s'\n",
+                                             keys, cs.empty() ? "<empty>" : cs[0].text.c_str(),
+                                             cs.empty() ? "" : cs[0].comment.c_str(), exp_top1);
+                            }
+                            CHECK(match_txt && cs[0].comment.find("纠错") == std::string::npos);
+                            PressVKey(engine, fr_sess, VK_ESCAPE);
+                        };
+                        verify_clean_prefix("shin", "shi'n", "是能", "是你");
+                        verify_clean_prefix("wome", "wo'me", "我们");
+                        verify_clean_prefix("kene", "ke'ne", "可能", nullptr, "ken'e");
+                        verify_clean_prefix("kenen", "ke'nen", "可能", nullptr, "ken'en");
+                        verify_clean_prefix("gongne", "gong'ne", "功能");
+                        verify_clean_prefix("gongnen", "gong'nen", "功能");
+                        verify_clean_prefix("zhine", "zhi'ne", "只能", "智能");
+                        verify_clean_prefix("jinti", "jin'ti", "今天");
+
+                        // Real typos (swap, double-tap, omission, QWERTY neighbor) still repair at #1/#2
+                        auto verify_typo_top1 = [&](const char* keys, const char* exp_top1) {
+                            KeyResult kr = TypeAsciiWithCtx(engine, fr_sess, keys, "", "");
+                            const auto cs = FindCandidates(kr);
+                            bool hit = false;
+                            for (size_t i = 0; i < cs.size() && i < 2; ++i) {
+                                if (cs[i].text == exp_top1) { hit = true; break; }
+                            }
+                            if (!hit) {
+                                std::fprintf(stderr, "  [typo_top] keys='%s' got='%s' exp='%s'\n",
+                                             keys, cs.empty() ? "<empty>" : cs[0].text.c_str(), exp_top1);
+                            }
+                            CHECK(hit);
+                            PressVKey(engine, fr_sess, VK_ESCAPE);
+                        };
+                        verify_typo_top1("shemne", "什么");
+                        verify_typo_top1("sheenme", "什么");
+                        verify_typo_top1("shnme", "什么");
+                        verify_typo_top1("nihap", "你好");
+                        verify_typo_top1("nihoa", "你好");
+                        verify_typo_top1("zheeg", "这个");
+                        verify_typo_top1("jintain", "今天");
+                        verify_typo_top1("beijign", "北京");
+                        verify_typo_top1("weixn", "微信");
+                        verify_typo_top1("shurfua", "输入法");
+                        verify_typo_top1("zhonggou", "中国");
+                        engine.CloseSession(fr_sess);
+                    }
                 }
             }
 

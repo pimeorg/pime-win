@@ -5911,6 +5911,105 @@ static int is_syl_prefix_v4(const ime_v4_model_t *m, const char *s, int sl) {
     return (lo < m->n_valid_syls && strncmp(m->valid_syls[lo], s, (size_t)sl) == 0) ? 1 : 0;
 }
 
+static int has_longer_valid_syl_v4(const ime_v4_model_t *m, const char *s, int sl) {
+    if (sl <= 0 || sl >= 6) return 0;
+    for (int k = 0; k < sl; k++) if (!is_clean_alpha(s[k])) return 0;
+    uint32_t lo = 0, hi = m->n_valid_syls;
+    while (lo < hi) {
+        uint32_t mid = (lo + hi) >> 1;
+        if (strncmp(m->valid_syls[mid], s, (size_t)sl) < 0) lo = mid + 1;
+        else hi = mid;
+    }
+    for (uint32_t idx = lo; idx < m->n_valid_syls; idx++) {
+        if (strncmp(m->valid_syls[idx], s, (size_t)sl) != 0) break;
+        if (m->valid_syls[idx][sl] != '\0') return 1;
+    }
+    return 0;
+}
+
+static int v4_segment_full_syls(
+    const ime_v4_model_t *m, const char *s, int len,
+    char *out_spaced, size_t sp_cap, int *out_nsyls,
+    int *syl_starts, int *syl_lens, int max_syls
+);
+
+/* Detect whether pure-alpha `clean[0..clen)` is a mid-typing active frontier consisting of
+ * >= 1 valid full syllables followed by a 1..4-letter consonant-initial syllable prefix
+ * (including `-ng + g` and `-n + n` boundaries like `shinengg`, `beijingg`, `jintiann`, `womenn`, `shin`),
+ * while NOT masking genuine multi-syllable tail swap/QWERTY typos (`nihap`, `zheeg`, `jintain`, `moxung`). */
+static int is_active_frontier_tail_v4_ex(
+    const ime_v4_model_t *m, const char *clean, int clen,
+    int raw_is_full_known, int *out_stem_len, int *out_stem_syls
+) {
+    if (clen < 4) return 0;
+    for (int i = 0; i < clen; i++) {
+        if (!is_clean_alpha(clean[i])) return 0;
+    }
+    int is_full = (raw_is_full_known >= 0)
+                      ? raw_is_full_known
+                      : v4_segment_full_syls(m, clean, clen, NULL, 0, NULL, NULL, NULL, 64);
+    if (is_full) return 0;
+    for (int trim = 1; trim <= 4 && clen - trim >= 2; trim++) {
+        const char *tail = clean + clen - trim;
+        int ok_init = is_consonant_initial(tail[0]) || (clen >= 10 && trim >= 2);
+        if (!ok_init || !is_syl_prefix_v4(m, tail, trim)) continue;
+        if (clen > 10 && !out_stem_syls) {
+            if (!v4_segment_full_syls(m, clean, clen - trim, NULL, 0, NULL, NULL, NULL, 64)) continue;
+            if (out_stem_len) *out_stem_len = clen - trim;
+            return 1;
+        }
+        int rst[68], rln[68], rns = 0;
+        if (!v4_segment_full_syls(m, clean, clen - trim, NULL, 0, &rns, rst, rln, 64) || rns < 1) continue;
+        if (rns >= 2 && clen <= 8) {
+            int last_st = rst[rns - 1];
+            int comb_len = rln[rns - 1] + trim;
+            if (comb_len >= 2 && comb_len <= 6) {
+                char comb[8];
+                memcpy(comb, clean + last_st, (size_t)comb_len);
+                comb[comb_len] = '\0';
+                int merges_via_same_len_typo = 0;
+                for (uint32_t si = 0; si < m->n_valid_syls; si++) {
+                    const char *syl = m->valid_syls[si];
+                    if ((int)strlen(syl) == comb_len &&
+                        match_syl_typo(comb, comb_len, 0, 0, syl) < 0.0f) {
+                        merges_via_same_len_typo = 1;
+                        break;
+                    }
+                }
+                if (merges_via_same_len_typo) continue;
+            }
+        }
+        if (out_stem_len) *out_stem_len = clen - trim;
+        if (out_stem_syls) *out_stem_syls = rns;
+        return 1;
+    }
+    return 0;
+}
+
+static int is_active_frontier_tail_v4(
+    const ime_v4_model_t *m, const char *clean, int clen,
+    int *out_stem_len, int *out_stem_syls
+) {
+    return is_active_frontier_tail_v4_ex(m, clean, clen, -1, out_stem_len, out_stem_syls);
+}
+
+static int is_at_frontier_tail_after_arc(
+    const ime_v4_model_t *m, const char *clean, int clen, int pos, int arc_end_pos
+) {
+    if (pos != 0 || clen > 12 || arc_end_pos >= clen) return 0;
+    int rp = arc_end_pos;
+    if (rp < clen && clean[rp] == '\'') rp++;
+    int rlen = clen - rp;
+    if (rlen >= 1 && rlen <= 4 && is_consonant_initial(clean[rp]) &&
+        is_syl_prefix_v4(m, clean + rp, rlen)) {
+        char rbuf[8];
+        memcpy(rbuf, clean + rp, (size_t)rlen);
+        rbuf[rlen] = '\0';
+        if (!is_valid_syl(m, rbuf)) return 1;
+    }
+    return 0;
+}
+
 /* Mark standard Pinyin + Jianpin + inline literal boundaries inside clean[start_pos..end_pos) (dynamic, zero 160B cap!) */
 static void mark_pinyin_cuts_in_span(
     beam_item_t *b, const ime_v4_model_t *m, const char *clean, int start_pos, int end_pos
@@ -5931,6 +6030,27 @@ static void mark_pinyin_cuts_in_span(
                 complete_from[p] = 1;
                 break;
             }
+        }
+    }
+    if (!complete_from[start_pos] && end_pos - start_pos <= 32) {
+        for (int trim = 1; trim <= 4 && end_pos - trim > start_pos; trim++) {
+            int tp = end_pos - trim;
+            if (!is_consonant_initial(clean[tp]) || !is_syl_prefix_v4(m, clean + tp, trim)) continue;
+            memset(complete_from + start_pos, 0, (size_t)(end_pos - start_pos + 1));
+            complete_from[tp] = 1;
+            for (int p = tp - 1; p >= start_pos; p--) {
+                if (!is_clean_alpha(clean[p])) { complete_from[p] = complete_from[p + 1]; continue; }
+                for (int sl = 1; sl <= 6 && p + sl <= tp; sl++) {
+                    if (!is_clean_alpha(clean[p + sl - 1])) break;
+                    char tmp[8];
+                    memcpy(tmp, clean + p, (size_t)sl); tmp[sl] = '\0';
+                    if (is_valid_syl(m, tmp) && complete_from[p + sl]) {
+                        complete_from[p] = 1;
+                        break;
+                    }
+                }
+            }
+            if (complete_from[start_pos]) break;
         }
     }
     int p = start_pos;
@@ -5988,6 +6108,7 @@ typedef struct {
     uint8_t is_init;
     uint8_t is_ext;
     uint8_t n_init_syls;
+    uint8_t tail_was_valid;
     uint16_t syl_ends[12];
     int32_t freq;
     char text[64];
@@ -6000,22 +6121,24 @@ static int is_tok_byte_fallback(const ime_v4_model_t *m, uint16_t id) {
     return (plen == 6 && p[0] == '<' && p[1] == '0' && p[2] == 'x' && p[5] == '>');
 }
 
-static void add_lex_arc_ex(
+static void add_lex_arc_full(
     v4_lex_arc_t *arcs, int *n_arcs, int max_arcs,
     int end_pos, uint8_t n_syls, uint8_t is_exact, uint8_t is_init, uint8_t is_ext,
-    uint8_t n_init_syls, const uint16_t *syl_ends, int32_t freq, const char *text
+    uint8_t n_init_syls, uint8_t tail_was_valid, const uint16_t *syl_ends, int32_t freq, const char *text
 ) {
     if (!text || !text[0] || freq <= 0) return;
     uint8_t n_copy = n_syls < 12 ? n_syls : 12;
     for (int i = 0; i < *n_arcs; i++) {
         if (arcs[i].end_pos == end_pos && strcmp(arcs[i].text, text) == 0) {
             if (is_exact > arcs[i].is_exact ||
-                (is_exact == arcs[i].is_exact && n_init_syls < arcs[i].n_init_syls) ||
-                (is_exact == arcs[i].is_exact && n_init_syls == arcs[i].n_init_syls && freq > arcs[i].freq)) {
+                (is_exact == arcs[i].is_exact && tail_was_valid < arcs[i].tail_was_valid) ||
+                (is_exact == arcs[i].is_exact && tail_was_valid == arcs[i].tail_was_valid && n_init_syls < arcs[i].n_init_syls) ||
+                (is_exact == arcs[i].is_exact && tail_was_valid == arcs[i].tail_was_valid && n_init_syls == arcs[i].n_init_syls && freq > arcs[i].freq)) {
                 arcs[i].n_syls = n_syls;
                 arcs[i].is_exact = is_exact;
                 arcs[i].is_init = is_init;
                 arcs[i].n_init_syls = n_init_syls;
+                arcs[i].tail_was_valid = tail_was_valid;
                 arcs[i].freq = freq;
                 if (syl_ends) memcpy(arcs[i].syl_ends, syl_ends, (size_t)n_copy * sizeof(uint16_t));
             }
@@ -6031,6 +6154,7 @@ static void add_lex_arc_ex(
         dst->is_init = is_init;
         dst->is_ext = is_ext;
         dst->n_init_syls = n_init_syls;
+        dst->tail_was_valid = tail_was_valid;
         memset(dst->syl_ends, 0, sizeof(dst->syl_ends));
         if (syl_ends) memcpy(dst->syl_ends, syl_ends, (size_t)n_copy * sizeof(uint16_t));
         dst->freq = freq;
@@ -6052,6 +6176,7 @@ static void add_lex_arc_ex(
             dst->is_init = is_init;
             dst->is_ext = is_ext;
             dst->n_init_syls = n_init_syls;
+            dst->tail_was_valid = tail_was_valid;
             memset(dst->syl_ends, 0, sizeof(dst->syl_ends));
             if (syl_ends) memcpy(dst->syl_ends, syl_ends, (size_t)n_copy * sizeof(uint16_t));
             dst->freq = freq;
@@ -6060,13 +6185,22 @@ static void add_lex_arc_ex(
     }
 }
 
+static void add_lex_arc_ex(
+    v4_lex_arc_t *arcs, int *n_arcs, int max_arcs,
+    int end_pos, uint8_t n_syls, uint8_t is_exact, uint8_t is_init, uint8_t is_ext,
+    uint8_t n_init_syls, const uint16_t *syl_ends, int32_t freq, const char *text
+) {
+    add_lex_arc_full(arcs, n_arcs, max_arcs, end_pos, n_syls, is_exact, is_init, is_ext,
+                     n_init_syls, 0, syl_ends, freq, text);
+}
+
 static void add_lex_arc(
     v4_lex_arc_t *arcs, int *n_arcs, int max_arcs,
     int end_pos, uint8_t n_syls, uint8_t is_exact, uint8_t is_init, uint8_t is_ext,
     const uint16_t *syl_ends, int32_t freq, const char *text
 ) {
-    add_lex_arc_ex(arcs, n_arcs, max_arcs, end_pos, n_syls, is_exact, is_init, is_ext,
-                   is_init ? n_syls : 0, syl_ends, freq, text);
+    add_lex_arc_full(arcs, n_arcs, max_arcs, end_pos, n_syls, is_exact, is_init, is_ext,
+                     is_init ? n_syls : 0, 0, syl_ends, freq, text);
 }
 
 static void pdict_dfs_syls(
@@ -6128,17 +6262,24 @@ static void pdict_dfs_syls(
                         char tail[8];
                         memcpy(tail, clean + tpos, (size_t)tlen);
                         tail[tlen] = '\0';
-                        if (!is_valid_syl(m, tail)) {
+                        int tail_valid = is_valid_syl(m, tail);
+                        int allow_ext_tail = (tail_valid && cur_pos == 0 && depth == 0 && clen <= 9 &&
+                                              tend == clen && tlen >= 2 && tlen <= 4 &&
+                                              has_longer_valid_syl_v4(m, tail, tlen));
+                        if (!tail_valid || allow_ext_tail) {
                             char pkey[64];
                             memcpy(pkey, next_key, next_klen);
                             pkey[next_klen] = ' ';
                             memcpy(pkey + next_klen + 1, tail, (size_t)tlen + 1);
                             pdict_hit_t phits[10];
-                            int nph = pdict_lookup_same_syl_prefix_all(m, pkey, next_klen + 1u + (uint32_t)tlen, 10, phits);
+                            int ph_cap = tail_valid ? 6 : 10;
+                            int nph = pdict_lookup_same_syl_prefix_all(m, pkey, next_klen + 1u + (uint32_t)tlen, ph_cap, phits);
                             cur_ends[depth + 1] = (uint16_t)tend;
                             for (int hi = 0; hi < nph; hi++) {
-                                add_lex_arc(arcs, n_arcs, max_arcs, tend, (uint8_t)(depth + 2), 0, 0,
-                                            phits[hi].is_ext, cur_ends, phits[hi].freq, phits[hi].text);
+                                if (tail_valid && !phits[hi].is_ext && phits[hi].freq < 1500) continue;
+                                add_lex_arc_full(arcs, n_arcs, max_arcs, tend, (uint8_t)(depth + 2), 0, 0,
+                                                 phits[hi].is_ext, 0, (uint8_t)(tail_valid ? 1 : 0),
+                                                 cur_ends, phits[hi].freq, phits[hi].text);
                             }
                         }
                     }
@@ -6186,11 +6327,6 @@ static void pdict_dfs_syls(
 }
 
 /* Built-in colloquial mixed-Pinyin, zhiyi_ime letter-CJK/alphanumeric units, & Qingjian/doubaoime misreadings */
-static int v4_segment_full_syls(
-    const ime_v4_model_t *m, const char *s, int len,
-    char *out_spaced, size_t sp_cap, int *out_nsyls,
-    int *syl_starts, int *syl_lens, int max_syls
-);
 
 static void collect_builtin_special_spans_at(
     const ime_v4_model_t *m, const char *clean, int clen,
@@ -6544,40 +6680,79 @@ static int count_min_pinyin_units(const ime_v4_model_t *m, const char *clean, in
     while (p < clen) {
         if (clean[p] == '\'') { p++; continue; }
         if (!is_clean_alpha(clean[p])) {
-            int s0 = p;
             while (p < clen && !is_clean_alpha(clean[p]) && clean[p] != '\'') p++;
             if (units == 0 && first_syl_end) *first_syl_end = p;
-            (void)s0;
             units++;
             continue;
         }
-        int best_sl = 0;
-        for (int sl = 6; sl >= 1; sl--) {
-            if (p + sl > clen) continue;
-            int non_alpha = 0;
-            for (int k = 0; k < sl; k++) if (!is_clean_alpha(clean[p + k])) { non_alpha = 1; break; }
-            if (non_alpha) continue;
-            char tmp[8];
-            memcpy(tmp, clean + p, (size_t)sl);
-            tmp[sl] = '\0';
-            if (is_valid_syl(m, tmp)) { best_sl = sl; break; }
+        int a0 = p;
+        while (p < clen && is_clean_alpha(clean[p])) p++;
+        int a1 = p;
+        int alen = a1 - a0;
+        if (alen > 24) {
+            int gp = a0;
+            while (gp < a1) {
+                int bsl = 1;
+                for (int sl = 6; sl >= 1; sl--) {
+                    if (gp + sl > a1) continue;
+                    char tmp[8];
+                    memcpy(tmp, clean + gp, (size_t)sl);
+                    tmp[sl] = '\0';
+                    if (is_valid_syl(m, tmp)) { bsl = sl; break; }
+                }
+                if (units == 0 && gp == a0 && first_syl_end) *first_syl_end = a0 + bsl;
+                gp += bsl;
+                units++;
+            }
+            continue;
         }
-        if (best_sl == 0) {
-            best_sl = 1;
-            for (int sl = 5; sl >= 2; sl--) {
-                if (p + sl > clen) continue;
-                int non_alpha = 0;
-                for (int k = 0; k < sl; k++) if (!is_clean_alpha(clean[p + k])) { non_alpha = 1; break; }
-                if (non_alpha) continue;
-                if (is_syl_prefix_v4(m, clean + p, sl)) {
+        int dp_stk[132], st_stk[132];
+        int *dp_u = (alen + 2 <= 132) ? dp_stk : (int *)malloc((size_t)(alen + 2) * sizeof(int));
+        int *st_u = (alen + 2 <= 132) ? st_stk : (int *)malloc((size_t)(alen + 2) * sizeof(int));
+        if (!dp_u || !st_u) {
+            if (dp_u && dp_u != dp_stk) free(dp_u);
+            if (st_u && st_u != st_stk) free(st_u);
+            if (units == 0 && first_syl_end) *first_syl_end = a0 + 1;
+            units += alen;
+            continue;
+        }
+        dp_u[alen] = 0;
+        st_u[alen] = 0;
+        for (int q = alen - 1; q >= 0; q--) {
+            int best_u = alen + 999;
+            int best_sl = 1;
+            for (int sl = 6; sl >= 1; sl--) {
+                if (q + sl > alen) continue;
+                char tmp[8];
+                memcpy(tmp, clean + a0 + q, (size_t)sl);
+                tmp[sl] = '\0';
+                if (is_valid_syl(m, tmp) && 1 + dp_u[q + sl] < best_u) {
+                    best_u = 1 + dp_u[q + sl];
                     best_sl = sl;
-                    break;
                 }
             }
+            int rlen = alen - q;
+            if (rlen >= 1 && rlen <= 5 && 1 < best_u && is_syl_prefix_v4(m, clean + a0 + q, rlen)) {
+                best_u = 1;
+                best_sl = rlen;
+            }
+            if (q + 2 <= alen && clean[a0 + q + 1] == 'h' &&
+                (clean[a0 + q] == 'z' || clean[a0 + q] == 'c' || clean[a0 + q] == 's') &&
+                1 + dp_u[q + 2] < best_u) {
+                best_u = 1 + dp_u[q + 2];
+                best_sl = 2;
+            }
+            if (1 + dp_u[q + 1] < best_u) {
+                best_u = 1 + dp_u[q + 1];
+                best_sl = 1;
+            }
+            dp_u[q] = best_u;
+            st_u[q] = best_sl;
         }
-        if (units == 0 && first_syl_end) *first_syl_end = p + best_sl;
-        p += best_sl;
-        units++;
+        if (units == 0 && first_syl_end) *first_syl_end = a0 + st_u[0];
+        units += dp_u[0];
+        if (dp_u != dp_stk) free(dp_u);
+        if (st_u != st_stk) free(st_u);
     }
     return units;
 }
@@ -6589,9 +6764,15 @@ static int cmp_beam_desc(const void *a, const void *b) {
 }
 
 static void insert_beam(beam_item_t *dst, int *dc, int cap, const beam_item_t *item) {
-    /* Deduplicate identical text keeping higher score */
+    /* Deduplicate identical text keeping higher score — NEVER overwrite a clean (0-typo)
+     * hypothesis with a typo-flagged duplicate of the exact same text! */
     for (int i = 0; i < *dc; i++) {
         if (strcmp(dst[i].text, item->text) == 0) {
+            if (dst[i].n_typos == 0 && item->n_typos > 0) return;
+            if (dst[i].n_typos > 0 && item->n_typos == 0) {
+                dst[i] = *item;
+                return;
+            }
             if (item->score > dst[i].score) dst[i] = *item;
             return;
         }
@@ -7078,7 +7259,7 @@ static void v4_propose_whole_string_typos(
     beam_item_t *fin, int *nf_ptr, int max_fin
 ) {
     const ime_v4_model_t *m = c->m;
-    if (clen < 4 || clen > 24 || m->n_pdicts == 0) return;
+    if (c->win_shifted || clen < 4 || clen > 24 || m->n_pdicts == 0) return;
     for (int i = 0; i < clen; i++) if (!is_clean_alpha(clean[i])) return;
 
     int nf = *nf_ptr;
@@ -7128,25 +7309,12 @@ static void v4_propose_whole_string_typos(
             }
         }
     }
-    /* Zero-waste mid-syllable rolling-buffer skip:
-     * 1) For clen >= 4: if clean[0..clen-1] is exact full syllables and clean[clen-1] is a fresh initial
-     *    consonant (not a double-tap or nasal -ng, e.g. "daoz", "womenj", "womenyiqig"), user just started next syl!
-     * 2) For clen >= 5: if trimming 2..4 trailing valid prefix letters leaves exact full syllables ("daozh", "womenjint"). */
-    if (!raw_is_full_syls && clen >= 4) {
-        char lc = clean[clen - 1];
-        int allow_ng_init = (clen >= 6 && !(lc == 'g' && clean[clen - 2] == 'n'));
-        if (is_consonant_initial(lc) && (allow_ng_init || (lc != 'n' && lc != 'g')) && lc != clean[clen - 2] &&
-            v4_segment_full_syls(m, clean, clen - 1, NULL, 0, NULL, NULL, NULL, 16)) {
-            return;
-        }
-        if (clen >= 5) {
-            for (int trim = 2; trim <= 4 && clen - trim >= 3; trim++) {
-                if (is_syl_prefix_v4(m, clean + clen - trim, trim) &&
-                    v4_segment_full_syls(m, clean, clen - trim, NULL, 0, NULL, NULL, NULL, 16)) {
-                    return;
-                }
-            }
-        }
+    /* Zero-waste mid-syllable active-frontier skip:
+     * If `clean` is >= 1 exact full syllables followed by an incomplete 1..4-letter consonant-initial
+     * syllable prefix (including `-ng + g` and `-n + n` boundaries like `shinengg`, `beijingg`, `jintiann`, `shin`),
+     * the user just started typing the next syllable — never truncate or insert bogus trailing typos! */
+    if (!raw_is_full_syls && is_active_frontier_tail_v4_ex(m, clean, clen, 0, NULL, NULL)) {
+        return;
     }
     /* Zero-waste fluent-sentence skip: never burn forwards on already-clean fluent sentences or mixed-EN clauses! */
     if (has_raw_clean && !raw_has_jp && raw_ntoks >= 2) {
@@ -7189,13 +7357,13 @@ static void v4_propose_whole_string_typos(
         }
     }
 
-    /* 3. Single Insertion of vowel/nasal/h (shnme->shenme, kahui->kaihui, huajing->huanjing, jintianxiwuquna!) */
+    /* 3. Single Insertion of internal vowel/nasal/h (`i < clen`: shnme->shenme, kahui->kaihui, huajing->huanjing, jintianxiwuquna!)
+     *    Never append at `i == clen` (appending to the end of an active buffer is prefix completion, not a typo!). */
     static const char kInsChars[] = "aeioungh";
     if (clen <= 16) {
-        for (int i = 1; i <= clen; i++) {
+        for (int i = 1; i < clen; i++) {
             for (int ci = 0; kInsChars[ci]; ci++) {
                 char ic = kInsChars[ci];
-                if (i == clen && ic != 'g' && ic != 'n' && !is_pinyin_vowel(ic)) continue;
                 memcpy(buf, clean, (size_t)i);
                 buf[i] = ic;
                 memcpy(buf + i + 1, clean + i, (size_t)(clen - i));
@@ -7597,22 +7765,9 @@ static void v4_propose_py_compose(
      *    - Skip mid-syllable trailing initial typing on rolling streams (0.00ms!)
      *    - Compute margin against the first DISTINCT-STEM competitor (ignoring last-char homophone variants)
      *      so clean unambiguous utterances skip in 0.00ms while close homophone phrases, FIM, Jianpin & typos fire! */
-    int raw_is_full = v4_segment_full_syls(m, clean, clen, NULL, 0, NULL, NULL, NULL, 32);
-    if (!raw_is_full && clen >= 4) {
-        char lc = clean[clen - 1];
-        int allow_ng_init = (clen >= 6 && !(lc == 'g' && clean[clen - 2] == 'n'));
-        if (is_consonant_initial(lc) && (allow_ng_init || (lc != 'n' && lc != 'g')) && lc != clean[clen - 2] &&
-            v4_segment_full_syls(m, clean, clen - 1, NULL, 0, NULL, NULL, NULL, 32)) {
-            return;
-        }
-        if (clen >= 5) {
-            for (int trim = 2; trim <= 4 && clen - trim >= 3; trim++) {
-                if (is_syl_prefix_v4(m, clean + clen - trim, trim) &&
-                    v4_segment_full_syls(m, clean, clen - trim, NULL, 0, NULL, NULL, NULL, 32)) {
-                    return;
-                }
-            }
-        }
+    int raw_is_full = v4_segment_full_syls(m, clean, clen, NULL, 0, NULL, NULL, NULL, 64);
+    if (!raw_is_full && is_active_frontier_tail_v4_ex(m, clean, clen, 0, NULL, NULL)) {
+        return;
     }
     int nf = *nf_ptr;
     if (nf > 0) {
@@ -8298,6 +8453,14 @@ static int ime_v4_decode_core(
                     }
                     if (emit == 0.0f && !is_en_exact && (opts & IME_V4_OPT_TYPO_CORRECTION)) {
                         emit = match_syl_typo(sub, sl, sv, stwo, syl);
+                        /* At the active end of input (`pos + sl == clen`), if `sub` is `valid_full_syl + consonant_initial`
+                         * (e.g. `nengg` = `neng` + `g`, `jingg` = `jing` + `g`, `tiann` = `tian` + `n`, `menn` = `men` + `n`),
+                         * dropping the trailing initial skips predicting an entire next-syllable token! Charge the omitted
+                         * token entropy cost (-4.0f) so 2-token truncated typos never outscore 3-token clean phrases! */
+                        if (!sv && emit < 0.0f && pos + sl == clen && ylen == sl - 1 && sl >= 3 &&
+                            is_consonant_initial(sub[sl - 1]) && strncmp(sub, syl, (size_t)ylen) == 0) {
+                            emit -= 4.0f;
+                        }
                     }
                     if (emit < 0.0f) {
                         sl_matches[sl][mc].syl = syl;
@@ -8327,6 +8490,16 @@ static int ime_v4_decode_core(
             if (n_lex_arcs > 0 && st->n_typos == 0 && (bi < 4 || st->is_lex)) {
                 const int has_ctx = (pos > 0 || c->ctx_left_tail[0] != '\0' ||
                                      (c->cur_len > 0 && c->history[c->cur_len - 1] == IME_V4_TOK_MID));
+                int has_exact_full_word = 0;
+                if (pos == 0 && clen <= 9) {
+                    for (int li = 0; li < n_lex_arcs && li < 96; li++) {
+                        if (lex_arcs[li].is_exact && !lex_arcs[li].is_init && lex_arcs[li].n_init_syls == 0 &&
+                            lex_arcs[li].end_pos == clen && lex_arcs[li].freq >= 400) {
+                            has_exact_full_word = 1;
+                            break;
+                        }
+                    }
+                }
                 float best_lex_upper = -1e30f;
                 float arc_up[96];
                 uint16_t arc_t0[96];
@@ -8360,18 +8533,24 @@ static int ime_v4_decode_core(
                         else if (pos == 0 && la->is_exact && la->end_pos == clen && la->n_syls >= 3) lb = 0.11f * logf((float)la->freq + 10.0f) + 0.30f + multi_jp;
                         else if (la->freq >= min_jp_fr) lb = 0.09f * logf((float)la->freq + 10.0f) + 0.25f + multi_jp;
                     } else if (!has_ctx) {
+                        int at_frontier_up = is_at_frontier_tail_after_arc(c->m, clean, clen, pos, la->end_pos);
                         float rb = 0.26f * logf((float)la->freq + 10.0f) - 0.50f + 0.25f * (float)(la->n_syls > 2 ? (la->n_syls - 2) : 0);
                         if (rb < 0.0f) rb = 0.0f;
-                        if (la->end_pos < clen && !is_clean_literal_byte((unsigned char)clean[la->end_pos]) && la->n_syls <= 2) rb *= 0.32f;
-                        lb = rb;
+                        if (la->end_pos < clen && !is_clean_literal_byte((unsigned char)clean[la->end_pos]) &&
+                            !at_frontier_up && la->n_syls <= 2) {
+                            rb *= 0.32f;
+                        }
+                        lb = rb - (la->tail_was_valid ? 1.35f : 0.0f);
                     } else {
                         float rb = 0.12f * logf((float)la->freq + 10.0f) + 0.35f + 0.18f * (float)(la->n_syls > 2 ? (la->n_syls - 2) : 0);
                         if (rb < 0.0f) rb = 0.0f;
-                        lb = rb;
+                        if (pos > 0 && !la->is_exact && !la->is_ext && flp < -3.3f) rb *= 0.15f;
+                        lb = rb - (la->tail_was_valid ? 1.35f : 0.0f);
                     }
                     int lead_jp_lift = (pos == 0 && la->is_init && !has_full2_at[0] &&
                                         ((clen >= 5 && la->freq >= 2000) || (clen >= 3 && la->n_syls >= 3 && la->freq >= 2500)));
-                    int allow_ctx_lift = (!has_ctx || (pos == 0 && (lead_jp_lift || is_mixed_jp || la->n_syls >= 4)));
+                    int allow_ctx_lift = (!(la->tail_was_valid && has_exact_full_word)) &&
+                                         (!has_ctx || (pos == 0 && (lead_jp_lift || is_mixed_jp || la->n_syls >= 4)));
                     float lift_floor = lead_jp_lift ? (has_ctx ? -7.4f : -6.4f) : (has_ctx ? -8.2f : -7.2f);
                     float lift_cap = lead_jp_lift ? (has_ctx ? 4.2f : 4.5f) : (has_ctx ? 2.2f : 2.4f);
                     float max_lift = (allow_ctx_lift && (!la->is_init || lead_jp_lift) &&
@@ -8402,7 +8581,8 @@ static int ime_v4_decode_core(
                     int has_frontier_partial = 0;
                     for (int ai = 0; !lead_jp_diverse && top_k > 1 && ai < n_arc_cand; ai++) {
                         const v4_lex_arc_t *la_chk = &lex_arcs[arc_ord[ai]];
-                        if (!la_chk->is_exact && !la_chk->is_init && la_chk->end_pos == clen && la_chk->freq >= 15000) {
+                        if (!la_chk->is_exact && !la_chk->tail_was_valid && !la_chk->is_init &&
+                            la_chk->end_pos == clen && la_chk->freq >= 15000) {
                             has_frontier_partial = 1;
                             break;
                         }
@@ -8445,7 +8625,7 @@ static int ime_v4_decode_core(
                     const v4_lex_arc_t *la = &lex_arcs[li];
                     int is_mixed_jp = (!la->is_init && la->n_init_syls > 0);
                     if (bi >= 2 && !st->is_lex && !la->is_ext && la->freq < 2000 && !is_mixed_jp) continue;
-                    int frontier_core_partial = (bi == 0 && !la->is_exact && !la->is_init &&
+                    int frontier_core_partial = (bi == 0 && !la->is_exact && !la->tail_was_valid && !la->is_init &&
                                                  la->end_pos == clen && la->freq >= 15000);
                     if (!la->is_ext && !la->is_init && !is_mixed_jp && la->n_syls < 4 && !frontier_core_partial &&
                         oi >= 2 && arc_up[li] < best_lex_upper - 5.5f) continue;
@@ -8459,6 +8639,9 @@ static int ime_v4_decode_core(
                     }
 
                     int at_clause_end = (la->end_pos == clen) || is_clean_literal_byte((unsigned char)clean[la->end_pos]);
+                    int at_frontier_tail = (!at_clause_end)
+                                               ? is_at_frontier_tail_after_arc(c->m, clean, clen, pos, la->end_pos)
+                                               : 0;
                     float lex_bonus = 0.0f;
                     float mix_pen = (clause_is_full_syls && !(la->n_syls >= 4 && la->n_init_syls >= 2 && la->freq >= 1000))
                                         ? 1.55f
@@ -8466,7 +8649,7 @@ static int ime_v4_decode_core(
                     if (la->is_ext) {
                         lex_bonus = 0.16f * logf((float)la->freq + 10.0f) + 2.80f +
                                     0.32f * (float)(la->n_syls - 1) -
-                                    (la->is_exact ? 0.0f : 0.65f);
+                                    (la->is_exact ? 0.0f : (la->tail_was_valid ? 0.95f : 0.65f));
                     } else if (is_mixed_jp) {
                         float mb = (has_ctx ? 0.16f : 0.22f) * logf((float)la->freq + 10.0f) + 0.25f +
                                    0.25f * (float)(la->n_syls > 2 ? (la->n_syls - 2) : 0) -
@@ -8489,13 +8672,13 @@ static int ime_v4_decode_core(
                         float raw_b = 0.26f * logf((float)la->freq + 10.0f) - 0.50f +
                                       0.25f * (float)(la->n_syls > 2 ? (la->n_syls - 2) : 0);
                         if (raw_b < 0.0f) raw_b = 0.0f;
-                        if (!at_clause_end && la->n_syls <= 2) raw_b *= 0.32f;
-                        lex_bonus = raw_b - (la->is_exact ? 0.0f : 0.45f);
+                        if (!at_clause_end && !at_frontier_tail && la->n_syls <= 2) raw_b *= 0.32f;
+                        lex_bonus = raw_b - (la->is_exact ? 0.0f : (la->tail_was_valid ? 1.85f : 0.45f));
                     } else {
                         float raw_b = 0.12f * logf((float)la->freq + 10.0f) + 0.35f +
                                       0.18f * (float)(la->n_syls > 2 ? (la->n_syls - 2) : 0);
                         if (raw_b < 0.0f) raw_b = 0.0f;
-                        lex_bonus = raw_b - (la->is_exact ? 0.0f : 0.50f);
+                        lex_bonus = raw_b - (la->is_exact ? 0.0f : (la->tail_was_valid ? 1.80f : 0.50f));
                     }
 
                     if (!has_byte_fb) {
@@ -8503,7 +8686,8 @@ static int ime_v4_decode_core(
                         int lead_jp_prefix = (bi == 0 && pos == 0 && la->is_init && !has_full2_at[0] &&
                                               ((clen >= 5 && la->freq >= 1500) || (clen >= 3 && la->n_syls >= 3 && la->freq >= 2000)));
                         int lead_jp_lift = (lead_jp_prefix && (la->freq >= 2000));
-                        int allow_ctx_lift = (!has_ctx || (pos == 0 && (lead_jp_lift || is_mixed_jp || la->n_syls >= 4)));
+                        int allow_ctx_lift = (!(la->tail_was_valid && has_exact_full_word)) &&
+                                             (!has_ctx || (pos == 0 && (lead_jp_lift || is_mixed_jp || la->n_syls >= 4)));
                         float lift_floor = lead_jp_lift ? (has_ctx ? -7.4f : -6.4f) : (has_ctx ? -8.2f : -7.2f);
                         float lift_cap = lead_jp_lift ? (has_ctx ? 4.2f : 4.5f) : (has_ctx ? 2.2f : 2.4f);
                         float max_lift = (allow_ctx_lift && (!la->is_init || lead_jp_lift) &&
@@ -8554,7 +8738,7 @@ static int ime_v4_decode_core(
                                                          : (lead_jp_lift ? (has_ctx ? 3.2f : 3.5f) : lift_cap);
                             float req_s1 = (has_ctx && !lead_jp_lift && pos > 0)
                                                ? ((la->n_syls >= 3) ? -0.75f : -0.50f)
-                                               : (at_clause_end ? -0.95f : (lead_jp_lift ? -0.60f : -0.40f));
+                                               : ((at_clause_end || at_frontier_tail) ? -0.95f : (lead_jp_lift ? -0.60f : -0.40f));
                             if (step1_lp > req_s1 && first_lp < eff_floor - 0.4f) {
                                 float lift = eff_floor - first_lp;
                                 if (lift > eff_cap) lift = eff_cap;
@@ -8562,7 +8746,12 @@ static int ime_v4_decode_core(
                             }
                         }
 
-                        float best_sc = lm_lp + lex_bonus;
+                        float eff_lex_bonus = lex_bonus;
+                        if (pos > 0 && !la->is_exact && !la->is_ext && !la->is_init && !is_mixed_jp &&
+                            first_lp < -3.3f && eff_lex_bonus > 0.0f) {
+                            eff_lex_bonus *= 0.15f;
+                        }
+                        float best_sc = lm_lp + eff_lex_bonus;
                         if (nwt >= 2) {
                             if (la->is_ext) {
                                 float eff_first = first_lp < -7.2f ? -7.2f : first_lp;
@@ -8665,13 +8854,15 @@ static int ime_v4_decode_core(
                 int unsep_jp = (!is_full && !at_boundary) ? 1 : 0;
                 int tail_en_overlap = 0;
                 if (!is_full && sl == 1 && at_boundary && pos >= 2 && is_clean_alpha(clean[pos - 1]) && !st->prev_jianpin) {
-                    unsep_jp = 1;
                     int seg_end = npos;
-                    for (int el = 3; el <= 8 && el <= seg_end; el++) {
+                    for (int el = 3; el <= 12 && el <= seg_end; el++) {
                         if (!is_clean_alpha(clean[seg_end - el])) break;
-                        char ew[12];
+                        char ew[16];
                         memcpy(ew, clean + seg_end - el, (size_t)el); ew[el] = '\0';
                         if (is_priority_en_word(c->m, ew)) { tail_en_overlap = 1; break; }
+                    }
+                    if (tail_en_overlap || npos < clen || st->unsep_jp_cnt > 0) {
+                        unsep_jp = 1;
                     }
                 }
                 int next_run = unsep_jp ? ((int)st->jp_run + 1) : 0;
@@ -9645,17 +9836,22 @@ static int ime_v4_decode_core(
             }
         }
 
+        int frontier_stem_syls = 0;
+        const int has_active_frontier =
+            (!has_literal && !c->win_shifted && clen <= 24 && is_active_frontier_tail_v4(c->m, clean, clen, NULL, &frontier_stem_syls));
+
         int full_order[32];
         int n_primary_full = 0, n_tail_typo = 0;
         int tail_typos[32];
         for (int i = 0; i < nf; i++) {
             if (fin_gibberish[i]) continue;
-            if (fin[i].n_typos > 0 && has_clean_multi) {
+            if (fin[i].n_typos > 0) {
                 int tchars = 0;
                 for (const unsigned char *p = (const unsigned char *)fin[i].text; *p; p++) {
                     if ((*p & 0xC0) != 0x80) tchars++;
                 }
-                if (tchars <= 1) {
+                if ((has_clean_multi && tchars <= 1) ||
+                    (has_active_frontier && has_clean_full && frontier_stem_syls >= 1 && tchars <= frontier_stem_syls)) {
                     tail_typos[n_tail_typo++] = i;
                     continue;
                 }
@@ -9737,12 +9933,22 @@ static int ime_v4_decode_core(
 
         pref_cand_t pref_chars[16];
         int n_pref_chars = 0;
-        if (!top_pure_en && first_syl_end > 0 && first_syl_end < clen && is_clean_alpha(clean[0])) {
-            int cbytes1 = (int)raw_end_map[first_syl_end];
-            if (cbytes1 > 0 && cbytes1 < full_consumed && first_syl_end <= 6) {
+        int eff_first_syl_end = first_syl_end;
+        if (seg_b && !top_pure_en && is_clean_alpha(clean[0])) {
+            for (int cp = 1; cp <= 6 && cp < clen; cp++) {
+                if (!is_clean_alpha(clean[cp - 1])) break;
+                if (beam_has_cut(seg_b, cp)) {
+                    eff_first_syl_end = cp;
+                    break;
+                }
+            }
+        }
+        if (!top_pure_en && eff_first_syl_end > 0 && eff_first_syl_end < clen && is_clean_alpha(clean[0])) {
+            int cbytes1 = (int)raw_end_map[eff_first_syl_end];
+            if (cbytes1 > 0 && cbytes1 < full_consumed && eff_first_syl_end <= 6) {
                 char syl1[8];
-                memcpy(syl1, clean, (size_t)first_syl_end);
-                syl1[first_syl_end] = '\0';
+                memcpy(syl1, clean, (size_t)eff_first_syl_end);
+                syl1[eff_first_syl_end] = '\0';
                 int is_full1 = is_valid_syl(c->m, syl1);
                 uint16_t t1[16]; float lp1[16];
                 int nt1 = lookup_py_tokens(c->m, syl1, is_full1, c->last_logits, root_lse, 14, t1, lp1);
