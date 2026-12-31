@@ -750,7 +750,9 @@ struct CoreEngine::Impl {
         // Out-of-proc IME engine is a background process relative to the host
         // window; opt out of Windows 11 EcoQoS E-core throttling so interactive
         // keystrokes always schedule onto full-speed cores.
-        SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
+        if (GetPriorityClass(GetCurrentProcess()) != HIGH_PRIORITY_CLASS) {
+            SetPriorityClass(GetCurrentProcess(), ABOVE_NORMAL_PRIORITY_CLASS);
+        }
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
         PROCESS_POWER_THROTTLING_STATE power_throttling{};
         power_throttling.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
@@ -758,6 +760,12 @@ struct CoreEngine::Impl {
         power_throttling.StateMask = 0;
         SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling,
                               &power_throttling, sizeof(power_throttling));
+        THREAD_POWER_THROTTLING_STATE thread_throttling{};
+        thread_throttling.Version = THREAD_POWER_THROTTLING_CURRENT_VERSION;
+        thread_throttling.ControlMask = THREAD_POWER_THROTTLING_EXECUTION_SPEED;
+        thread_throttling.StateMask = 0;
+        SetThreadInformation(GetCurrentThread(), ThreadPowerThrottling,
+                             &thread_throttling, sizeof(thread_throttling));
 
         pime_core_config core_config{};
         core_config.size = sizeof(core_config);
@@ -1150,7 +1158,7 @@ KeyResult CoreEngine::Key(SessionId id, const KeyEvent& event,
         }
         if (event.keycode == VK_UP || event.keycode == VK_DOWN ||
             event.keycode == VK_PRIOR || event.keycode == VK_NEXT ||
-            ((event.modifiers & 1) == 0 &&
+            (event.modifiers == 0 &&
              (event.keycode == VK_OEM_MINUS || event.keycode == VK_OEM_PLUS ||
               event.keycode == VK_SUBTRACT || event.keycode == VK_ADD))) {
             session->browsing = true;

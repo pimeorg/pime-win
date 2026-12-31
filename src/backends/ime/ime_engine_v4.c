@@ -624,12 +624,21 @@ static void pool_init(v4_pool_t *p, int n_threads) {
         InitializeCriticalSection(&p->cs);
         InitializeConditionVariable(&p->cv_start);
         InitializeConditionVariable(&p->cv_done);
+        THREAD_POWER_THROTTLING_STATE tp;
+        memset(&tp, 0, sizeof(tp));
+        tp.Version = THREAD_POWER_THROTTLING_CURRENT_VERSION;
+        tp.ControlMask = THREAD_POWER_THROTTLING_EXECUTION_SPEED;
+        tp.StateMask = 0;
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        SetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, &tp, sizeof(tp));
         for (int t = 1; t < n_threads; t++) {
             p->targs[t].p = p;
             p->targs[t].tid = t;
             p->threads[t] = CreateThread(NULL, 0, pool_worker_main, &p->targs[t], 0, NULL);
-            if (p->threads[t]) SetThreadPriority(p->threads[t], THREAD_PRIORITY_HIGHEST);
+            if (p->threads[t]) {
+                SetThreadPriority(p->threads[t], THREAD_PRIORITY_HIGHEST);
+                SetThreadInformation(p->threads[t], ThreadPowerThrottling, &tp, sizeof(tp));
+            }
         }
 #else
         pthread_mutex_init(&p->mu, NULL);

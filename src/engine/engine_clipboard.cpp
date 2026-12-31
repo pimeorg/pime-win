@@ -935,6 +935,9 @@ LRESULT CALLBACK CopyChordProc(int code, WPARAM wparam, LPARAM lparam) {
                 g_ll_ctrl_down.store(is_down, std::memory_order_relaxed);
             }
             if (is_alt) {
+                if (is_down && g_ll_shift_down.load(std::memory_order_relaxed)) {
+                    NoteShiftedKey();
+                }
                 g_ll_alt_down.store(is_down, std::memory_order_relaxed);
                 if (is_up) s_alt_menu_masked = false;
             }
@@ -1034,7 +1037,7 @@ LRESULT CALLBACK CopyChordProc(int code, WPARAM wparam, LPARAM lparam) {
                                                 &target_session)) {
                     s_alt_vk_swallowed[alt_vk] = true;
                     if (shift) NoteShiftedKey();
-                    if (!s_alt_menu_masked) {
+                    if (!s_alt_menu_masked || shift) {
                         s_alt_menu_masked = true;
                         InjectMenuSuppressMask();
                     }

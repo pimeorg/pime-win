@@ -35,6 +35,7 @@ constexpr char kClipboardAlias[] = "pime-clipboard";
 
 struct SessionUi {
     std::string app;
+    uint32_t field_type = 0;
     bool chinese = true;
     uint32_t page = 0;
     uint32_t page_size = 9;

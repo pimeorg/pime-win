@@ -93,6 +93,7 @@ constexpr AltPreservedSpec kAltPreservedSpecs[] = {
     {VK_OEM_5, TF_MOD_ALT | TF_MOD_SHIFT}, {VK_OEM_6, TF_MOD_ALT | TF_MOD_SHIFT},
     {VK_OEM_7, TF_MOD_ALT | TF_MOD_SHIFT},
 };
+constexpr uint32_t kAltComposingOnlyCount = 27;
 constexpr uint32_t kAltPreservedCount =
     static_cast<uint32_t>(sizeof(kAltPreservedSpecs) / sizeof(kAltPreservedSpecs[0]));
 
@@ -326,6 +327,7 @@ public:
         }
         if (keys_) {
             SyncAltDigitPreservedKeys(false);
+            SyncAltSymbolPreservedKeys(false);
             if (key_advised_) keys_->UnadviseKeyEventSink(client_id_);
             keys_.Reset();
             key_advised_ = false;
@@ -622,12 +624,14 @@ public:
         if (!engine_ready_) return S_OK;
         if (!session_ && context_) StartSession();
         else if (session_) IpcClient::Instance().Focus(session_, true);
+        RefreshAltSymbolPreservedKeys();
         return S_OK;
     }
     STDMETHODIMP OnKillThreadFocus() override {
         shift_down_ = shift_used_ = shift_right_ = false;
         shift_down_tick_ = 0;
         thread_focused_ = false;
+        SyncAltSymbolPreservedKeys(false);
         if (composition_) CancelComposition();
         if (session_) {
             std::vector<UiCommand> commands;
@@ -842,8 +846,7 @@ public:
     }
     STDMETHODIMP OnPreservedKey(ITfContext*, REFGUID rguid, BOOL* eaten) override {
         if (eaten) *eaten = FALSE;
-        if (!alt_digits_preserved_ || !composition_ || !chinese_ ||
-            !engine_ready_ || !session_) {
+        if (!chinese_ || !engine_ready_ || !session_) {
             return S_OK;
         }
         int matched = -1;
@@ -854,7 +857,15 @@ public:
             }
         }
         if (matched < 0) return S_OK;
+        if (static_cast<uint32_t>(matched) < kAltComposingOnlyCount) {
+            if (!alt_digits_preserved_ || !composition_) return S_OK;
+        } else {
+            if (!alt_symbols_preserved_) return S_OK;
+        }
         const AltPreservedSpec spec = kAltPreservedSpecs[matched];
+        if ((spec.mods & TF_MOD_SHIFT) != 0 && shift_down_) {
+            shift_used_ = true;
+        }
         KeyEvent event{};
         event.keycode = spec.vk;
         event.modifiers = 4u | ((spec.mods & TF_MOD_SHIFT) ? 1u : 0u);
@@ -969,11 +980,7 @@ private:
         if (ModifierDown(VK_LWIN) || ModifierDown(VK_RWIN)) modifiers |= 8;
         const InputState state = IpcClient::Instance().state(session_);
         for (const InputClaimKey& key : state.claim_keys) {
-            if (vkey == key.keycode &&
-                (key.modifiers == 0
-                     ? modifiers == 0
-                     : ((modifiers & key.modifiers) == key.modifiers &&
-                        (modifiers & ((2u | 4u | 8u) & ~key.modifiers)) == 0))) {
+            if (vkey == key.keycode && modifiers == key.modifiers) {
                 return true;
             }
         }
@@ -1404,6 +1411,7 @@ private:
                          nullptr);
             }
         }
+        RefreshAltSymbolPreservedKeys();
     }
 
     void LeaveDocument(bool close_session = false) {
@@ -1424,6 +1432,7 @@ private:
         composition_range_.Reset();
         composition_text_.clear();
         SyncAltDigitPreservedKeys(false);
+        SyncAltSymbolPreservedKeys(false);
         context_before_.clear();
         context_after_.clear();
         reported_before_.clear();
@@ -1438,17 +1447,18 @@ private:
         document_.Reset();
     }
 
-    // Dynamically registers/unregisters Alt+Space, Alt+Enter, Alt+0..9,
-    // Alt+Numpad, and Alt+OEM keys with TSF ITfKeystrokeMgr ONLY while an
-    // active composition exists, serving as an in-process UIPI fallback when
-    // the host runs at a higher integrity level than pime_engine.exe.
+    // Dynamically registers/unregisters Alt keys with TSF ITfKeystrokeMgr as an
+    // in-process UIPI fallback when the host runs elevated above pime_engine.exe:
+    // - [0, kAltComposingOnlyCount): Alt+Space/Enter/0..9/Numpad (composing only)
+    // - [kAltComposingOnlyCount, kAltPreservedCount): Alt+OEM & Alt+Shift+0..9/OEM
+    //   English half-width symbols (active in Chinese mode both idle & composing).
     void SyncAltDigitPreservedKeys(bool want) {
         if (want == alt_digits_preserved_) return;
         if (!keys_ || client_id_ == TF_CLIENTID_NULL) {
             alt_digits_preserved_ = false;
             return;
         }
-        for (uint32_t i = 0; i < kAltPreservedCount; ++i) {
+        for (uint32_t i = 0; i < kAltComposingOnlyCount; ++i) {
             const GUID guid = AltDigitPreservedGuid(i);
             TF_PRESERVEDKEY pk{};
             pk.uVKey = kAltPreservedSpecs[i].vk;
@@ -1460,6 +1470,32 @@ private:
             }
         }
         alt_digits_preserved_ = want;
+    }
+
+    void SyncAltSymbolPreservedKeys(bool want) {
+        if (want == alt_symbols_preserved_) return;
+        if (!keys_ || client_id_ == TF_CLIENTID_NULL) {
+            alt_symbols_preserved_ = false;
+            return;
+        }
+        for (uint32_t i = kAltComposingOnlyCount; i < kAltPreservedCount; ++i) {
+            const GUID guid = AltDigitPreservedGuid(i);
+            TF_PRESERVEDKEY pk{};
+            pk.uVKey = kAltPreservedSpecs[i].vk;
+            pk.uModifiers = kAltPreservedSpecs[i].mods;
+            if (want) {
+                keys_->PreserveKey(client_id_, guid, &pk, nullptr, 0);
+            } else {
+                keys_->UnpreserveKey(guid, &pk);
+            }
+        }
+        alt_symbols_preserved_ = want;
+    }
+
+    void RefreshAltSymbolPreservedKeys() {
+        SyncAltSymbolPreservedKeys(thread_focused_ && chinese_ &&
+                                   context_ != nullptr && session_ != 0 &&
+                                   field_type_ != PIME_FIELD_PASSWORD);
     }
 
     void CancelComposition() {
@@ -1885,6 +1921,7 @@ private:
     void RequestMode(bool chinese) {
         chinese_ = chinese;
         UpdateLangBar();
+        RefreshAltSymbolPreservedKeys();
         if (!engine_ready_ || !session_) return;
         RECT caret{};
         bool have_caret = false;
@@ -1919,6 +1956,7 @@ private:
             chinese_ = chinese;
             SetOpenClose(chinese_);
             UpdateLangBar();
+            RefreshAltSymbolPreservedKeys();
         }
         std::vector<UiCommand> commands;
         if (IpcClient::Instance().TakeAsync(session_, &commands)) {
@@ -1982,6 +2020,7 @@ private:
     std::wstring composition_text_;
     bool ending_composition_ = false;
     bool alt_digits_preserved_ = false;
+    bool alt_symbols_preserved_ = false;
     SessionId session_ = 0;
     bool engine_ready_ = false;
     int engine_ready_ticks_ = 0;

@@ -294,21 +294,38 @@ InputState CurrentInputState(const SessionUi& ui) {
         state.claim_keys.push_back(InputClaimKey{VK_RETURN, 4});
         for (uint32_t k = '0'; k <= '9'; ++k) {
             state.claim_keys.push_back(InputClaimKey{k, 4});
+            state.claim_keys.push_back(InputClaimKey{k, 5});
         }
         for (uint32_t k = VK_NUMPAD0; k <= VK_NUMPAD9; ++k) {
             state.claim_keys.push_back(InputClaimKey{k, 4});
         }
         for (uint32_t k : {VK_MULTIPLY, VK_ADD, VK_SUBTRACT, VK_DECIMAL,
-                           VK_DIVIDE, VK_OEM_1, VK_OEM_PLUS, VK_OEM_COMMA,
-                           VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_2, VK_OEM_3,
-                           VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7}) {
+                           VK_DIVIDE}) {
             state.claim_keys.push_back(InputClaimKey{k, 4});
         }
+        for (uint32_t k : {VK_OEM_1, VK_OEM_PLUS, VK_OEM_COMMA, VK_OEM_MINUS,
+                           VK_OEM_PERIOD, VK_OEM_2, VK_OEM_3, VK_OEM_4,
+                           VK_OEM_5, VK_OEM_6, VK_OEM_7}) {
+            state.claim_keys.push_back(InputClaimKey{k, 4});
+            state.claim_keys.push_back(InputClaimKey{k, 5});
+        }
     } else {
-        // Idle Chinese: start a preedit or convert a mark. Space, digits and
-        // Enter would only be handed back unchanged, so they stay with the app.
+        // Idle Chinese: start a preedit or convert a mark. Alt + OEM symbol
+        // and Alt + Shift + digit/OEM symbol directly output English symbols.
         state.claim = kKeyClassLetter | kKeyClassPrintable;
         if (ui.candidates_up) state.claim |= kKeyClassEscape;
+        if (ui.field_type != PIME_FIELD_PASSWORD) {
+            for (uint32_t k = '0'; k <= '9'; ++k) {
+                state.claim_keys.push_back(InputClaimKey{k, 5});
+            }
+            for (uint32_t k : {VK_OEM_1, VK_OEM_PLUS, VK_OEM_COMMA,
+                               VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_2,
+                               VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6,
+                               VK_OEM_7}) {
+                state.claim_keys.push_back(InputClaimKey{k, 4});
+                state.claim_keys.push_back(InputClaimKey{k, 5});
+            }
+        }
     }
     return state;
 }
@@ -781,12 +798,24 @@ void ApplyLocal(SessionId session, const KeyResult& result) {
     Render(session);
 }
 
-// Win32 WM_SYSKEYDOWN (Alt+Space, Alt+Enter, Alt+0..9, Alt+Numpad, Alt+OEM)
-// bypasses TSF ITfKeyEventSink::OnTestKeyDown in standard message loops and
-// gets hijacked by window system menus (SC_KEYMENU), app shortcuts, or tab
-// switching. Intercept these Alt keys via WH_KEYBOARD_LL ONLY when an active
-// Chinese composition / candidate bar (or clipboard panel) is currently open,
-// leaving OS global Alt+Tab and Alt+F4 untouched.
+// Win32 WM_SYSKEYDOWN (Alt+Space, Alt+Enter, Alt+0..9, Alt+Numpad, Alt+OEM,
+// Alt+Shift+0..9/OEM) bypasses TSF ITfKeyEventSink::OnTestKeyDown in standard
+// message loops and gets hijacked by window system menus (SC_KEYMENU),
+// Windows Alt+Shift input-language switching, or app shortcuts. Intercept:
+// - while composing in Chinese mode: all Alt inline keys & Alt+Shift symbols;
+// - while idle in Chinese mode: Alt+OEM & Alt+Shift+0..9/OEM English symbols;
+// leaving OS global Alt+Tab, Alt+F4, and English-mode shortcuts untouched.
+bool IsAltOemSymbolVk(uint32_t vk) {
+    return (vk >= VK_OEM_1 && vk <= VK_OEM_3) ||
+           (vk >= VK_OEM_4 && vk <= VK_OEM_7);
+}
+
+bool IsAltIdleSymbolKey(uint32_t vk, bool shifted) {
+    if (IsAltOemSymbolVk(vk)) return true;
+    if (shifted && vk >= '0' && vk <= '9') return true;
+    return false;
+}
+
 bool IsAltInlineVk(uint32_t vk) {
     if (vk == VK_SPACE || vk == VK_RETURN) return true;
     if (vk >= '0' && vk <= '9') return true;
@@ -795,9 +824,7 @@ bool IsAltInlineVk(uint32_t vk) {
         vk == VK_DECIMAL || vk == VK_DIVIDE) {
         return true;
     }
-    if (vk >= VK_OEM_1 && vk <= VK_OEM_3) return true;
-    if (vk >= VK_OEM_4 && vk <= VK_OEM_7) return true;
-    return false;
+    return IsAltOemSymbolVk(vk);
 }
 
 bool CanInterceptAltInlineKeyNow(uint32_t vk, bool shifted,
@@ -821,6 +848,7 @@ bool CanInterceptAltInlineKeyNow(uint32_t vk, bool shifted,
     const auto it = g_ui.find(sid);
     if (it == g_ui.end()) return false;
     const SessionUi& ui = it->second;
+    if (IsSelfEngineApp(ui.app)) return false;
     if (!ui.url_mode && ui.clipboard_mode && ui.candidates_up) {
         if (!shifted && norm_digit >= '1' && norm_digit <= '9') {
             if (out_session) *out_session = sid;
@@ -828,9 +856,16 @@ bool CanInterceptAltInlineKeyNow(uint32_t vk, bool shifted,
         }
         return false;
     }
-    if (ui.chinese && !ui.url_mode && !ui.composition.empty()) {
-        if (out_session) *out_session = sid;
-        return true;
+    if (ui.chinese && !ui.url_mode) {
+        if (!ui.composition.empty()) {
+            if (out_session) *out_session = sid;
+            return true;
+        }
+        if (ui.field_type != PIME_FIELD_PASSWORD &&
+            IsAltIdleSymbolKey(vk, shifted)) {
+            if (out_session) *out_session = sid;
+            return true;
+        }
     }
     return false;
 }
@@ -846,13 +881,20 @@ void DispatchHookAltInlineKey(SessionId session, uint32_t vk, bool shifted) {
         const SessionUi& ui = it->second;
         in_clipboard = !ui.url_mode && ui.clipboard_mode && ui.candidates_up;
         if (!in_clipboard) {
-            if (!ui.chinese || ui.url_mode || ui.composition.empty()) return;
-            const bool v_mode = IsVMode(ui.composition);
-            const bool list_up =
-                ui.candidates_up && !ui.items.empty() && !v_mode;
-            if (list_up) {
-                selected_for_chain =
-                    static_cast<int32_t>(ui.page_start + ui.selected);
+            if (!ui.chinese || ui.url_mode) return;
+            if (ui.composition.empty()) {
+                if (ui.field_type == PIME_FIELD_PASSWORD ||
+                    !IsAltIdleSymbolKey(vk, shifted)) {
+                    return;
+                }
+            } else {
+                const bool v_mode = IsVMode(ui.composition);
+                const bool list_up =
+                    ui.candidates_up && !ui.items.empty() && !v_mode;
+                if (list_up) {
+                    selected_for_chain =
+                        static_cast<int32_t>(ui.page_start + ui.selected);
+                }
             }
         }
     }
@@ -1586,6 +1628,7 @@ void HandleMessage(Client* client, const Message& request) {
                 g_session_owner[id] = client;
                 SessionUi ui;
                 ui.app = app;
+                ui.field_type = field_type;
                 ui.chinese = chinese;
                 ui.page_size =
                     page_size ? page_size : CoreEngine::Instance().page_size();
@@ -2356,8 +2399,17 @@ void HandleMessage(Client* client, const Message& request) {
             if (!reader.Str(&app) || !reader.U32(&field_type) || !reader.U32(&host_caps)) {
                 return;
             }
+            {
+                std::lock_guard<std::mutex> lock(g_state_mutex);
+                const auto it = g_ui.find(request.session);
+                if (it != g_ui.end()) {
+                    it->second.app = app;
+                    it->second.field_type = field_type;
+                }
+            }
             CoreEngine::Instance().UpdateContext(request.session, ToWide(app), field_type,
                                                  host_caps);
+            PushInputState(request.session);
             return;
         }
         case MsgKind::Surrounding: {
@@ -2606,6 +2658,8 @@ void ClientLoop(Client* client) {
         std::lock_guard<std::mutex> lock(g_state_mutex);
         for (auto it = g_session_owner.begin(); it != g_session_owner.end();) {
             if (it->second == client) {
+                if (g_active_session == it->first) g_active_session = 0;
+                if (g_clipboard_session == it->first) g_clipboard_session = 0;
                 g_ui.erase(it->first);
                 gone.push_back(it->first);
                 it = g_session_owner.erase(it);
@@ -2614,6 +2668,9 @@ void ClientLoop(Client* client) {
             }
         }
         g_clients.erase(client);
+    }
+    for (SessionId session : gone) {
+        CoreEngine::Instance().CloseSession(session);
     }
     PostUi([gone] {
         for (SessionId session : gone) {

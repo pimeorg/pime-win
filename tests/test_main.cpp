@@ -2415,6 +2415,110 @@ void TestCoreEngineEndToEnd() {
                     KeyResult raeq = engine.Key(v45_sess, alt_eq);
                     CHECK(raeq.handled && find_comp_text(raeq) == "utf-8=");
                     PressVKey(engine, v45_sess, VK_ESCAPE);
+
+                    // 6) Chinese mode defaults symbols to Chinese even after ASCII letters or
+                    //    deleting letters, keeps Shift+symbol Chinese IME defaults, exits URL strip
+                    //    on Backspacing '.', and links Alt / Alt+Shift for English symbols
+                    //    both idle and inline in the candidate bar!
+                    // 6a) Idle after ASCII letters / after deleting letters -> Chinese punctuation
+                    KeyResult r_ascii_comma = engine.Key(
+                        v45_sess, KeyEvent{VK_OEM_COMMA, 0, PIME_KEY_DOWN, ","},
+                        "hello", "");
+                    CHECK(r_ascii_comma.handled && FindCommit(r_ascii_comma) == "，");
+                    KeyResult r_ascii_q1 = engine.Key(
+                        v45_sess, KeyEvent{VK_OEM_7, 1, PIME_KEY_DOWN, "\""},
+                        "hello", "");
+                    CHECK(r_ascii_q1.handled && FindCommit(r_ascii_q1) == "“");
+                    // Idle Alt+OEM and Alt+Shift+0..9/OEM output English half-width symbols
+                    // without disturbing Chinese quote alternation!
+                    KeyResult r_alt_comma = engine.Key(
+                        v45_sess, KeyEvent{VK_OEM_COMMA, 4, PIME_KEY_DOWN, ""},
+                        "你好", "");
+                    CHECK(r_alt_comma.handled && FindCommit(r_alt_comma) == ",");
+                    KeyResult r_alt_period = engine.Key(
+                        v45_sess, KeyEvent{VK_OEM_PERIOD, 4, PIME_KEY_DOWN, ""},
+                        "你好", "");
+                    CHECK(r_alt_period.handled && FindCommit(r_alt_period) == ".");
+                    KeyResult r_alt_squote = engine.Key(
+                        v45_sess, KeyEvent{VK_OEM_7, 4, PIME_KEY_DOWN, ""},
+                        "你好", "");
+                    CHECK(r_alt_squote.handled && FindCommit(r_alt_squote) == "'");
+                    KeyResult r_altsh_bang = engine.Key(
+                        v45_sess, KeyEvent{'1', 5, PIME_KEY_DOWN, ""},
+                        "你好", "");
+                    CHECK(r_altsh_bang.handled && FindCommit(r_altsh_bang) == "!");
+                    KeyResult r_altsh_qmark = engine.Key(
+                        v45_sess, KeyEvent{VK_OEM_2, 5, PIME_KEY_DOWN, ""},
+                        "你好", "");
+                    CHECK(r_altsh_qmark.handled && FindCommit(r_altsh_qmark) == "?");
+                    KeyResult r_altsh_lt = engine.Key(
+                        v45_sess, KeyEvent{VK_OEM_COMMA, 5, PIME_KEY_DOWN, ""},
+                        "你好", "");
+                    CHECK(r_altsh_lt.handled && FindCommit(r_altsh_lt) == "<");
+                    KeyResult r_altsh_gt = engine.Key(
+                        v45_sess, KeyEvent{VK_OEM_PERIOD, 5, PIME_KEY_DOWN, ""},
+                        "你好", "");
+                    CHECK(r_altsh_gt.handled && FindCommit(r_altsh_gt) == ">");
+                    KeyResult r_altsh_dquote = engine.Key(
+                        v45_sess, KeyEvent{VK_OEM_7, 5, PIME_KEY_DOWN, ""},
+                        "你好", "");
+                    CHECK(r_altsh_dquote.handled && FindCommit(r_altsh_dquote) == "\"");
+                    // Next plain Shift+quote still closes the earlier Chinese "“" with "”"!
+                    KeyResult r_ascii_q2 = engine.Key(
+                        v45_sess, KeyEvent{VK_OEM_7, 1, PIME_KEY_DOWN, "\""},
+                        "hello", "");
+                    CHECK(r_ascii_q2.handled && FindCommit(r_ascii_q2) == "”");
+                    // Plain Shift+symbol Chinese IME defaults (! -> ！, ? -> ？, < -> 《, ^ -> ……, _ -> ——, $ -> ￥, @ -> @)
+                    CHECK(FindCommit(engine.Key(v45_sess, KeyEvent{'1', 1, PIME_KEY_DOWN, "!"}, "abc", "")) == "！");
+                    CHECK(FindCommit(engine.Key(v45_sess, KeyEvent{VK_OEM_2, 1, PIME_KEY_DOWN, "?"}, "abc", "")) == "？");
+                    CHECK(FindCommit(engine.Key(v45_sess, KeyEvent{VK_OEM_COMMA, 1, PIME_KEY_DOWN, "<"}, "abc", "")) == "《");
+                    CHECK(FindCommit(engine.Key(v45_sess, KeyEvent{VK_OEM_PERIOD, 1, PIME_KEY_DOWN, ">"}, "abc", "")) == "》");
+                    CHECK(FindCommit(engine.Key(v45_sess, KeyEvent{'6', 1, PIME_KEY_DOWN, "^"}, "abc", "")) == "……");
+                    CHECK(FindCommit(engine.Key(v45_sess, KeyEvent{VK_OEM_MINUS, 1, PIME_KEY_DOWN, "_"}, "abc", "")) == "——");
+                    CHECK(FindCommit(engine.Key(v45_sess, KeyEvent{'4', 1, PIME_KEY_DOWN, "$"}, "abc", "")) == "￥");
+                    // Decimal 3.14 still stays half-width '.'
+                    KeyResult r_dec = engine.Key(
+                        v45_sess, KeyEvent{VK_OEM_PERIOD, 0, PIME_KEY_DOWN, "."},
+                        "3", "");
+                    CHECK(!r_dec.handled);
+
+                    // 6b) Composing: deleting letters from "Helloa" -> "Hello" + ',' -> Chinese "，";
+                    //     and Alt+, / Alt+Shift+1 inline English ',' and '!' in candidate bar!
+                    engine.SetSurroundingHint(v45_sess, "", "");
+                    engine.Surrounding(v45_sess, "\n", "");
+                    (void)TypeAscii(engine, v45_sess, "Helloa");
+                    (void)PressVKey(engine, v45_sess, VK_BACK);
+                    KeyResult r_hell_comma = TypeAscii(engine, v45_sess, ",");
+                    CHECK(r_hell_comma.handled && find_comp_text(r_hell_comma) == "Hello，");
+                    PressVKey(engine, v45_sess, VK_ESCAPE);
+
+                    (void)TypeAscii(engine, v45_sess, "nihao");
+                    KeyResult r_in_altc = engine.Key(
+                        v45_sess, KeyEvent{VK_OEM_COMMA, 4, PIME_KEY_DOWN, ""});
+                    CHECK(r_in_altc.handled && FindCommit(r_in_altc).empty());
+                    (void)TypeAscii(engine, v45_sess, "shijie");
+                    KeyResult r_in_altb = engine.Key(
+                        v45_sess, KeyEvent{'1', 5, PIME_KEY_DOWN, ""});
+                    CHECK(r_in_altb.handled && find_comp_text(r_in_altb) == "ni'hao,shi'jie!");
+                    const auto c_in_alt = FindCandidates(r_in_altb);
+                    CHECK(!c_in_alt.empty() && c_in_alt[0].text == "你好,世界!");
+                    CHECK(FindCommit(PressVKey(engine, v45_sess, VK_SPACE)) == "你好,世界!");
+                    engine.Surrounding(v45_sess, "\n", "");
+
+                    // 6c) Backspacing '.' out of "www." exits URL strip back to normal Pinyin + Chinese symbols
+                    (void)TypeAscii(engine, v45_sess, "www.");
+                    KeyResult r_url_bs = PressVKey(engine, v45_sess, VK_BACK);
+                    bool strip_cleared = false;
+                    for (const auto& cmd : r_url_bs.commands) {
+                        if (cmd.kind == UiKind::Strip && cmd.text.empty()) {
+                            strip_cleared = true;
+                        }
+                    }
+                    CHECK(r_url_bs.handled && strip_cleared);
+                    KeyResult r_www_comma = TypeAscii(engine, v45_sess, ",");
+                    CHECK(r_www_comma.handled &&
+                          find_comp_text(r_www_comma).find("，") != std::string::npos);
+                    PressVKey(engine, v45_sess, VK_ESCAPE);
                 }
             }
 
@@ -2824,6 +2928,20 @@ void TestMultiRowFlexWrapLayout() {
 
 int wmain(int argc, wchar_t** argv) {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    PROCESS_POWER_THROTTLING_STATE proc_pt{};
+    proc_pt.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    proc_pt.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+    proc_pt.StateMask = 0;
+    SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &proc_pt,
+                          sizeof(proc_pt));
+    THREAD_POWER_THROTTLING_STATE th_pt{};
+    th_pt.Version = THREAD_POWER_THROTTLING_CURRENT_VERSION;
+    th_pt.ControlMask = THREAD_POWER_THROTTLING_EXECUTION_SPEED;
+    th_pt.StateMask = 0;
+    SetThreadInformation(GetCurrentThread(), ThreadPowerThrottling, &th_pt,
+                         sizeof(th_pt));
     for (int i = 1; i < argc; ++i) {
         if (std::wstring(argv[i]) == L"--res" && i + 1 < argc) {
             g_res_dir = argv[++i];
