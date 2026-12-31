@@ -175,6 +175,12 @@ target_compile_definitions(pime_ml_ime PRIVATE
     PIME_SHARED PIME_CORE_BUILD _CRT_SECURE_NO_WARNINGS
 )
 target_compile_options(pime_ml_ime PRIVATE /utf-8 /W3 /O2 /arch:AVX2)
+if(PIME_CLANG_CL)
+    set_target_properties(pime_ml_ime PROPERTIES
+        C_COMPILER_LAUNCHER
+        "${CMAKE_COMMAND};-DCLANG_CL=${PIME_CLANG_CL};-P;${CMAKE_CURRENT_SOURCE_DIR}/cmake/ClangClLauncher.cmake;--"
+    )
+endif()
 set_target_properties(pime_ml_ime PROPERTIES
     C_STANDARD 11
     OUTPUT_NAME "pime_ml_ime"

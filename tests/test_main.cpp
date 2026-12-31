@@ -1970,7 +1970,50 @@ void TestCoreEngineEndToEnd() {
                 const auto cgcs = FindCandidates(cg);
                 CHECK(!cgcs.empty() && cgcs[0].text == "\xE5\x85\xAC\xE5\xAE\x89\xE6\x9C\xBA\xE5\x85\xB3"); // 公安机关
                 PressVKey(engine, v45_sess, VK_ESCAPE);
+
+                // Explicit apostrophe Jianpin ("z's'w'x's'r'f"), curated 3-initial nouns, & prefix-word alignment
+                engine.SetSurroundingHint(v45_sess, "", "");
+                engine.Surrounding(v45_sess, "\n", "");
+                KeyResult zap;
+                for (const char* zp = "z's'w'x's'r'f"; *zp; ++zp) {
+                    KeyEvent zev{};
+                    zev.action = PIME_KEY_DOWN;
+                    zev.keycode = (*zp == '\'') ? VK_OEM_7 : static_cast<uint32_t>(static_cast<unsigned char>(*zp));
+                    zev.text.assign(1, *zp);
+                    zap = engine.Key(v45_sess, zev, "", "");
+                }
+                const auto zapcs = FindCandidates(zap);
+                CHECK(!zapcs.empty() &&
+                      zapcs[0].text == "\xE8\xBF\x99\xE6\x98\xAF\xE5\xBE\xAE\xE4\xBF\xA1\xE8\xBE\x93\xE5\x85\xA5\xE6\xB3\x95");
+                bool has_zheshi_pref = false;
+                for (size_t i = 1; i < zapcs.size() && i < 6; ++i) {
+                    if (zapcs[i].text == "\xE8\xBF\x99\xE6\x98\xAF") has_zheshi_pref = true; // 这是
+                }
+                CHECK(has_zheshi_pref);
+                PressVKey(engine, v45_sess, VK_ESCAPE);
+
+                KeyResult wzr = TypeAsciiWithCtx(engine, v45_sess, "wzrongyao", "\xE4\xB8\x80\xE8\xB5\xB7\xE7\x8E\xA9", "");
+                const auto wzrcs = FindCandidates(wzr);
+                CHECK(!wzrcs.empty() &&
+                      wzrcs[0].text == "\xE7\x8E\x8B\xE8\x80\x85\xE8\x8D\xA3\xE8\x80\x80"); // 王者荣耀 (with left ctx)
+                bool has_wangzhe_pref = false;
+                for (size_t i = 1; i < wzrcs.size() && i < 5; ++i) {
+                    if (wzrcs[i].text == "\xE7\x8E\x8B\xE8\x80\x85") has_wangzhe_pref = true; // 王者 (not 我整容)
+                }
+                CHECK(has_wangzhe_pref);
+                PressVKey(engine, v45_sess, VK_ESCAPE);
             }
+            check_in_top3("sgsrf", "\xE6\x90\x9C\xE7\x8B\x97\xE8\xBE\x93\xE5\x85\xA5\xE6\xB3\x95"); // 搜狗输入法
+            check_in_top3("gzh", "\xE5\x85\xAC\xE4\xBC\x97\xE5\x8F\xB7");   // 公众号
+            check_in_top3("xcx", "\xE5\xB0\x8F\xE7\xA8\x8B\xE5\xBA\x8F");   // 小程序
+            check_in_top3("sfz", "\xE8\xBA\xAB\xE4\xBB\xBD\xE8\xAF\x81");   // 身份证
+            check_in_top3("yhk", "\xE9\x93\xB6\xE8\xA1\x8C\xE5\x8D\xA1");   // 银行卡
+            check_in_top3("gjj", "\xE5\x85\xAC\xE7\xA7\xAF\xE9\x87\x91");   // 公积金
+            check_in_top3("fene", "\xE4\xBB\xBD\xE9\xA2\x9D");              // 份额
+            check_in_top3("zonge", "\xE6\x80\xBB\xE9\xA2\x9D");             // 总额
+            check_in_top3("shue", "\xE6\x95\xB0\xE9\xA2\x9D");              // 数额
+            check_in_top3("jine", "\xE9\x87\x91\xE9\xA2\x9D");              // 金额
+            check_in_top3("peie", "\xE9\x85\x8D\xE9\xA2\x9D");              // 配额
 
             // (C3) User-dict boundary anti-hallucination & Preedit/Surrounding cursor FIM focus
             {
