@@ -218,6 +218,22 @@ IME_V4_API int ime_v4_decode_stream(
     ime_v4_cand_t *out_cands
 );
 
+/*
+ * Expand a candidate's corresponding slice [start_off .. consumed_bytes) in `full_keys`
+ * into canonical Quanpin (resolving polyphones via PDI1 1.61M primary lexicon + PYAX +
+ * user-typed key alignment and inserting disambiguating apostrophes `'`).
+ * Returns 1 if `out_raw` differs from `full_keys`, or 0 if already complete / unchanged.
+ */
+IME_V4_API int ime_v4_complete_cand_pinyin(
+    ime_v4_ctx_t *ctx,
+    const char *full_keys,
+    int start_off,
+    int consumed_bytes,
+    const char *cand_utf8,
+    char *out_raw,
+    int out_cap,
+    int *out_cursor
+);
 #ifdef __cplusplus
 }
 #endif

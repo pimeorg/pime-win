@@ -123,8 +123,10 @@ std::vector<UiCommand> ApplyCommands(SessionId session,
                                      const std::vector<UiCommand>& commands);
 void Render(SessionId session, bool badge = false);
 void ApplyLocal(SessionId session, const KeyResult& result);
-bool CanInterceptAltDigitNow(uint32_t digit_vk, SessionId* out_session);
-void DispatchHookAltDigit(SessionId session, uint32_t digit_vk);
+bool IsAltInlineVk(uint32_t vk);
+bool CanInterceptAltInlineKeyNow(uint32_t vk, bool shifted,
+                                 SessionId* out_session);
+void DispatchHookAltInlineKey(SessionId session, uint32_t vk, bool shifted);
 
 // Clipboard controller (defined in engine_clipboard.cpp).
 ClipboardPolicy CurrentPolicy();

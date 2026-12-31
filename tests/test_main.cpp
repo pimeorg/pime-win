@@ -1699,6 +1699,21 @@ void TestCoreEngineEndToEnd() {
             CHECK(FindComposition(xh_clean) == "zhong'guo");
             PressVKey(engine, xh_sess, VK_ESCAPE);
 
+            // Shuangpin odd half-syllable Tab auto-completion ("vsg" -> "中国" -> Tab -> "zhong'guo")
+            KeyResult xh_half = TypeAscii(engine, xh_sess, "vsg");
+            const auto xh_hcs = FindCandidates(xh_half);
+            int zg_idx = -1;
+            for (size_t i = 0; i < xh_hcs.size(); ++i) {
+                if (xh_hcs[i].text == "中国") { zg_idx = static_cast<int>(i); break; }
+            }
+            CHECK(zg_idx >= 0);
+            KeyEvent xh_tab{VK_TAB, 0, PIME_KEY_DOWN, ""};
+            KeyResult xh_rt = engine.Key(xh_sess, xh_tab, "", "", false, zg_idx);
+            CHECK(xh_rt.handled && FindComposition(xh_rt) == "zhong'guo");
+            const auto xh_rtc = FindCandidates(xh_rt);
+            CHECK(!xh_rtc.empty() && xh_rtc[0].text == "中国");
+            PressVKey(engine, xh_sess, VK_ESCAPE);
+
             // Shuangpin URL mode ("www.example.com" + Enter -> commits "www.example.com")
             bool has_strip = false;
             KeyResult xh_url = TypeAscii(engine, xh_sess, "www.");
@@ -2270,6 +2285,135 @@ void TestCoreEngineEndToEnd() {
                     const auto pin_cs = FindCandidates(pin_r);
                     CHECK(!pin_cs.empty() && pin_cs[0].text == kPinWord);
                     (void)engine.CandidateAction(v45_sess, "ceshizhiding", kPinWord, "delete");
+                    PressVKey(engine, v45_sess, VK_ESCAPE);
+                }
+                {
+                    // Tab Pinyin auto-completion (#1 full sentence, #2+ polyphone pin & continuation,
+                    // partial candidate prefix, typo completion, and already-complete syllable-step fallback)
+                    engine.SetSurroundingHint(v45_sess, "", "");
+                    engine.Surrounding(v45_sess, "\n", "");
+                    auto find_comp_text = [](const KeyResult& kr, uint32_t* out_cur = nullptr) -> std::string {
+                        std::string t;
+                        for (const auto& cmd : kr.commands) {
+                            if (cmd.kind == UiKind::Composition) {
+                                t = cmd.text;
+                                if (out_cur) *out_cur = cmd.cursor;
+                            }
+                        }
+                        return t;
+                    };
+
+                    // 1) Whole-sentence Jianpin `zswxsrf` + Tab -> `zhe'shi'wei'xin'shu'ru'fa`
+                    KeyResult r1 = TypeAscii(engine, v45_sess, "zswxsrf");
+                    const auto c1 = FindCandidates(r1);
+                    CHECK(!c1.empty() && c1[0].text == "这是微信输入法");
+                    KeyEvent tab_ev{};
+                    tab_ev.keycode = VK_TAB;
+                    tab_ev.action = PIME_KEY_DOWN;
+                    KeyResult rt1 = engine.Key(v45_sess, tab_ev, "", "", false, 0);
+                    CHECK(rt1.handled);
+                    CHECK(find_comp_text(rt1) == "zhe'shi'wei'xin'shu'ru'fa");
+                    const auto ct1 = FindCandidates(rt1);
+                    CHECK(!ct1.empty() && ct1[0].text == "这是微信输入法");
+                    PressVKey(engine, v45_sess, VK_ESCAPE);
+
+                    // 1b) Partial candidate `这是` on `zswxsrf` + Tab -> `zhe'shi'w'x's'r'f`
+                    KeyResult r1p = TypeAscii(engine, v45_sess, "zswxsrf");
+                    const auto c1p = FindCandidates(r1p);
+                    int zs_idx = -1;
+                    for (size_t i = 0; i < c1p.size(); ++i) {
+                        if (c1p[i].text == "这是") { zs_idx = static_cast<int>(i); break; }
+                    }
+                    CHECK(zs_idx > 0);
+                    KeyResult rt1p = engine.Key(v45_sess, tab_ev, "", "", false, zs_idx);
+                    CHECK(rt1p.handled);
+                    CHECK(find_comp_text(rt1p) == "zhe'shi'w'x's'r'f");
+                    const auto ct1p = FindCandidates(rt1p);
+                    CHECK(!ct1p.empty() && ct1p[0].text == "这是微信输入法");
+                    PressVKey(engine, v45_sess, VK_ESCAPE);
+
+                    // 2) Highlighted non-#1 polyphone `yh` -> select `银行` slot -> Tab -> `yin'hang` (#1 pinned to `银行`) -> type `ka` -> `银行卡`
+                    KeyResult ryh = TypeAscii(engine, v45_sess, "yh");
+                    const auto cyh = FindCandidates(ryh);
+                    int yh_idx = -1;
+                    for (size_t i = 0; i < cyh.size(); ++i) {
+                        if (cyh[i].text == "银行") { yh_idx = static_cast<int>(i); break; }
+                    }
+                    CHECK(yh_idx >= 0);
+                    KeyResult rtyh = engine.Key(v45_sess, tab_ev, "", "", false, yh_idx);
+                    CHECK(rtyh.handled);
+                    CHECK(find_comp_text(rtyh) == "yin'hang");
+                    const auto ctyh = FindCandidates(rtyh);
+                    CHECK(!ctyh.empty() && ctyh[0].text == "银行");
+                    KeyResult ryhka = TypeAscii(engine, v45_sess, "ka");
+                    const auto cyhka = FindCandidates(ryhka);
+                    CHECK(!cyhka.empty() && cyhka[0].text == "银行卡");
+                    PressVKey(engine, v45_sess, VK_ESCAPE);
+
+                    // 3) Polyphone `yy` -> `音乐` -> Tab -> `yin'yue`
+                    KeyResult ryy = TypeAscii(engine, v45_sess, "yy");
+                    const auto cyy = FindCandidates(ryy);
+                    int yy_idx = -1;
+                    for (size_t i = 0; i < cyy.size(); ++i) {
+                        if (cyy[i].text == "音乐") { yy_idx = static_cast<int>(i); break; }
+                    }
+                    CHECK(yy_idx >= 0);
+                    KeyResult rtyy = engine.Key(v45_sess, tab_ev, "", "", false, yy_idx);
+                    CHECK(find_comp_text(rtyy) == "yin'yue");
+                    const auto ctyy = FindCandidates(rtyy);
+                    CHECK(!ctyy.empty() && ctyy[0].text == "音乐");
+                    PressVKey(engine, v45_sess, VK_ESCAPE);
+
+                    // 4) Typo `beijign` -> Tab -> `bei'jing`, then 2nd Tab falls back to syllable wrap (`cursor == 0`)
+                    (void)TypeAscii(engine, v45_sess, "beijign");
+                    uint32_t cur_after_tab1 = 999, cur_after_tab2 = 999;
+                    KeyResult rtb1 = engine.Key(v45_sess, tab_ev, "", "", false, 0);
+                    CHECK(find_comp_text(rtb1, &cur_after_tab1) == "bei'jing");
+                    CHECK(cur_after_tab1 == 8);
+                    KeyResult rtb2 = engine.Key(v45_sess, tab_ev, "", "", false, 0);
+                    CHECK(find_comp_text(rtb2, &cur_after_tab2) == "bei'jing");
+                    CHECK(cur_after_tab2 == 0);
+                    PressVKey(engine, v45_sess, VK_ESCAPE);
+
+                    // 5) Alt + Space, Alt + Enter, Alt + Digit, Alt + Minus/Equal inline in candidate bar
+                    (void)TypeAscii(engine, v45_sess, "nihao");
+                    KeyEvent alt_sp{};
+                    alt_sp.keycode = VK_SPACE;
+                    alt_sp.modifiers = 4;
+                    alt_sp.action = PIME_KEY_DOWN;
+                    KeyResult rasp = engine.Key(v45_sess, alt_sp);
+                    CHECK(rasp.handled && FindCommit(rasp).empty());
+                    KeyResult rshijie = TypeAscii(engine, v45_sess, "shijie");
+                    CHECK(find_comp_text(rshijie) == "ni'hao shi'jie");
+                    const auto c_sp = FindCandidates(rshijie);
+                    CHECK(!c_sp.empty() && c_sp[0].text == "你好 世界");
+                    KeyResult cmt_sp = PressVKey(engine, v45_sess, VK_SPACE);
+                    CHECK(FindCommit(cmt_sp) == "你好 世界");
+                    engine.Surrounding(v45_sess, "\n", "");
+
+                    (void)TypeAscii(engine, v45_sess, "diyihang");
+                    KeyEvent alt_nl{};
+                    alt_nl.keycode = VK_RETURN;
+                    alt_nl.modifiers = 4;
+                    alt_nl.action = PIME_KEY_DOWN;
+                    KeyResult ranl = engine.Key(v45_sess, alt_nl);
+                    CHECK(ranl.handled && FindCommit(ranl).empty());
+                    KeyResult rdier = TypeAscii(engine, v45_sess, "dierhang");
+                    const auto c_nl = FindCandidates(rdier);
+                    CHECK(!c_nl.empty() && c_nl[0].text == "第一行\n第二行");
+                    KeyResult cmt_nl = PressVKey(engine, v45_sess, VK_SPACE);
+                    CHECK(FindCommit(cmt_nl) == "第一行\n第二行");
+
+                    (void)TypeAscii(engine, v45_sess, "utf");
+                    KeyEvent alt_minus{VK_OEM_MINUS, 4, PIME_KEY_DOWN, ""};
+                    KeyResult ram = engine.Key(v45_sess, alt_minus);
+                    CHECK(ram.handled && FindCommit(ram).empty());
+                    KeyEvent alt_d8{'8', 4, PIME_KEY_DOWN, ""};
+                    KeyResult rad8 = engine.Key(v45_sess, alt_d8);
+                    CHECK(rad8.handled && find_comp_text(rad8) == "utf-8");
+                    KeyEvent alt_eq{VK_OEM_PLUS, 4, PIME_KEY_DOWN, ""};
+                    KeyResult raeq = engine.Key(v45_sess, alt_eq);
+                    CHECK(raeq.handled && find_comp_text(raeq) == "utf-8=");
                     PressVKey(engine, v45_sess, VK_ESCAPE);
                 }
             }

@@ -910,20 +910,13 @@ LRESULT CALLBACK CopyChordProc(int code, WPARAM wparam, LPARAM lparam) {
     static bool s_c_down = false;
     static bool s_hotkey_down = false;
     static DWORD s_shift_vk = 0;
-    static bool s_alt_digit_swallowed[10] = {};
+    static bool s_alt_vk_swallowed[256] = {};
     static bool s_alt_menu_masked = false;
     if (code == HC_ACTION && lparam) {
         const auto* info = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lparam);
         const bool is_down = (wparam == WM_KEYDOWN || wparam == WM_SYSKEYDOWN);
         const bool is_up = (wparam == WM_KEYUP || wparam == WM_SYSKEYUP);
         const bool injected = (info->flags & LLKHF_INJECTED) != 0;
-
-        int digit_idx = -1;
-        if (info->vkCode >= '0' && info->vkCode <= '9') {
-            digit_idx = static_cast<int>(info->vkCode - '0');
-        } else if (info->vkCode >= VK_NUMPAD0 && info->vkCode <= VK_NUMPAD9) {
-            digit_idx = static_cast<int>(info->vkCode - VK_NUMPAD0);
-        }
 
         if (!injected) {
             const bool is_ctrl = info->vkCode == VK_LCONTROL ||
@@ -970,8 +963,9 @@ LRESULT CALLBACK CopyChordProc(int code, WPARAM wparam, LPARAM lparam) {
                 g_ll_win_down.store(false, std::memory_order_relaxed);
             }
 
-            if (is_up && digit_idx >= 0 && s_alt_digit_swallowed[digit_idx]) {
-                s_alt_digit_swallowed[digit_idx] = false;
+            if (is_up && info->vkCode < 256 &&
+                s_alt_vk_swallowed[info->vkCode]) {
+                s_alt_vk_swallowed[info->vkCode] = false;
                 return 1;
             }
             if (is_shift) {
@@ -1032,18 +1026,20 @@ LRESULT CALLBACK CopyChordProc(int code, WPARAM wparam, LPARAM lparam) {
                 (GetAsyncKeyState(VK_LWIN) & 0x8000) != 0 ||
                 (GetAsyncKeyState(VK_RWIN) & 0x8000) != 0;
 
-            if (digit_idx >= 0 && alt && !ctrl && !shift && !win) {
-                const uint32_t digit_vk =
-                    static_cast<uint32_t>('0' + digit_idx);
+            if (alt && !ctrl && !win && info->vkCode < 256 &&
+                IsAltInlineVk(info->vkCode)) {
+                const uint32_t alt_vk = static_cast<uint32_t>(info->vkCode);
                 SessionId target_session = 0;
-                if (CanInterceptAltDigitNow(digit_vk, &target_session)) {
-                    s_alt_digit_swallowed[digit_idx] = true;
+                if (CanInterceptAltInlineKeyNow(alt_vk, shift,
+                                                &target_session)) {
+                    s_alt_vk_swallowed[alt_vk] = true;
+                    if (shift) NoteShiftedKey();
                     if (!s_alt_menu_masked) {
                         s_alt_menu_masked = true;
                         InjectMenuSuppressMask();
                     }
-                    PostUi([target_session, digit_vk] {
-                        DispatchHookAltDigit(target_session, digit_vk);
+                    PostUi([target_session, alt_vk, shift] {
+                        DispatchHookAltInlineKey(target_session, alt_vk, shift);
                     });
                     return 1;
                 }

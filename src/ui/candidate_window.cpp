@@ -1504,6 +1504,10 @@ void CandidateWindow::ShowCandidates(const std::vector<CandidateItem>& items,
     has_next_ = has_next;
     caret_ = caret;
     preedit_ = preedit;
+    for (wchar_t& wc : preedit_) {
+        if (wc == L'\n') wc = L'\u21B5';
+        else if (wc == L'\t') wc = L'\u21E5';
+    }
     preedit_cursor_ = preedit_cursor;
     editing_preedit_ = editing_preedit;
     if (badge_timer_) {
@@ -1512,6 +1516,12 @@ void CandidateWindow::ShowCandidates(const std::vector<CandidateItem>& items,
     }
 
     raw_items_ = items;
+    for (CandidateItem& item : raw_items_) {
+        for (wchar_t& wc : item.text) {
+            if (wc == L'\n') wc = L'\u21B5';
+            else if (wc == L'\t') wc = L'\u21E5';
+        }
+    }
     LayoutCandidates();
     ShowAt(caret);
 }

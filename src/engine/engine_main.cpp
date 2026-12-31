@@ -284,15 +284,24 @@ InputState CurrentInputState(const SessionUi& ui) {
                       kKeyClassEnter | kKeyClassEscape | kKeyClassBackspace |
                       kKeyClassDelete | kKeyClassArrow | kKeyClassPaging |
                       kKeyClassHomeEnd | kKeyClassTab | kKeyClassPrintable;
-        // Ctrl+Left/Right and Shift+Tab jump across Pinyin syllables; Alt+0..9
-        // mix inline digits (or select slots when inline_digits=true).
+        // Ctrl+Left/Right and Shift+Tab jump across Pinyin syllables; holding
+        // Alt places function keys (Space, Enter), digits (0..9 & Numpad 0..9),
+        // and punctuation/operators inline into the active composition.
         state.claim_keys.push_back(InputClaimKey{VK_LEFT, 2});
         state.claim_keys.push_back(InputClaimKey{VK_RIGHT, 2});
         state.claim_keys.push_back(InputClaimKey{VK_TAB, 1});
+        state.claim_keys.push_back(InputClaimKey{VK_SPACE, 4});
+        state.claim_keys.push_back(InputClaimKey{VK_RETURN, 4});
         for (uint32_t k = '0'; k <= '9'; ++k) {
             state.claim_keys.push_back(InputClaimKey{k, 4});
         }
         for (uint32_t k = VK_NUMPAD0; k <= VK_NUMPAD9; ++k) {
+            state.claim_keys.push_back(InputClaimKey{k, 4});
+        }
+        for (uint32_t k : {VK_MULTIPLY, VK_ADD, VK_SUBTRACT, VK_DECIMAL,
+                           VK_DIVIDE, VK_OEM_1, VK_OEM_PLUS, VK_OEM_COMMA,
+                           VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_2, VK_OEM_3,
+                           VK_OEM_4, VK_OEM_5, VK_OEM_6, VK_OEM_7}) {
             state.claim_keys.push_back(InputClaimKey{k, 4});
         }
     } else {
@@ -772,16 +781,34 @@ void ApplyLocal(SessionId session, const KeyResult& result) {
     Render(session);
 }
 
-// Win32 WM_SYSKEYDOWN (Alt+0..9) bypasses TSF ITfKeyEventSink::OnTestKeyDown
-// in standard message loops and gets hijacked by browser/editor tab-switching
-// or menu-bar SC_KEYMENU focus steal. Intercept Alt+0..9 via WH_KEYBOARD_LL
-// ONLY when an active composition or clipboard panel is currently open.
-bool CanInterceptAltDigitNow(uint32_t digit_vk, SessionId* out_session) {
-    if (digit_vk < '0' || digit_vk > '9') return false;
+// Win32 WM_SYSKEYDOWN (Alt+Space, Alt+Enter, Alt+0..9, Alt+Numpad, Alt+OEM)
+// bypasses TSF ITfKeyEventSink::OnTestKeyDown in standard message loops and
+// gets hijacked by window system menus (SC_KEYMENU), app shortcuts, or tab
+// switching. Intercept these Alt keys via WH_KEYBOARD_LL ONLY when an active
+// Chinese composition / candidate bar (or clipboard panel) is currently open,
+// leaving OS global Alt+Tab and Alt+F4 untouched.
+bool IsAltInlineVk(uint32_t vk) {
+    if (vk == VK_SPACE || vk == VK_RETURN) return true;
+    if (vk >= '0' && vk <= '9') return true;
+    if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) return true;
+    if (vk == VK_MULTIPLY || vk == VK_ADD || vk == VK_SUBTRACT ||
+        vk == VK_DECIMAL || vk == VK_DIVIDE) {
+        return true;
+    }
+    if (vk >= VK_OEM_1 && vk <= VK_OEM_3) return true;
+    if (vk >= VK_OEM_4 && vk <= VK_OEM_7) return true;
+    return false;
+}
+
+bool CanInterceptAltInlineKeyNow(uint32_t vk, bool shifted,
+                                 SessionId* out_session) {
+    if (!IsAltInlineVk(vk)) return false;
+    const uint32_t norm_digit =
+        (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9) ? ('0' + (vk - VK_NUMPAD0)) : vk;
     if (!ClipboardModalOpen()) {
         SessionId active_clip = 0;
         if (ClipboardPanelActive(&active_clip) && active_clip) {
-            if (digit_vk >= '1' && digit_vk <= '9') {
+            if (!shifted && norm_digit >= '1' && norm_digit <= '9') {
                 if (out_session) *out_session = active_clip;
                 return true;
             }
@@ -795,7 +822,7 @@ bool CanInterceptAltDigitNow(uint32_t digit_vk, SessionId* out_session) {
     if (it == g_ui.end()) return false;
     const SessionUi& ui = it->second;
     if (!ui.url_mode && ui.clipboard_mode && ui.candidates_up) {
-        if (digit_vk >= '1' && digit_vk <= '9') {
+        if (!shifted && norm_digit >= '1' && norm_digit <= '9') {
             if (out_session) *out_session = sid;
             return true;
         }
@@ -808,15 +835,10 @@ bool CanInterceptAltDigitNow(uint32_t digit_vk, SessionId* out_session) {
     return false;
 }
 
-void DispatchHookAltDigit(SessionId session, uint32_t digit_vk) {
-    if (!session || digit_vk < '0' || digit_vk > '9') return;
+void DispatchHookAltInlineKey(SessionId session, uint32_t vk, bool shifted) {
+    if (!session || !IsAltInlineVk(vk)) return;
     bool in_clipboard = false;
-    bool pick = false;
-    uint32_t pick_index = 0;
-    bool noop = false;
     int32_t selected_for_chain = -1;
-    const bool inline_digits = CoreEngine::Instance().inline_digits();
-    const bool number_selects = CoreEngine::Instance().number_selects();
     {
         std::lock_guard<std::mutex> lock(g_state_mutex);
         const auto it = g_ui.find(session);
@@ -826,50 +848,31 @@ void DispatchHookAltDigit(SessionId session, uint32_t digit_vk) {
         if (!in_clipboard) {
             if (!ui.chinese || ui.url_mode || ui.composition.empty()) return;
             const bool v_mode = IsVMode(ui.composition);
-            const bool v_lead = IsVLead(ui.composition);
             const bool list_up =
                 ui.candidates_up && !ui.items.empty() && !v_mode;
             if (list_up) {
                 selected_for_chain =
                     static_cast<int32_t>(ui.page_start + ui.selected);
             }
-            if (inline_digits && !v_mode && !v_lead &&
-                digit_vk >= '1' && digit_vk <= '9') {
-                if (number_selects) {
-                    const uint32_t slot = digit_vk - '1';
-                    if (list_up && slot < ui.items.size()) {
-                        pick = true;
-                        pick_index = ui.page_start + slot;
-                    } else {
-                        noop = true;
-                    }
-                } else {
-                    noop = true;
-                }
-            }
         }
     }
     if (in_clipboard) {
+        const uint32_t clip_vk = (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9)
+                                     ? ('0' + (vk - VK_NUMPAD0))
+                                     : vk;
+        if (shifted || clip_vk < '1' || clip_vk > '9') return;
         std::vector<UiCommand> clip_host;
-        HandleClipboardKey(session, digit_vk, 4, std::string(), &clip_host);
+        HandleClipboardKey(session, clip_vk, 4, std::string(), &clip_host);
         if (!clip_host.empty()) PushHostCommands(session, clip_host);
         PushInputState(session);
         return;
     }
-    if (noop) return;
-    KeyResult result;
-    if (pick) {
-        result = CoreEngine::Instance().Select(session, pick_index);
-    } else {
-        KeyEvent ev;
-        ev.keycode = digit_vk;
-        ev.modifiers = 4;  // Alt
-        ev.action = PIME_KEY_DOWN;
-        ev.text.assign(1, static_cast<char>(digit_vk));
-        result = CoreEngine::Instance().Key(
-            session, ev, std::string(), std::string(), false,
-            selected_for_chain);
-    }
+    KeyEvent ev;
+    ev.keycode = vk;
+    ev.modifiers = 4u | (shifted ? 1u : 0u);
+    ev.action = PIME_KEY_DOWN;
+    const KeyResult result = CoreEngine::Instance().Key(
+        session, ev, std::string(), std::string(), false, selected_for_chain);
     ApplyLocal(session, result);
     PushInputState(session);
 }
@@ -1718,13 +1721,9 @@ void HandleMessage(Client* client, const Message& request) {
                             '0' + (event.keycode - VK_NUMPAD0);
                         event.text.assign(1, static_cast<char>(event.keycode));
                     }
-                    const bool is_alt_digit =
-                        alt_only && event.keycode >= '1' && event.keycode <= '9';
                     if (inline_digits) {
                         if (is_numpad_digit) {
                             digit = static_cast<int>(event.keycode - VK_NUMPAD1) + 1;
-                        } else if (is_alt_digit) {
-                            digit = static_cast<int>(event.keycode - '1') + 1;
                         }
                     } else {
                         if (plain_mods && !is_numpad_digit && !is_numpad_zero &&

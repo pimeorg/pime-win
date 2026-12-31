@@ -933,6 +933,7 @@ static pime_status backend_run_v4(
     int dom = IME_V4_TOK_APP_IM;
     int beam_width = 4, top_k = 12, use_user = 1, clear_flag = 0;
     int is_typo = 0, is_raw = 0;
+    int start_off_arg = 0, consumed_arg = 0;
     int has_opt_flags = 0;
     uint32_t opt_flags = IME_V4_OPT_DEFAULT;
     float temperature = 1.15f, alpha_lm = 1.0f, alpha_base = 0.35f, base_boost = 0.0f;
@@ -996,6 +997,10 @@ static pime_status backend_run_v4(
             double d; if (!cr_read_num(&r, &d)) goto v4_bad; is_typo = (d != 0.0);
         } else if (str_eq(k, kn, "is_raw")) {
             double d; if (!cr_read_num(&r, &d)) goto v4_bad; is_raw = (d != 0.0);
+        } else if (str_eq(k, kn, "start_off")) {
+            double d; if (!cr_read_num(&r, &d)) goto v4_bad; start_off_arg = (int)d;
+        } else if (str_eq(k, kn, "consumed")) {
+            double d; if (!cr_read_num(&r, &d)) goto v4_bad; consumed_arg = (int)d;
         } else if (str_eq(k, kn, "base_boost") || str_eq(k, kn, "boost")) {
             double d; if (!cr_read_num(&r, &d)) goto v4_bad; base_boost = (float)d;
         } else if (str_eq(k, kn, "freq") || str_eq(k, kn, "weight")) {
@@ -1270,6 +1275,25 @@ static pime_status backend_run_v4(
         cw_str(&w, "knn_count"); cw_head(&w, 0, 0);
         cw_str(&w, "space_pref"); cw_f32(&w, 0.0f);
         free(pbuf);
+    } else if (strcmp(op, "complete_pinyin") == 0) {
+        if (has_opt_flags) ime_v4_ctx_set_options(sess->ctx_v4, opt_flags);
+        ime_v4_ctx_set_user_dict(sess->ctx_v4, active_ud);
+        const char *k_in = keys ? keys : "";
+        const char *t_in = text_arg ? text_arg : "";
+        size_t out_buf_cap = strlen(k_in) + strlen(t_in) * 6 + 64;
+        char *out_raw_buf = (char *)malloc(out_buf_cap);
+        if (!out_raw_buf) goto v4_oom;
+        out_raw_buf[0] = '\0';
+        int new_cur = (int)strlen(k_in);
+        int changed = ime_v4_complete_cand_pinyin(
+            sess->ctx_v4, k_in, start_off_arg, consumed_arg, t_in,
+            out_raw_buf, (int)out_buf_cap, &new_cur
+        );
+        cw_head(&w, 5, 3);
+        cw_str(&w, "changed"); cw_put(&w, changed > 0 ? 0xF5 : 0xF4);
+        cw_str(&w, "raw"); cw_str(&w, (changed > 0 && out_raw_buf[0]) ? out_raw_buf : k_in);
+        cw_str(&w, "cursor"); cw_head(&w, 0, (uint64_t)(new_cur >= 0 ? new_cur : 0));
+        free(out_raw_buf);
     } else if (strcmp(op, "profile_import") == 0) {
         int rc = (ud && prof_in && prof_in_len > 0) ? ime_v4_user_dict_import_mem(ud, prof_in, prof_in_len) : -1;
         cw_head(&w, 5, 2);

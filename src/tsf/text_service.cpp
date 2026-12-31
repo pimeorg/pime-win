@@ -56,6 +56,46 @@ constexpr UINT kEngineReadyPollMs = 50;
 // Give up attaching this service if the engine has not come up in ~12 s.
 constexpr int kEngineReadyMaxTicks = 240;
 
+struct AltPreservedSpec {
+    UINT vk;
+    UINT mods;
+};
+
+constexpr AltPreservedSpec kAltPreservedSpecs[] = {
+    {VK_SPACE, TF_MOD_ALT},      {VK_RETURN, TF_MOD_ALT},
+    {'0', TF_MOD_ALT},           {'1', TF_MOD_ALT},
+    {'2', TF_MOD_ALT},           {'3', TF_MOD_ALT},
+    {'4', TF_MOD_ALT},           {'5', TF_MOD_ALT},
+    {'6', TF_MOD_ALT},           {'7', TF_MOD_ALT},
+    {'8', TF_MOD_ALT},           {'9', TF_MOD_ALT},
+    {VK_NUMPAD0, TF_MOD_ALT},    {VK_NUMPAD1, TF_MOD_ALT},
+    {VK_NUMPAD2, TF_MOD_ALT},    {VK_NUMPAD3, TF_MOD_ALT},
+    {VK_NUMPAD4, TF_MOD_ALT},    {VK_NUMPAD5, TF_MOD_ALT},
+    {VK_NUMPAD6, TF_MOD_ALT},    {VK_NUMPAD7, TF_MOD_ALT},
+    {VK_NUMPAD8, TF_MOD_ALT},    {VK_NUMPAD9, TF_MOD_ALT},
+    {VK_MULTIPLY, TF_MOD_ALT},   {VK_ADD, TF_MOD_ALT},
+    {VK_SUBTRACT, TF_MOD_ALT},   {VK_DECIMAL, TF_MOD_ALT},
+    {VK_DIVIDE, TF_MOD_ALT},     {VK_OEM_1, TF_MOD_ALT},
+    {VK_OEM_PLUS, TF_MOD_ALT},   {VK_OEM_COMMA, TF_MOD_ALT},
+    {VK_OEM_MINUS, TF_MOD_ALT},  {VK_OEM_PERIOD, TF_MOD_ALT},
+    {VK_OEM_2, TF_MOD_ALT},      {VK_OEM_3, TF_MOD_ALT},
+    {VK_OEM_4, TF_MOD_ALT},      {VK_OEM_5, TF_MOD_ALT},
+    {VK_OEM_6, TF_MOD_ALT},      {VK_OEM_7, TF_MOD_ALT},
+    {'0', TF_MOD_ALT | TF_MOD_SHIFT}, {'1', TF_MOD_ALT | TF_MOD_SHIFT},
+    {'2', TF_MOD_ALT | TF_MOD_SHIFT}, {'3', TF_MOD_ALT | TF_MOD_SHIFT},
+    {'4', TF_MOD_ALT | TF_MOD_SHIFT}, {'5', TF_MOD_ALT | TF_MOD_SHIFT},
+    {'6', TF_MOD_ALT | TF_MOD_SHIFT}, {'7', TF_MOD_ALT | TF_MOD_SHIFT},
+    {'8', TF_MOD_ALT | TF_MOD_SHIFT}, {'9', TF_MOD_ALT | TF_MOD_SHIFT},
+    {VK_OEM_1, TF_MOD_ALT | TF_MOD_SHIFT}, {VK_OEM_PLUS, TF_MOD_ALT | TF_MOD_SHIFT},
+    {VK_OEM_COMMA, TF_MOD_ALT | TF_MOD_SHIFT}, {VK_OEM_MINUS, TF_MOD_ALT | TF_MOD_SHIFT},
+    {VK_OEM_PERIOD, TF_MOD_ALT | TF_MOD_SHIFT}, {VK_OEM_2, TF_MOD_ALT | TF_MOD_SHIFT},
+    {VK_OEM_3, TF_MOD_ALT | TF_MOD_SHIFT}, {VK_OEM_4, TF_MOD_ALT | TF_MOD_SHIFT},
+    {VK_OEM_5, TF_MOD_ALT | TF_MOD_SHIFT}, {VK_OEM_6, TF_MOD_ALT | TF_MOD_SHIFT},
+    {VK_OEM_7, TF_MOD_ALT | TF_MOD_SHIFT},
+};
+constexpr uint32_t kAltPreservedCount =
+    static_cast<uint32_t>(sizeof(kAltPreservedSpecs) / sizeof(kAltPreservedSpecs[0]));
+
 constexpr GUID AltDigitPreservedGuid(uint32_t idx) {
     return GUID{0xA9E7D410u + idx,
                 0x6C2Bu,
@@ -806,21 +846,19 @@ public:
             !engine_ready_ || !session_) {
             return S_OK;
         }
-        int digit = -1;
-        uint32_t vk = 0;
-        for (uint32_t i = 0; i < 20; ++i) {
+        int matched = -1;
+        for (uint32_t i = 0; i < kAltPreservedCount; ++i) {
             if (IsEqualGUID(rguid, AltDigitPreservedGuid(i))) {
-                digit = static_cast<int>(i % 10);
-                vk = (i < 10) ? ('0' + i) : (VK_NUMPAD0 + (i - 10));
+                matched = static_cast<int>(i);
                 break;
             }
         }
-        if (digit < 0) return S_OK;
+        if (matched < 0) return S_OK;
+        const AltPreservedSpec spec = kAltPreservedSpecs[matched];
         KeyEvent event{};
-        event.keycode = vk;
-        event.modifiers = 4;  // Alt
+        event.keycode = spec.vk;
+        event.modifiers = 4u | ((spec.mods & TF_MOD_SHIFT) ? 1u : 0u);
         event.action = PIME_KEY_DOWN;
-        event.text.assign(1, static_cast<char>('0' + digit));
         const KeyResult result = IpcClient::Instance().Key(
             session_, event, std::string(), std::string(), 0);
         if (result.handled && ApplyCommands(result.commands)) {
@@ -934,7 +972,8 @@ private:
             if (vkey == key.keycode &&
                 (key.modifiers == 0
                      ? modifiers == 0
-                     : (modifiers & key.modifiers) == key.modifiers)) {
+                     : ((modifiers & key.modifiers) == key.modifiers &&
+                        (modifiers & ((2u | 4u | 8u) & ~key.modifiers)) == 0))) {
                 return true;
             }
         }
@@ -1399,21 +1438,21 @@ private:
         document_.Reset();
     }
 
-    // Dynamically registers/unregisters Alt+0..9 and Alt+Numpad0..9 with TSF
-    // ITfKeystrokeMgr ONLY while an active composition exists, serving as an
-    // in-process UIPI fallback when the host runs at a higher integrity level
-    // than pime_engine.exe's WH_KEYBOARD_LL hook.
+    // Dynamically registers/unregisters Alt+Space, Alt+Enter, Alt+0..9,
+    // Alt+Numpad, and Alt+OEM keys with TSF ITfKeystrokeMgr ONLY while an
+    // active composition exists, serving as an in-process UIPI fallback when
+    // the host runs at a higher integrity level than pime_engine.exe.
     void SyncAltDigitPreservedKeys(bool want) {
         if (want == alt_digits_preserved_) return;
         if (!keys_ || client_id_ == TF_CLIENTID_NULL) {
             alt_digits_preserved_ = false;
             return;
         }
-        for (uint32_t i = 0; i < 20; ++i) {
+        for (uint32_t i = 0; i < kAltPreservedCount; ++i) {
             const GUID guid = AltDigitPreservedGuid(i);
             TF_PRESERVEDKEY pk{};
-            pk.uVKey = (i < 10) ? ('0' + i) : (VK_NUMPAD0 + (i - 10));
-            pk.uModifiers = TF_MOD_ALT;
+            pk.uVKey = kAltPreservedSpecs[i].vk;
+            pk.uModifiers = kAltPreservedSpecs[i].mods;
             if (want) {
                 keys_->PreserveKey(client_id_, guid, &pk, nullptr, 0);
             } else {
@@ -1717,6 +1756,10 @@ private:
             switch (command.kind) {
                 case UiKind::Composition: {
                     composition_text = ToWide(command.text);
+                    for (wchar_t& wc : composition_text) {
+                        if (wc == L'\n') wc = L'\u21B5';
+                        else if (wc == L'\t') wc = L'\u21E5';
+                    }
                     // The engine's cursor is a UTF-8 byte offset; turn it into
                     // a UTF-16 code-unit offset so the caret lands between the
                     // same characters (equal for ASCII pinyin).

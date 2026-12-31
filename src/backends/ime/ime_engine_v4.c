@@ -5813,7 +5813,8 @@ static inline int is_clean_alnum(char c) {
 }
 
 static inline int is_clean_literal_byte(unsigned char c) {
-    return c > 0x20 && c != '\'' && !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z');
+    return (c > 0x20 || c == ' ' || c == '\n' || c == '\t') &&
+           c != '\'' && !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z');
 }
 
 /* Lazy beam item: pending tokens are ONLY forwarded if this item survives top-K pruning at `pos`! */
@@ -7511,6 +7512,7 @@ static int v4_verify_mixed_align(
             if (cur > (uint8_t)max_edits) continue;
             if (units[u].is_cjk) {
                 for (int sl = 1; sl <= 7 && pos + sl <= rl; sl++) {
+                    if (!is_clean_alpha(rk[pos + sl - 1])) break;
                     int cost = v4_match_cjk_unit(m, units[u].tid, rk + pos, sl, (u > 0 && rk_is_full_syls));
                     if (cost < 99 && cur + cost < dp[u + 1][pos + sl]) {
                         dp[u + 1][pos + sl] = (uint8_t)(cur + cost);
@@ -7578,7 +7580,9 @@ static void v4_propose_py_compose(
 ) {
     const ime_v4_model_t *m = c->m;
     if (!m->has_py_compose || c->win_shifted || clen < 4 || clen > 30) return;
-
+    for (int i = 0; i < clen; i++) {
+        if (!is_clean_alnum(clean[i]) && clean[i] != '\'') return;
+    }
     /* 0. Smart Distinct-Stem Homophone-Margin & FIM-Aware Gate:
      *    - Skip shifted rolling-window sub-chunks (0.00ms on 100..1,200-key streams!)
      *    - Skip mid-syllable trailing initial typing on rolling streams (0.00ms!)
@@ -7887,7 +7891,7 @@ static int ime_v4_decode_core(
             raw_end_map[clen] = i + 1;
             if (ch != '\'') alpha_len++;
             i++;
-        } else if (ch > 0x20) {
+        } else if (ch > 0x20 || ch == ' ' || ch == '\n' || ch == '\t') {
             size_t ulen = 0;
             utf8_decode_cp((const uint8_t *)(raw_keys + i), (size_t)(raw_total_len - i), &ulen);
             if (ulen == 0) ulen = 1;
@@ -10448,4 +10452,594 @@ IME_V4_API int ime_v4_decode_stream(
     }
     return tail_n;
 }
+
+static int pdict_exact_word_freq(
+    const ime_v4_model_t *m,
+    const char *key, uint32_t key_len,
+    const char *word, uint32_t word_len
+) {
+    if (!m || m->n_pdicts == 0 || key_len == 0 || key_len > 63 || word_len == 0) return 0;
+    int32_t best = 0;
+    uint8_t k0 = (uint8_t)key[0];
+    for (int di = 0; di < m->n_pdicts; di++) {
+        const v4_pdict_t *d = &m->pdicts[di];
+        if (!d->used || d->prim_blocks == 0) continue;
+        uint32_t blk = pdict_find_prim_block(d, key, key_len);
+        int done = 0;
+        while (blk < d->prim_blocks && !done) {
+            const uint8_t *page = d->base + d->prim_data_off + (size_t)blk * V4_PDICT_PAGE;
+            uint16_t cnt = pdict_rd_u16(page);
+            uint32_t pos = 4;
+            for (uint16_t i = 0; i < cnt; i++) {
+                if (pos + 6 > V4_PDICT_PAGE) break;
+                uint8_t kl = page[pos];
+                uint8_t tl = page[pos + 1];
+                int32_t fr = pdict_rd_i32(page + pos + 2);
+                pos += 6;
+                if (pos + kl + tl > V4_PDICT_PAGE) break;
+                const char *ek = (const char *)(page + pos);
+                const char *et = ek + kl;
+                pos += kl + tl;
+                uint8_t ek0 = kl ? (uint8_t)ek[0] : 0;
+                if (ek0 < k0) continue;
+                if (ek0 > k0) { done = 1; break; }
+                int cmp = pdict_cmp_bytes(ek, kl, key, key_len);
+                if (cmp < 0) continue;
+                if (cmp > 0) { done = 1; break; }
+                if (fr > 0 && tl == word_len && memcmp(et, word, word_len) == 0 &&
+                    !pdict_is_delta_suppressed(m, key, key_len, et, tl)) {
+                    int64_t adj = (int64_t)fr + (int64_t)d->weight_bias + (d->is_external ? 5000000ll : 0);
+                    if (adj > 100000000ll) adj = 100000000ll;
+                    if ((int32_t)adj > best) best = (int32_t)adj;
+                }
+            }
+            blk++;
+        }
+    }
+    return (int)best;
+}
+
+static int has_valid_syl_prefix(const ime_v4_model_t *m, const char *pref, size_t plen) {
+    if (!m || !pref || plen == 0 || plen > 6) return 0;
+    int lo = 0, hi = (int)m->n_valid_syls;
+    while (lo < hi) {
+        int mid = (lo + hi) >> 1;
+        if (strncmp(m->valid_syls[mid], pref, plen) < 0) lo = mid + 1;
+        else hi = mid;
+    }
+    return (lo < (int)m->n_valid_syls && strncmp(m->valid_syls[lo], pref, plen) == 0) ? 1 : 0;
+}
+
+static int syl_pair_needs_apostrophe(const ime_v4_model_t *m, const char *prev_syl, const char *next_syl) {
+    if (!prev_syl || !prev_syl[0] || !next_syl || !next_syl[0]) return 0;
+    if (next_syl[0] == 'a' || next_syl[0] == 'o' || next_syl[0] == 'e') return 1;
+    size_t pl = strlen(prev_syl);
+    size_t nl = strlen(next_syl);
+    if (pl >= 6) return 0;
+    for (size_t k = 1; k < nl && pl + k <= 6; k++) {
+        char merged[8];
+        memcpy(merged, prev_syl, pl);
+        memcpy(merged + pl, next_syl, k);
+        merged[pl + k] = '\0';
+        if (is_valid_syl(m, merged) && is_valid_syl(m, next_syl + k)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int syl_edit_dist_le1(const char *typed, int tlen, const char *syl, int slen) {
+    int diff = tlen - slen;
+    if (diff < -1 || diff > 1) return 0;
+    if (tlen == slen) {
+        int mis = 0, p0 = -1, p1 = -1;
+        for (int i = 0; i < tlen; i++) {
+            if (typed[i] != syl[i]) {
+                if (mis == 0) p0 = i;
+                else if (mis == 1) p1 = i;
+                mis++;
+            }
+        }
+        if (mis <= 1) return 1;
+        if (mis == 2 && p1 == p0 + 1 && typed[p0] == syl[p1] && typed[p1] == syl[p0]) return 1;
+        return 0;
+    }
+    const char *sh = (tlen < slen) ? typed : syl;
+    const char *lg = (tlen < slen) ? syl : typed;
+    int sh_n = (tlen < slen) ? tlen : slen;
+    int lg_n = (tlen < slen) ? slen : tlen;
+    int i = 0, j = 0, skipped = 0;
+    while (i < sh_n && j < lg_n) {
+        if (sh[i] == lg[j]) { i++; j++; }
+        else { if (skipped) return 0; skipped = 1; j++; }
+    }
+    return 1;
+}
+
+typedef struct {
+    char syl[8];
+    uint16_t rank;
+    float pen;
+} cp_rd_t;
+
+typedef struct {
+    int off;
+    int ulen;
+    uint8_t is_py;
+    int8_t n_rds;
+    int8_t lex_rd;
+    cp_rd_t rds[6];
+} cp_char_t;
+
+IME_V4_API int ime_v4_complete_cand_pinyin(
+    ime_v4_ctx_t *c,
+    const char *full_keys,
+    int start_off,
+    int consumed_bytes,
+    const char *cand_utf8,
+    char *out_raw,
+    int out_cap,
+    int *out_cursor
+) {
+    if (!c || !c->m || !full_keys || !cand_utf8 || !out_raw || out_cap <= 2) return 0;
+    const ime_v4_model_t *m = c->m;
+    int total_len = (int)strlen(full_keys);
+    int cand_len = (int)strlen(cand_utf8);
+    if (total_len <= 0 || cand_len <= 0) return 0;
+    if (start_off < 0) start_off = 0;
+    if (start_off > total_len) start_off = total_len;
+    if (consumed_bytes <= 0 || consumed_bytes > total_len) consumed_bytes = total_len;
+    if (consumed_bytes <= start_off) return 0;
+
+    const char *slice = full_keys + start_off;
+    int slice_len = consumed_bytes - start_off;
+    const char *tail = full_keys + consumed_bytes;
+    int tail_len = total_len - consumed_bytes;
+    if (out_cursor) *out_cursor = total_len;
+
+    /* 1. Pure ASCII English candidate completion (e.g. "pyth" / "pyhton" -> "Python") */
+    int cand_pure_ascii = 1, cand_has_alpha = 0;
+    for (int i = 0; i < cand_len; i++) {
+        unsigned char b = (unsigned char)cand_utf8[i];
+        if (b < 0x20 || b >= 0x7F) { cand_pure_ascii = 0; break; }
+        if ((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')) cand_has_alpha = 1;
+    }
+    if (cand_pure_ascii && cand_has_alpha) {
+        if (cand_len == slice_len && memcmp(cand_utf8, slice, (size_t)slice_len) == 0) return 0;
+        int need = start_off + cand_len + tail_len + 1;
+        if (need > out_cap) return 0;
+        if (start_off > 0) memcpy(out_raw, full_keys, (size_t)start_off);
+        memcpy(out_raw + start_off, cand_utf8, (size_t)cand_len);
+        if (tail_len > 0) memcpy(out_raw + start_off + cand_len, tail, (size_t)tail_len);
+        out_raw[start_off + cand_len + tail_len] = '\0';
+        if (out_cursor) {
+            *out_cursor = (start_off > 0 && tail_len > 0) ? (start_off + cand_len)
+                                                          : (start_off + cand_len + tail_len);
+        }
+        return 1;
+    }
+
+    /* 2. Parse `cand_utf8` into CJK Pinyin-bearing codepoints and inline literals */
+    int items_cap = cand_len + 4;
+    cp_char_t *items = (cp_char_t *)calloc((size_t)items_cap, sizeof(cp_char_t));
+    if (!items) return 0;
+    int n_items = 0, n_py_chars = 0;
+    for (int p = 0; p < cand_len;) {
+        size_t ulen = 0;
+        utf8_decode_cp((const uint8_t *)(cand_utf8 + p), (size_t)(cand_len - p), &ulen);
+        if (ulen == 0) ulen = 1;
+        if (p + (int)ulen > cand_len) ulen = (size_t)(cand_len - p);
+        cp_char_t *it = &items[n_items++];
+        it->off = p;
+        it->ulen = (int)ulen;
+        it->is_py = 0;
+        it->n_rds = 0;
+        it->lex_rd = -1;
+        if (ulen >= 2 && ulen < 8 && m->tid_py_off && m->tid_py_idx) {
+            char ch_buf[8];
+            memcpy(ch_buf, cand_utf8 + p, ulen);
+            ch_buf[ulen] = '\0';
+            uint16_t tids[4];
+            int nt = ime_v4_tokenize(m, ch_buf, tids, 4);
+            if (nt == 1 && tids[0] < m->hdr.vocab_size) {
+                uint32_t ps = m->tid_py_off[tids[0]];
+                uint32_t pe = m->tid_py_off[tids[0] + 1];
+                for (uint32_t k = ps; k < pe; k++) {
+                    const py_entry_t *pe_ent = &m->py_entries[m->tid_py_idx[k]];
+                    if (!pe_ent->syl[0]) continue;
+                    int dup = -1;
+                    for (int r = 0; r < (int)it->n_rds; r++) {
+                        if (strcmp(it->rds[r].syl, pe_ent->syl) == 0) { dup = r; break; }
+                    }
+                    if (dup >= 0) {
+                        if (pe_ent->rank < it->rds[dup].rank) it->rds[dup].rank = pe_ent->rank;
+                        if (pe_ent->pen > it->rds[dup].pen) it->rds[dup].pen = pe_ent->pen;
+                    } else if (it->n_rds < 6) {
+                        int slot = it->n_rds++;
+                        snprintf(it->rds[slot].syl, sizeof(it->rds[slot].syl), "%s", pe_ent->syl);
+                        it->rds[slot].rank = pe_ent->rank;
+                        it->rds[slot].pen = pe_ent->pen;
+                    }
+                }
+                for (int a = 1; a < (int)it->n_rds; a++) {
+                    cp_rd_t tmp = it->rds[a];
+                    int b = a;
+                    while (b > 0 && (it->rds[b - 1].rank > tmp.rank ||
+                                     (it->rds[b - 1].rank == tmp.rank && it->rds[b - 1].pen < tmp.pen))) {
+                        it->rds[b] = it->rds[b - 1];
+                        b--;
+                    }
+                    it->rds[b] = tmp;
+                }
+                if (it->n_rds > 0) {
+                    it->is_py = 1;
+                    n_py_chars++;
+                }
+            }
+        }
+        p += (int)ulen;
+    }
+    if (n_py_chars == 0) {
+        free(items);
+        return 0;
+    }
+
+    /* 3. Resolve word-level polyphones via PDI1 1.61M primary dictionary (`银行->yin hang`, `音乐->yin yue`, `长文本->chang wen ben`) */
+    for (int i = 0; i < n_items;) {
+        if (!items[i].is_py) { i++; continue; }
+        int run_e = i;
+        while (run_e < n_items && items[run_e].is_py) run_e++;
+        for (int p = i; p < run_e;) {
+            int max_w = run_e - p;
+            if (max_w > 8) max_w = 8;
+            int matched_w = 0;
+            for (int wl = max_w; wl >= 2; wl--) {
+                const char *w_ptr = cand_utf8 + items[p].off;
+                uint32_t w_bytes = (uint32_t)((items[p + wl - 1].off + items[p + wl - 1].ulen) - items[p].off);
+                int rad[8];
+                int prod = 1;
+                for (int k = 0; k < wl; k++) {
+                    int nr = (int)items[p + k].n_rds;
+                    if (wl >= 5 && nr > 2) nr = 2;
+                    else if (wl >= 4 && nr > 3) nr = 3;
+                    if (prod * nr > 64) nr = (64 / prod >= 1) ? (64 / prod) : 1;
+                    rad[k] = nr;
+                    prod *= nr;
+                }
+                int best_fr = 0;
+                int best_idx[8] = {0};
+                int cur_idx[8] = {0};
+                for (int ci = 0; ci < prod; ci++) {
+                    int rem = ci;
+                    char key_buf[72];
+                    int kp = 0, ok_k = 1;
+                    for (int k = 0; k < wl; k++) {
+                        cur_idx[k] = rem % rad[k];
+                        rem /= rad[k];
+                        const char *sy = items[p + k].rds[cur_idx[k]].syl;
+                        int sl = (int)strlen(sy);
+                        if (kp + (k > 0 ? 1 : 0) + sl >= 63) { ok_k = 0; break; }
+                        if (k > 0) key_buf[kp++] = ' ';
+                        memcpy(key_buf + kp, sy, (size_t)sl);
+                        kp += sl;
+                    }
+                    if (ok_k) {
+                        key_buf[kp] = '\0';
+                        int fr = pdict_exact_word_freq(m, key_buf, (uint32_t)kp, w_ptr, w_bytes);
+                        if (fr > best_fr) {
+                            best_fr = fr;
+                            for (int k = 0; k < wl; k++) best_idx[k] = cur_idx[k];
+                        }
+                    }
+                }
+                if (best_fr > 0) {
+                    for (int k = 0; k < wl; k++) items[p + k].lex_rd = (int8_t)best_idx[k];
+                    p += wl;
+                    matched_w = 1;
+                    break;
+                }
+            }
+            if (!matched_w) p++;
+        }
+        i = run_e;
+    }
+
+    /* 4. Build apostrophe-stripped `clean_s` from `slice` and run O(N * L) DP alignment */
+    char *clean_s = (char *)malloc((size_t)slice_len + 2);
+    char *orig_s = (char *)malloc((size_t)slice_len + 2);
+    if (!clean_s || !orig_s) {
+        free(clean_s); free(orig_s); free(items);
+        return 0;
+    }
+    int clen = 0;
+    for (int i = 0; i < slice_len; i++) {
+        if (slice[i] == '\'') continue;
+        orig_s[clen] = slice[i];
+        unsigned char b = (unsigned char)slice[i];
+        clean_s[clen] = (b >= 'A' && b <= 'Z') ? (char)(b + 32) : slice[i];
+        clen++;
+    }
+    clean_s[clen] = '\0';
+    orig_s[clen] = '\0';
+
+    int stride = clen + 1;
+    size_t dp_cells = (size_t)(n_items + 1) * (size_t)stride;
+    float *dp = (float *)malloc(dp_cells * sizeof(float));
+    int *back_u = (int *)malloc(dp_cells * sizeof(int));
+    int8_t *back_rd = (int8_t *)malloc(dp_cells * sizeof(int8_t));
+    if (!dp || !back_u || !back_rd) {
+        free(dp); free(back_u); free(back_rd);
+        free(clean_s); free(orig_s); free(items);
+        return 0;
+    }
+    for (size_t z = 0; z < dp_cells; z++) {
+        dp[z] = -1e9f;
+        back_u[z] = -1;
+        back_rd[z] = 0;
+    }
+    dp[0] = 0.0f;
+
+    uint32_t opts = c->opt_flags;
+    for (int i = 0; i < n_items; i++) {
+        const cp_char_t *it = &items[i];
+        for (int u = 0; u <= clen; u++) {
+            float cur_sc = dp[(size_t)i * (size_t)stride + (size_t)u];
+            if (cur_sc <= -1e8f) continue;
+
+            if (!it->is_py) {
+                const char *lit = cand_utf8 + it->off;
+                /* Exact byte match or ASCII case-insensitive match */
+                if (u + it->ulen <= clen &&
+                    (memcmp(orig_s + u, lit, (size_t)it->ulen) == 0 ||
+                     memcmp(clean_s + u, lit, (size_t)it->ulen) == 0 ||
+                     (it->ulen == 1 && tolower((unsigned char)lit[0]) == (unsigned char)clean_s[u]))) {
+                    int nu = u + it->ulen;
+                    float nsc = cur_sc + 12.0f;
+                    size_t idx = (size_t)(i + 1) * (size_t)stride + (size_t)nu;
+                    if (nsc > dp[idx]) { dp[idx] = nsc; back_u[idx] = u; back_rd[idx] = 0; }
+                }
+                /* Full-width Chinese punctuation <-> 1-byte ASCII punctuation alignment */
+                if (it->ulen >= 2 && u + 1 <= clen && !is_clean_alpha(clean_s[u])) {
+                    int nu = u + 1;
+                    float nsc = cur_sc + 9.0f;
+                    size_t idx = (size_t)(i + 1) * (size_t)stride + (size_t)nu;
+                    if (nsc > dp[idx]) { dp[idx] = nsc; back_u[idx] = u; back_rd[idx] = 0; }
+                }
+                /* Zero-consume fallback */
+                {
+                    float nsc = cur_sc - 5.0f;
+                    size_t idx = (size_t)(i + 1) * (size_t)stride + (size_t)u;
+                    if (nsc > dp[idx]) { dp[idx] = nsc; back_u[idx] = u; back_rd[idx] = 0; }
+                }
+                continue;
+            }
+
+            for (int r = 0; r < (int)it->n_rds; r++) {
+                const char *syl = it->rds[r].syl;
+                int slen = (int)strlen(syl);
+                float base_sc = (it->lex_rd == r ? 8.5f : 0.0f) +
+                                0.35f * it->rds[r].pen - 0.75f * (float)it->rds[r].rank;
+                int max_step = clen - u;
+                if (max_step > 7) max_step = 7;
+                for (int step = 1; step <= max_step; step++) {
+                    if (!is_clean_alpha(clean_s[u])) break;
+                    int all_alpha = 1;
+                    for (int q = 1; q < step; q++) {
+                        if (!is_clean_alpha(clean_s[u + q])) { all_alpha = 0; break; }
+                    }
+                    if (!all_alpha) break;
+
+                    float align_sc = -3.0f;
+                    if (step == slen && memcmp(clean_s + u, syl, (size_t)slen) == 0) {
+                        align_sc = 15.0f;
+                    } else if (step < slen && memcmp(clean_s + u, syl, (size_t)step) == 0) {
+                        align_sc = 7.0f + 0.9f * (float)step;
+                    } else if (((opts & IME_V4_OPT_FUZZY_N_L) &&
+                                ((clean_s[u] == 'n' && syl[0] == 'l') || (clean_s[u] == 'l' && syl[0] == 'n'))) ||
+                               ((opts & IME_V4_OPT_FUZZY_F_H) &&
+                                ((clean_s[u] == 'f' && syl[0] == 'h') || (clean_s[u] == 'h' && syl[0] == 'f'))) ||
+                               ((opts & IME_V4_OPT_FUZZY_ZH_Z) && step >= 2 && clean_s[u + 1] == 'h' &&
+                                (clean_s[u] == 'z' || clean_s[u] == 'c' || clean_s[u] == 's') && syl[0] == clean_s[u])) {
+                        align_sc = 5.5f;
+                    } else if (step >= 2 && syl_edit_dist_le1(clean_s + u, step, syl, slen)) {
+                        align_sc = 6.0f;
+                    } else if (step <= 6) {
+                        int dlen = step > slen ? (step - slen) : (slen - step);
+                        align_sc = 0.2f - 0.35f * (float)dlen;
+                    }
+
+                    int nu = u + step;
+                    float nsc = cur_sc + base_sc + align_sc;
+                    size_t idx = (size_t)(i + 1) * (size_t)stride + (size_t)nu;
+                    if (nsc > dp[idx]) {
+                        dp[idx] = nsc;
+                        back_u[idx] = u;
+                        back_rd[idx] = (int8_t)r;
+                    }
+                }
+                /* Zero-consume fallback when candidate has more chars than typed letters */
+                {
+                    float nsc = cur_sc + base_sc - 6.5f;
+                    size_t idx = (size_t)(i + 1) * (size_t)stride + (size_t)u;
+                    if (nsc > dp[idx]) {
+                        dp[idx] = nsc;
+                        back_u[idx] = u;
+                        back_rd[idx] = (int8_t)r;
+                    }
+                }
+            }
+        }
+    }
+
+    int end_u = clen;
+    if (dp[(size_t)n_items * (size_t)stride + (size_t)end_u] <= -1e8f) {
+        float best_end = -1e9f;
+        for (int u = clen; u >= 0; u--) {
+            float v = dp[(size_t)n_items * (size_t)stride + (size_t)u];
+            if (v > best_end) { best_end = v; end_u = u; }
+        }
+    }
+
+    int8_t *chosen_rd = (int8_t *)calloc((size_t)n_items, sizeof(int8_t));
+    int *span_u0 = (int *)calloc((size_t)n_items, sizeof(int));
+    int *span_u1 = (int *)calloc((size_t)n_items, sizeof(int));
+    if (!chosen_rd || !span_u0 || !span_u1) {
+        free(chosen_rd); free(span_u0); free(span_u1);
+        free(dp); free(back_u); free(back_rd);
+        free(clean_s); free(orig_s); free(items);
+        return 0;
+    }
+    int cur_u = end_u;
+    for (int i = n_items - 1; i >= 0; i--) {
+        size_t idx = (size_t)(i + 1) * (size_t)stride + (size_t)cur_u;
+        chosen_rd[i] = back_rd[idx];
+        int pu = back_u[idx];
+        if (pu < 0) pu = cur_u;
+        span_u0[i] = pu;
+        span_u1[i] = cur_u;
+        cur_u = pu;
+    }
+
+    /* Check user dictionary exact reading override when user learned a custom reading for `cand_utf8` */
+    if (c->user_dict && c->user_dict->n > 0 && start_off == 0 && tail_len == 0) {
+        for (uint32_t ui = 0; ui < c->user_dict->n; ui++) {
+            const v4_ud_entry_t *ue = &c->user_dict->entries[ui];
+            if (ue->is_en || ue->base_boost < 0.0f || !ue->text || !ue->keys) continue;
+            if (strcmp(ue->text, cand_utf8) != 0) continue;
+            int ukl = (int)strlen(ue->keys);
+            if (ukl > clen && ukl >= n_py_chars * 2) {
+                /* Verify `ue->keys` is full valid Quanpin (not another Jianpin) */
+                int p = 0, syl_cnt = 0, valid_full = 1;
+                while (p < ukl) {
+                    int bsl = 0;
+                    for (int sl = 6; sl >= 1; sl--) {
+                        if (p + sl > ukl) continue;
+                        char tmp[8];
+                        memcpy(tmp, ue->keys + p, (size_t)sl); tmp[sl] = '\0';
+                        if (is_valid_syl(m, tmp)) { bsl = sl; break; }
+                    }
+                    if (bsl <= 0) { valid_full = 0; break; }
+                    p += bsl;
+                    syl_cnt++;
+                }
+                if (valid_full && syl_cnt == n_py_chars && ukl + 1 <= out_cap) {
+                    memcpy(out_raw, ue->keys, (size_t)ukl + 1);
+                    if (out_cursor) *out_cursor = ukl;
+                    int same = (strcmp(out_raw, full_keys) == 0);
+                    free(chosen_rd); free(span_u0); free(span_u1);
+                    free(dp); free(back_u); free(back_rd);
+                    free(clean_s); free(orig_s); free(items);
+                    return same ? 0 : 1;
+                }
+            }
+        }
+    }
+
+    /* 5. Assemble canonical Quanpin with required disambiguating apostrophes */
+    size_t comp_cap = (size_t)total_len + (size_t)n_items * 8 + 32;
+    char *comp = (char *)malloc(comp_cap);
+    if (!comp) {
+        free(chosen_rd); free(span_u0); free(span_u1);
+        free(dp); free(back_u); free(back_rd);
+        free(clean_s); free(orig_s); free(items);
+        return 0;
+    }
+    int cp_len = 0;
+    if (start_off > 0) {
+        memcpy(comp, full_keys, (size_t)start_off);
+        cp_len = start_off;
+    }
+    const char *prev_syl = NULL;
+    for (int i = 0; i < n_items; i++) {
+        const cp_char_t *it = &items[i];
+        if (it->is_py) {
+            int rd = (chosen_rd[i] >= 0 && chosen_rd[i] < it->n_rds) ? chosen_rd[i] : 0;
+            const char *syl = it->rds[rd].syl;
+            int slen = (int)strlen(syl);
+            if (prev_syl) {
+                if (syl_pair_needs_apostrophe(m, prev_syl, syl)) {
+                    comp[cp_len++] = '\'';
+                }
+            } else if (cp_len > 0 && is_clean_alpha((char)tolower((unsigned char)comp[cp_len - 1])) &&
+                       (syl[0] == 'a' || syl[0] == 'o' || syl[0] == 'e')) {
+                comp[cp_len++] = '\'';
+            }
+            memcpy(comp + cp_len, syl, (size_t)slen);
+            cp_len += slen;
+            prev_syl = syl;
+        } else {
+            if (span_u1[i] > span_u0[i] && span_u1[i] <= clen) {
+                int sl = span_u1[i] - span_u0[i];
+                memcpy(comp + cp_len, orig_s + span_u0[i], (size_t)sl);
+                cp_len += sl;
+            } else {
+                memcpy(comp + cp_len, cand_utf8 + it->off, (size_t)it->ulen);
+                cp_len += it->ulen;
+            }
+            prev_syl = NULL;
+        }
+    }
+
+    int after_comp_cursor = cp_len;
+    if (tail_len > 0) {
+        unsigned char t0 = (unsigned char)tail[0];
+        if (prev_syl && t0 >= 'a' && t0 <= 'z') {
+            int need_tail_ap = (t0 == 'a' || t0 == 'o' || t0 == 'e');
+            if (!need_tail_ap) {
+                size_t pl = strlen(prev_syl);
+                if (pl < 6) {
+                    char probe[8];
+                    memcpy(probe, prev_syl, pl);
+                    probe[pl] = (char)t0;
+                    probe[pl + 1] = '\0';
+                    if (has_valid_syl_prefix(m, probe, pl + 1)) {
+                        need_tail_ap = 1;
+                    }
+                }
+            }
+            if (need_tail_ap) {
+                comp[cp_len++] = '\'';
+            }
+        }
+        memcpy(comp + cp_len, tail, (size_t)tail_len);
+        cp_len += tail_len;
+    }
+    comp[cp_len] = '\0';
+
+    /* 6. Check if `full_keys` is already completed Quanpin (preserving extra manual `'` typed by user) */
+    int already_complete = (strcmp(comp, full_keys) == 0);
+    if (!already_complete) {
+        int ci = 0, fi = 0, match_superset = 1;
+        while (ci < cp_len && fi < total_len) {
+            if (comp[ci] == full_keys[fi]) {
+                ci++; fi++;
+            } else if (full_keys[fi] == '\'' && comp[ci] != '\'') {
+                fi++;
+            } else {
+                match_superset = 0;
+                break;
+            }
+        }
+        while (fi < total_len && full_keys[fi] == '\'') fi++;
+        if (match_superset && ci == cp_len && fi == total_len) {
+            already_complete = 1;
+        }
+    }
+
+    int changed = 0;
+    if (!already_complete && cp_len + 1 <= out_cap) {
+        memcpy(out_raw, comp, (size_t)cp_len + 1);
+        if (out_cursor) {
+            *out_cursor = (start_off > 0 && tail_len > 0) ? after_comp_cursor : cp_len;
+        }
+        changed = 1;
+    }
+
+    free(comp);
+    free(chosen_rd); free(span_u0); free(span_u1);
+    free(dp); free(back_u); free(back_rd);
+    free(clean_s); free(orig_s); free(items);
+    return changed;
+}
+
 
