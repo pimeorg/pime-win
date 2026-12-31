@@ -101,6 +101,7 @@ void ActivateById(AppState& s, HWND window, int id) {
             s.menu_focus = s.menu == Menu::Chain ? ChainIndex(s) : -1;
             Invalidate(s, window);
             return;
+        case kThemeSystem:
         case kThemeLight:
         case kThemeDark:
             s.settings.theme = static_cast<uint32_t>(id - kThemeSystem);

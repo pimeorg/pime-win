@@ -310,22 +310,10 @@ InputState CurrentInputState(const SessionUi& ui) {
             state.claim_keys.push_back(InputClaimKey{k, 5});
         }
     } else {
-        // Idle Chinese: start a preedit or convert a mark. Alt + OEM symbol
-        // and Alt + Shift + digit/OEM symbol directly output English symbols.
+        // Idle Chinese: start a preedit or convert a mark. Do NOT claim
+        // Alt / Alt+Shift shortcuts when idle so host shortcuts pass through.
         state.claim = kKeyClassLetter | kKeyClassPrintable;
         if (ui.candidates_up) state.claim |= kKeyClassEscape;
-        if (ui.field_type != PIME_FIELD_PASSWORD) {
-            for (uint32_t k = '0'; k <= '9'; ++k) {
-                state.claim_keys.push_back(InputClaimKey{k, 5});
-            }
-            for (uint32_t k : {VK_OEM_1, VK_OEM_PLUS, VK_OEM_COMMA,
-                               VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_2,
-                               VK_OEM_3, VK_OEM_4, VK_OEM_5, VK_OEM_6,
-                               VK_OEM_7}) {
-                state.claim_keys.push_back(InputClaimKey{k, 4});
-                state.claim_keys.push_back(InputClaimKey{k, 5});
-            }
-        }
     }
     return state;
 }
@@ -856,16 +844,9 @@ bool CanInterceptAltInlineKeyNow(uint32_t vk, bool shifted,
         }
         return false;
     }
-    if (ui.chinese && !ui.url_mode) {
-        if (!ui.composition.empty()) {
-            if (out_session) *out_session = sid;
-            return true;
-        }
-        if (ui.field_type != PIME_FIELD_PASSWORD &&
-            IsAltIdleSymbolKey(vk, shifted)) {
-            if (out_session) *out_session = sid;
-            return true;
-        }
+    if (ui.chinese && !ui.url_mode && !ui.composition.empty()) {
+        if (out_session) *out_session = sid;
+        return true;
     }
     return false;
 }
@@ -881,20 +862,13 @@ void DispatchHookAltInlineKey(SessionId session, uint32_t vk, bool shifted) {
         const SessionUi& ui = it->second;
         in_clipboard = !ui.url_mode && ui.clipboard_mode && ui.candidates_up;
         if (!in_clipboard) {
-            if (!ui.chinese || ui.url_mode) return;
-            if (ui.composition.empty()) {
-                if (ui.field_type == PIME_FIELD_PASSWORD ||
-                    !IsAltIdleSymbolKey(vk, shifted)) {
-                    return;
-                }
-            } else {
-                const bool v_mode = IsVMode(ui.composition);
-                const bool list_up =
-                    ui.candidates_up && !ui.items.empty() && !v_mode;
-                if (list_up) {
-                    selected_for_chain =
-                        static_cast<int32_t>(ui.page_start + ui.selected);
-                }
+            if (!ui.chinese || ui.url_mode || ui.composition.empty()) return;
+            const bool v_mode = IsVMode(ui.composition);
+            const bool list_up =
+                ui.candidates_up && !ui.items.empty() && !v_mode;
+            if (list_up) {
+                selected_for_chain =
+                    static_cast<int32_t>(ui.page_start + ui.selected);
             }
         }
     }
@@ -2142,12 +2116,6 @@ void HandleMessage(Client* client, const Message& request) {
                             if (list_up && slot < ui.items.size()) {
                                 pick = true;
                                 pick_index = ui.page_start + slot;
-                            } else if (!inline_digits && list_up) {
-                                event.modifiers = 4;
-                                event.keycode =
-                                    static_cast<uint32_t>('0' + digit);
-                                event.text.assign(
-                                    1, static_cast<char>('0' + digit));
                             } else {
                                 handled_locally = true;
                             }

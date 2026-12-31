@@ -2429,40 +2429,30 @@ void TestCoreEngineEndToEnd() {
                         v45_sess, KeyEvent{VK_OEM_7, 1, PIME_KEY_DOWN, "\""},
                         "hello", "");
                     CHECK(r_ascii_q1.handled && FindCommit(r_ascii_q1) == "“");
-                    // Idle Alt+OEM and Alt+Shift+0..9/OEM output English half-width symbols
-                    // without disturbing Chinese quote alternation!
+                    // Idle Alt+OEM and Alt+Shift+0..9/OEM pass through untouched
+                    // so host shortcuts (Excel Alt+=, Terminal Alt+Shift++/-,
+                    // IDE Alt+/) are never hijacked, without disturbing Chinese
+                    // quote alternation!
                     KeyResult r_alt_comma = engine.Key(
                         v45_sess, KeyEvent{VK_OEM_COMMA, 4, PIME_KEY_DOWN, ""},
                         "你好", "");
-                    CHECK(r_alt_comma.handled && FindCommit(r_alt_comma) == ",");
-                    KeyResult r_alt_period = engine.Key(
-                        v45_sess, KeyEvent{VK_OEM_PERIOD, 4, PIME_KEY_DOWN, ""},
+                    CHECK(!r_alt_comma.handled && FindCommit(r_alt_comma).empty());
+                    KeyResult r_alt_eq = engine.Key(
+                        v45_sess, KeyEvent{VK_OEM_PLUS, 4, PIME_KEY_DOWN, ""},
                         "你好", "");
-                    CHECK(r_alt_period.handled && FindCommit(r_alt_period) == ".");
-                    KeyResult r_alt_squote = engine.Key(
-                        v45_sess, KeyEvent{VK_OEM_7, 4, PIME_KEY_DOWN, ""},
+                    CHECK(!r_alt_eq.handled && FindCommit(r_alt_eq).empty());
+                    KeyResult r_alt_slash = engine.Key(
+                        v45_sess, KeyEvent{VK_OEM_2, 4, PIME_KEY_DOWN, ""},
                         "你好", "");
-                    CHECK(r_alt_squote.handled && FindCommit(r_alt_squote) == "'");
+                    CHECK(!r_alt_slash.handled && FindCommit(r_alt_slash).empty());
                     KeyResult r_altsh_bang = engine.Key(
                         v45_sess, KeyEvent{'1', 5, PIME_KEY_DOWN, ""},
                         "你好", "");
-                    CHECK(r_altsh_bang.handled && FindCommit(r_altsh_bang) == "!");
-                    KeyResult r_altsh_qmark = engine.Key(
-                        v45_sess, KeyEvent{VK_OEM_2, 5, PIME_KEY_DOWN, ""},
+                    CHECK(!r_altsh_bang.handled && FindCommit(r_altsh_bang).empty());
+                    KeyResult r_altsh_plus = engine.Key(
+                        v45_sess, KeyEvent{VK_OEM_PLUS, 5, PIME_KEY_DOWN, ""},
                         "你好", "");
-                    CHECK(r_altsh_qmark.handled && FindCommit(r_altsh_qmark) == "?");
-                    KeyResult r_altsh_lt = engine.Key(
-                        v45_sess, KeyEvent{VK_OEM_COMMA, 5, PIME_KEY_DOWN, ""},
-                        "你好", "");
-                    CHECK(r_altsh_lt.handled && FindCommit(r_altsh_lt) == "<");
-                    KeyResult r_altsh_gt = engine.Key(
-                        v45_sess, KeyEvent{VK_OEM_PERIOD, 5, PIME_KEY_DOWN, ""},
-                        "你好", "");
-                    CHECK(r_altsh_gt.handled && FindCommit(r_altsh_gt) == ">");
-                    KeyResult r_altsh_dquote = engine.Key(
-                        v45_sess, KeyEvent{VK_OEM_7, 5, PIME_KEY_DOWN, ""},
-                        "你好", "");
-                    CHECK(r_altsh_dquote.handled && FindCommit(r_altsh_dquote) == "\"");
+                    CHECK(!r_altsh_plus.handled && FindCommit(r_altsh_plus).empty());
                     // Next plain Shift+quote still closes the earlier Chinese "“" with "”"!
                     KeyResult r_ascii_q2 = engine.Key(
                         v45_sess, KeyEvent{VK_OEM_7, 1, PIME_KEY_DOWN, "\""},

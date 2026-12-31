@@ -857,11 +857,7 @@ public:
             }
         }
         if (matched < 0) return S_OK;
-        if (static_cast<uint32_t>(matched) < kAltComposingOnlyCount) {
-            if (!alt_digits_preserved_ || !composition_) return S_OK;
-        } else {
-            if (!alt_symbols_preserved_) return S_OK;
-        }
+        if (!alt_digits_preserved_ || !composition_) return S_OK;
         const AltPreservedSpec spec = kAltPreservedSpecs[matched];
         if ((spec.mods & TF_MOD_SHIFT) != 0 && shift_down_) {
             shift_used_ = true;
@@ -1448,17 +1444,17 @@ private:
     }
 
     // Dynamically registers/unregisters Alt keys with TSF ITfKeystrokeMgr as an
-    // in-process UIPI fallback when the host runs elevated above pime_engine.exe:
-    // - [0, kAltComposingOnlyCount): Alt+Space/Enter/0..9/Numpad (composing only)
-    // - [kAltComposingOnlyCount, kAltPreservedCount): Alt+OEM & Alt+Shift+0..9/OEM
-    //   English half-width symbols (active in Chinese mode both idle & composing).
+    // in-process UIPI fallback when the host runs elevated above pime_engine.exe.
+    // All inline Alt / Alt+Shift keys are preserved ONLY while actively
+    // composing so idle Chinese mode never hijacks host shortcuts (Excel Alt+=,
+    // Terminal Alt+Shift++/-, IDE Alt+/).
     void SyncAltDigitPreservedKeys(bool want) {
         if (want == alt_digits_preserved_) return;
         if (!keys_ || client_id_ == TF_CLIENTID_NULL) {
             alt_digits_preserved_ = false;
             return;
         }
-        for (uint32_t i = 0; i < kAltComposingOnlyCount; ++i) {
+        for (uint32_t i = 0; i < kAltPreservedCount; ++i) {
             const GUID guid = AltDigitPreservedGuid(i);
             TF_PRESERVEDKEY pk{};
             pk.uVKey = kAltPreservedSpecs[i].vk;
@@ -1472,30 +1468,12 @@ private:
         alt_digits_preserved_ = want;
     }
 
-    void SyncAltSymbolPreservedKeys(bool want) {
-        if (want == alt_symbols_preserved_) return;
-        if (!keys_ || client_id_ == TF_CLIENTID_NULL) {
-            alt_symbols_preserved_ = false;
-            return;
-        }
-        for (uint32_t i = kAltComposingOnlyCount; i < kAltPreservedCount; ++i) {
-            const GUID guid = AltDigitPreservedGuid(i);
-            TF_PRESERVEDKEY pk{};
-            pk.uVKey = kAltPreservedSpecs[i].vk;
-            pk.uModifiers = kAltPreservedSpecs[i].mods;
-            if (want) {
-                keys_->PreserveKey(client_id_, guid, &pk, nullptr, 0);
-            } else {
-                keys_->UnpreserveKey(guid, &pk);
-            }
-        }
-        alt_symbols_preserved_ = want;
+    void SyncAltSymbolPreservedKeys(bool /*want*/) {
+        alt_symbols_preserved_ = false;
     }
 
     void RefreshAltSymbolPreservedKeys() {
-        SyncAltSymbolPreservedKeys(thread_focused_ && chinese_ &&
-                                   context_ != nullptr && session_ != 0 &&
-                                   field_type_ != PIME_FIELD_PASSWORD);
+        SyncAltSymbolPreservedKeys(false);
     }
 
     void CancelComposition() {
