@@ -445,6 +445,7 @@ struct ime_v4_ctx {
     float *last_logits;
     float *tmp_logits;
     float *cur_beam_lg; /* Active parent beam unpacked FP32 logits (56 KB, L1/L2 hot) */
+    int cur_beam_lg_node;
     int has_logits;
 
     /* 100% Dynamic preedit, caller history, rolling window buffers & O(1) Backspace checkpoints */
@@ -2191,6 +2192,14 @@ static void v4_unpack_fp16_row(float *dst, const uint16_t *src, uint32_t n) {
     for (; i < n; i++) dst[i] = v4_f16_to_f32_scalar(src[i]);
 }
 
+static inline float v4_f16_to_f32_one(uint16_t h) {
+#if defined(__AVX2__) && (defined(_MSC_VER) || defined(__F16C__))
+    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int)h)));
+#else
+    return v4_f16_to_f32_scalar(h);
+#endif
+}
+
 /* Per-32-group + whole-vector INT8 dynamic activation quantization for AVX2 / AVX-512 VNNI GEMV.
  * Raise multi-thread dispatch threshold to 1.2M MACs so L2-resident MoE layer projections (~590K MACs)
  * execute single-threaded with ZERO spin/wake barrier overhead, while 8.4MB LM-head (8.39M MACs) runs parallel! */
@@ -2639,11 +2648,93 @@ static V4_VNNI_ATTR void matvec_w8_q8_range_vnni(float *y, const w8_mat_t *M, co
 }
 
 static V4_VNNI_ATTR void matvec_q4_q8_range_vnni(float *y, const q4_mat_t *M, const v4_q8_vec_t *qx, uint32_t r0, uint32_t r1) {
-    /* 100% bit-exact 256-bit AVX-512VL+VNNI Q4_G32 kernel: 8-row unrolled (uses YMM0..31 cleanly, 1-cycle vpdpbusd!) */
     uint32_t cols = M->cols;
     uint32_t ng = cols >> 5;
     uint32_t half_cols = cols >> 1;
     uint32_t r = r0;
+    if ((ng & 1u) == 0) {
+        /* Full 512-bit AVX-512BW+VNNI 2-group Q4_G32 kernel: 64 weights x 8 rows = 512 MACs/iter! */
+        const __m512i mask0f_512 = _mm512_set1_epi8(0x0F);
+        const __m512i perm_eo = _mm512_setr_epi64(0, 1, 4, 5, 2, 3, 6, 7);
+        const __m512i perm_sc = _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1);
+        for (; r + 8 <= r1; r += 8) {
+            const uint8_t *p0 = M->packed + (size_t)r * half_cols;
+            const uint8_t *p1 = p0 + half_cols, *p2 = p1 + half_cols, *p3 = p2 + half_cols;
+            const uint8_t *p4 = p3 + half_cols, *p5 = p4 + half_cols, *p6 = p5 + half_cols, *p7 = p6 + half_cols;
+            const float *s0 = M->scales + (size_t)r * ng;
+            const float *s1 = s0 + ng, *s2 = s1 + ng, *s3 = s2 + ng;
+            const float *s4 = s3 + ng, *s5 = s4 + ng, *s6 = s5 + ng, *s7 = s6 + ng;
+            __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps(), a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
+            __m512 a4 = _mm512_setzero_ps(), a5 = _mm512_setzero_ps(), a6 = _mm512_setzero_ps(), a7 = _mm512_setzero_ps();
+            for (uint32_t g = 0; g < ng; g += 2) {
+                float sxg0 = qx->sx[g], sxg1 = qx->sx[g + 1];
+                if (sxg0 == 0.0f && sxg1 == 0.0f) continue;
+                __m256i qeo0 = _mm256_loadu_si256((const __m256i *)(qx->q_eo + (size_t)g * 32));
+                __m256i qeo1 = _mm256_loadu_si256((const __m256i *)(qx->q_eo + (size_t)(g + 1) * 32));
+                __m512i qxeo = _mm512_permutexvar_epi64(perm_eo, _mm512_inserti64x4(_mm512_castsi256_si512(qeo0), qeo1, 1));
+                __m256i vb256 = _mm256_set_m128i(_mm_set1_epi32(-qx->sum_q[g + 1]), _mm_set1_epi32(-qx->sum_q[g]));
+                __m512i vbias = _mm512_inserti64x4(_mm512_castsi256_si512(vb256), vb256, 1);
+                __m128 vsx = _mm_setr_ps(sxg0, sxg1, 0.0f, 0.0f);
+                size_t poff = (size_t)g * 16;
+
+                __m256i b0 = _mm256_loadu_si256((const __m256i *)(p0 + poff));
+                __m256i b1 = _mm256_loadu_si256((const __m256i *)(p1 + poff));
+                __m256i b2 = _mm256_loadu_si256((const __m256i *)(p2 + poff));
+                __m256i b3 = _mm256_loadu_si256((const __m256i *)(p3 + poff));
+                __m256i b4 = _mm256_loadu_si256((const __m256i *)(p4 + poff));
+                __m256i b5 = _mm256_loadu_si256((const __m256i *)(p5 + poff));
+                __m256i b6 = _mm256_loadu_si256((const __m256i *)(p6 + poff));
+                __m256i b7 = _mm256_loadu_si256((const __m256i *)(p7 + poff));
+
+                __m512i u0 = _mm512_and_si512(_mm512_inserti64x4(_mm512_castsi256_si512(b0), _mm256_srli_epi16(b0, 4), 1), mask0f_512);
+                __m512i u1 = _mm512_and_si512(_mm512_inserti64x4(_mm512_castsi256_si512(b1), _mm256_srli_epi16(b1, 4), 1), mask0f_512);
+                __m512i u2 = _mm512_and_si512(_mm512_inserti64x4(_mm512_castsi256_si512(b2), _mm256_srli_epi16(b2, 4), 1), mask0f_512);
+                __m512i u3 = _mm512_and_si512(_mm512_inserti64x4(_mm512_castsi256_si512(b3), _mm256_srli_epi16(b3, 4), 1), mask0f_512);
+                __m512i u4 = _mm512_and_si512(_mm512_inserti64x4(_mm512_castsi256_si512(b4), _mm256_srli_epi16(b4, 4), 1), mask0f_512);
+                __m512i u5 = _mm512_and_si512(_mm512_inserti64x4(_mm512_castsi256_si512(b5), _mm256_srli_epi16(b5, 4), 1), mask0f_512);
+                __m512i u6 = _mm512_and_si512(_mm512_inserti64x4(_mm512_castsi256_si512(b6), _mm256_srli_epi16(b6, 4), 1), mask0f_512);
+                __m512i u7 = _mm512_and_si512(_mm512_inserti64x4(_mm512_castsi256_si512(b7), _mm256_srli_epi16(b7, 4), 1), mask0f_512);
+
+                a0 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_dpbusd_epi32(vbias, u0, qxeo)), _mm512_permutexvar_ps(perm_sc, _mm512_castps128_ps512(_mm_mul_ps(_mm_castpd_ps(_mm_load_sd((const double *)(s0 + g))), vsx))), a0);
+                a1 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_dpbusd_epi32(vbias, u1, qxeo)), _mm512_permutexvar_ps(perm_sc, _mm512_castps128_ps512(_mm_mul_ps(_mm_castpd_ps(_mm_load_sd((const double *)(s1 + g))), vsx))), a1);
+                a2 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_dpbusd_epi32(vbias, u2, qxeo)), _mm512_permutexvar_ps(perm_sc, _mm512_castps128_ps512(_mm_mul_ps(_mm_castpd_ps(_mm_load_sd((const double *)(s2 + g))), vsx))), a2);
+                a3 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_dpbusd_epi32(vbias, u3, qxeo)), _mm512_permutexvar_ps(perm_sc, _mm512_castps128_ps512(_mm_mul_ps(_mm_castpd_ps(_mm_load_sd((const double *)(s3 + g))), vsx))), a3);
+                a4 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_dpbusd_epi32(vbias, u4, qxeo)), _mm512_permutexvar_ps(perm_sc, _mm512_castps128_ps512(_mm_mul_ps(_mm_castpd_ps(_mm_load_sd((const double *)(s4 + g))), vsx))), a4);
+                a5 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_dpbusd_epi32(vbias, u5, qxeo)), _mm512_permutexvar_ps(perm_sc, _mm512_castps128_ps512(_mm_mul_ps(_mm_castpd_ps(_mm_load_sd((const double *)(s5 + g))), vsx))), a5);
+                a6 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_dpbusd_epi32(vbias, u6, qxeo)), _mm512_permutexvar_ps(perm_sc, _mm512_castps128_ps512(_mm_mul_ps(_mm_castpd_ps(_mm_load_sd((const double *)(s6 + g))), vsx))), a6);
+                a7 = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_dpbusd_epi32(vbias, u7, qxeo)), _mm512_permutexvar_ps(perm_sc, _mm512_castps128_ps512(_mm_mul_ps(_mm_castpd_ps(_mm_load_sd((const double *)(s7 + g))), vsx))), a7);
+            }
+            y[r]     = hsum256_ps(_mm256_add_ps(_mm512_castps512_ps256(a0), _mm256_castsi256_ps(_mm512_extracti64x4_epi64(_mm512_castps_si512(a0), 1))));
+            y[r + 1] = hsum256_ps(_mm256_add_ps(_mm512_castps512_ps256(a1), _mm256_castsi256_ps(_mm512_extracti64x4_epi64(_mm512_castps_si512(a1), 1))));
+            y[r + 2] = hsum256_ps(_mm256_add_ps(_mm512_castps512_ps256(a2), _mm256_castsi256_ps(_mm512_extracti64x4_epi64(_mm512_castps_si512(a2), 1))));
+            y[r + 3] = hsum256_ps(_mm256_add_ps(_mm512_castps512_ps256(a3), _mm256_castsi256_ps(_mm512_extracti64x4_epi64(_mm512_castps_si512(a3), 1))));
+            y[r + 4] = hsum256_ps(_mm256_add_ps(_mm512_castps512_ps256(a4), _mm256_castsi256_ps(_mm512_extracti64x4_epi64(_mm512_castps_si512(a4), 1))));
+            y[r + 5] = hsum256_ps(_mm256_add_ps(_mm512_castps512_ps256(a5), _mm256_castsi256_ps(_mm512_extracti64x4_epi64(_mm512_castps_si512(a5), 1))));
+            y[r + 6] = hsum256_ps(_mm256_add_ps(_mm512_castps512_ps256(a6), _mm256_castsi256_ps(_mm512_extracti64x4_epi64(_mm512_castps_si512(a6), 1))));
+            y[r + 7] = hsum256_ps(_mm256_add_ps(_mm512_castps512_ps256(a7), _mm256_castsi256_ps(_mm512_extracti64x4_epi64(_mm512_castps_si512(a7), 1))));
+        }
+        for (; r < r1; r++) {
+            const uint8_t *prow = M->packed + (size_t)r * half_cols;
+            const float *srow = M->scales + (size_t)r * ng;
+            __m512 acc = _mm512_setzero_ps();
+            for (uint32_t g = 0; g < ng; g += 2) {
+                float sxg0 = qx->sx[g], sxg1 = qx->sx[g + 1];
+                if (sxg0 == 0.0f && sxg1 == 0.0f) continue;
+                __m256i qeo0 = _mm256_loadu_si256((const __m256i *)(qx->q_eo + (size_t)g * 32));
+                __m256i qeo1 = _mm256_loadu_si256((const __m256i *)(qx->q_eo + (size_t)(g + 1) * 32));
+                __m512i qxeo = _mm512_permutexvar_epi64(perm_eo, _mm512_inserti64x4(_mm512_castsi256_si512(qeo0), qeo1, 1));
+                __m256i vb256 = _mm256_set_m128i(_mm_set1_epi32(-qx->sum_q[g + 1]), _mm_set1_epi32(-qx->sum_q[g]));
+                __m512i vbias = _mm512_inserti64x4(_mm512_castsi256_si512(vb256), vb256, 1);
+                __m128 vsx = _mm_setr_ps(sxg0, sxg1, 0.0f, 0.0f);
+                __m256i b = _mm256_loadu_si256((const __m256i *)(prow + (size_t)g * 16));
+                __m512i u = _mm512_and_si512(_mm512_inserti64x4(_mm512_castsi256_si512(b), _mm256_srli_epi16(b, 4), 1), mask0f_512);
+                acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_dpbusd_epi32(vbias, u, qxeo)), _mm512_permutexvar_ps(perm_sc, _mm512_castps128_ps512(_mm_mul_ps(_mm_castpd_ps(_mm_load_sd((const double *)(srow + g))), vsx))), acc);
+            }
+            y[r] = hsum256_ps(_mm256_add_ps(_mm512_castps512_ps256(acc), _mm256_castsi256_ps(_mm512_extracti64x4_epi64(_mm512_castps_si512(acc), 1))));
+        }
+        return;
+    }
+    /* 100% bit-exact 256-bit AVX-512VL+VNNI Q4_G32 fallback for odd group counts */
     const __m256i mask0f = _mm256_set1_epi8(0x0F);
     for (; r + 8 <= r1; r += 8) {
         const uint8_t *p0 = M->packed + (size_t)r * half_cols;
@@ -3479,6 +3570,7 @@ IME_V4_API ime_v4_ctx_t *ime_v4_ctx_create(const ime_v4_model_t *m, int n_thread
     c->last_logits = (float *)malloc(h->vocab_size * sizeof(float));
     c->tmp_logits = (float *)malloc(h->vocab_size * sizeof(float));
     c->cur_beam_lg = (float *)malloc(h->vocab_size * sizeof(float));
+    c->cur_beam_lg_node = -2;
     c->caller_cap = (int)h->max_seq_len;
     c->caller_history = (uint16_t *)calloc(h->max_seq_len, sizeof(uint16_t));
     v4_str_set(&c->last_preedit, &c->last_preedit_cap, "");
@@ -3657,9 +3749,144 @@ static void forward_step_core(ime_v4_ctx_t *c, uint16_t tok_id, int pos, int tre
             }
         }
 
-        /* GQA Attention over [0..pos] */
+        /* GQA Attention over [0..pos] (KV-head-grouped 2x query sharing + SIMD fast_exp!) */
         int n_base = (tree_node < 0) ? (pos + 1) : base_len;
         int n_tot = n_base + ((tree_node < 0) ? 0 : chain_len);
+#if defined(__AVX2__)
+        if (nrep == 2 && hd == 64 && n_tot <= (int)h->max_seq_len) {
+            float *sc0 = c->att_scores;
+            float *sc1 = c->att_scores + h->max_seq_len;
+            for (uint32_t kvh = 0; kvh < nkv; kvh++) {
+                const float *qh0 = c->q + (kvh * 2u) * 64u;
+                const float *qh1 = qh0 + 64u;
+                __m256 q0_0 = _mm256_loadu_ps(qh0),      q0_1 = _mm256_loadu_ps(qh0 + 8);
+                __m256 q0_2 = _mm256_loadu_ps(qh0 + 16), q0_3 = _mm256_loadu_ps(qh0 + 24);
+                __m256 q0_4 = _mm256_loadu_ps(qh0 + 32), q0_5 = _mm256_loadu_ps(qh0 + 40);
+                __m256 q0_6 = _mm256_loadu_ps(qh0 + 48), q0_7 = _mm256_loadu_ps(qh0 + 56);
+                float max0 = -1e30f, max1 = -1e30f;
+                const float *kb = k_layer + kvh * 64u;
+                for (int t = 0; t < n_base; t++) {
+                    const float *kt = kb + (size_t)t * kv_dim;
+                    __m256 k0 = _mm256_loadu_ps(kt),      k1 = _mm256_loadu_ps(kt + 8);
+                    __m256 k2 = _mm256_loadu_ps(kt + 16), k3 = _mm256_loadu_ps(kt + 24);
+                    __m256 k4 = _mm256_loadu_ps(kt + 32), k5 = _mm256_loadu_ps(kt + 40);
+                    __m256 k6 = _mm256_loadu_ps(kt + 48), k7 = _mm256_loadu_ps(kt + 56);
+                    __m256 d0 = _mm256_add_ps(
+                        _mm256_add_ps(_mm256_fmadd_ps(q0_0, k0, _mm256_mul_ps(q0_1, k1)),
+                                      _mm256_fmadd_ps(q0_2, k2, _mm256_mul_ps(q0_3, k3))),
+                        _mm256_add_ps(_mm256_fmadd_ps(q0_4, k4, _mm256_mul_ps(q0_5, k5)),
+                                      _mm256_fmadd_ps(q0_6, k6, _mm256_mul_ps(q0_7, k7))));
+                    __m256 d1 = _mm256_add_ps(
+                        _mm256_add_ps(_mm256_fmadd_ps(_mm256_loadu_ps(qh1),      k0, _mm256_mul_ps(_mm256_loadu_ps(qh1 + 8),  k1)),
+                                      _mm256_fmadd_ps(_mm256_loadu_ps(qh1 + 16), k2, _mm256_mul_ps(_mm256_loadu_ps(qh1 + 24), k3))),
+                        _mm256_add_ps(_mm256_fmadd_ps(_mm256_loadu_ps(qh1 + 32), k4, _mm256_mul_ps(_mm256_loadu_ps(qh1 + 40), k5)),
+                                      _mm256_fmadd_ps(_mm256_loadu_ps(qh1 + 48), k6, _mm256_mul_ps(_mm256_loadu_ps(qh1 + 56), k7))));
+                    float s0 = hsum256_ps(d0) * inv_sqrt_hd;
+                    float s1 = hsum256_ps(d1) * inv_sqrt_hd;
+                    sc0[t] = s0; if (s0 > max0) max0 = s0;
+                    sc1[t] = s1; if (s1 > max1) max1 = s1;
+                }
+                if (tree_node >= 0) {
+                    for (int ci = 0; ci < chain_len; ci++) {
+                        int nid = chain_nodes[ci];
+                        const float *kt = c->tree_k_chunks[nid / V4_TREE_CHUNK] +
+                                          ((size_t)(nid % V4_TREE_CHUNK) * h->n_layers + l) * kv_dim + kvh * 64u;
+                        __m256 k0 = _mm256_loadu_ps(kt),      k1 = _mm256_loadu_ps(kt + 8);
+                        __m256 k2 = _mm256_loadu_ps(kt + 16), k3 = _mm256_loadu_ps(kt + 24);
+                        __m256 k4 = _mm256_loadu_ps(kt + 32), k5 = _mm256_loadu_ps(kt + 40);
+                        __m256 k6 = _mm256_loadu_ps(kt + 48), k7 = _mm256_loadu_ps(kt + 56);
+                        __m256 d0 = _mm256_add_ps(
+                            _mm256_add_ps(_mm256_fmadd_ps(q0_0, k0, _mm256_mul_ps(q0_1, k1)),
+                                          _mm256_fmadd_ps(q0_2, k2, _mm256_mul_ps(q0_3, k3))),
+                            _mm256_add_ps(_mm256_fmadd_ps(q0_4, k4, _mm256_mul_ps(q0_5, k5)),
+                                          _mm256_fmadd_ps(q0_6, k6, _mm256_mul_ps(q0_7, k7))));
+                        __m256 d1 = _mm256_add_ps(
+                            _mm256_add_ps(_mm256_fmadd_ps(_mm256_loadu_ps(qh1),      k0, _mm256_mul_ps(_mm256_loadu_ps(qh1 + 8),  k1)),
+                                          _mm256_fmadd_ps(_mm256_loadu_ps(qh1 + 16), k2, _mm256_mul_ps(_mm256_loadu_ps(qh1 + 24), k3))),
+                            _mm256_add_ps(_mm256_fmadd_ps(_mm256_loadu_ps(qh1 + 32), k4, _mm256_mul_ps(_mm256_loadu_ps(qh1 + 40), k5)),
+                                          _mm256_fmadd_ps(_mm256_loadu_ps(qh1 + 48), k6, _mm256_mul_ps(_mm256_loadu_ps(qh1 + 56), k7))));
+                        float s0 = hsum256_ps(d0) * inv_sqrt_hd;
+                        float s1 = hsum256_ps(d1) * inv_sqrt_hd;
+                        sc0[n_base + ci] = s0; if (s0 > max0) max0 = s0;
+                        sc1[n_base + ci] = s1; if (s1 > max1) max1 = s1;
+                    }
+                }
+                __m256 vm0 = _mm256_set1_ps(max0), vm1 = _mm256_set1_ps(max1);
+                __m256 vse0 = _mm256_setzero_ps(), vse1 = _mm256_setzero_ps();
+                int t = 0;
+                for (; t + 8 <= n_tot; t += 8) {
+                    __m256 e0 = v4_fast_exp256_ps(_mm256_sub_ps(_mm256_loadu_ps(sc0 + t), vm0));
+                    __m256 e1 = v4_fast_exp256_ps(_mm256_sub_ps(_mm256_loadu_ps(sc1 + t), vm1));
+                    _mm256_storeu_ps(sc0 + t, e0);
+                    _mm256_storeu_ps(sc1 + t, e1);
+                    vse0 = _mm256_add_ps(vse0, e0);
+                    vse1 = _mm256_add_ps(vse1, e1);
+                }
+                float sum0 = hsum256_ps(vse0), sum1 = hsum256_ps(vse1);
+                for (; t < n_tot; t++) {
+                    float e0 = expf(sc0[t] - max0); sc0[t] = e0; sum0 += e0;
+                    float e1 = expf(sc1[t] - max1); sc1[t] = e1; sum1 += e1;
+                }
+                float inv0 = 1.0f / (sum0 + 1e-12f), inv1 = 1.0f / (sum1 + 1e-12f);
+                __m256 o0_0 = _mm256_setzero_ps(), o0_1 = _mm256_setzero_ps(), o0_2 = _mm256_setzero_ps(), o0_3 = _mm256_setzero_ps();
+                __m256 o0_4 = _mm256_setzero_ps(), o0_5 = _mm256_setzero_ps(), o0_6 = _mm256_setzero_ps(), o0_7 = _mm256_setzero_ps();
+                float *oh0 = c->att_out + (kvh * 2u) * 64u;
+                float *oh1 = oh0 + 64u;
+                memset(oh1, 0, 64u * sizeof(float));
+                const float *vb = v_layer + kvh * 64u;
+                for (t = 0; t < n_base; t++) {
+                    __m256 vw0 = _mm256_set1_ps(sc0[t] * inv0);
+                    __m256 vw1 = _mm256_set1_ps(sc1[t] * inv1);
+                    const float *vt = vb + (size_t)t * kv_dim;
+                    __m256 v0 = _mm256_loadu_ps(vt),      v1 = _mm256_loadu_ps(vt + 8);
+                    __m256 v2 = _mm256_loadu_ps(vt + 16), v3 = _mm256_loadu_ps(vt + 24);
+                    __m256 v4 = _mm256_loadu_ps(vt + 32), v5 = _mm256_loadu_ps(vt + 40);
+                    __m256 v6 = _mm256_loadu_ps(vt + 48), v7 = _mm256_loadu_ps(vt + 56);
+                    o0_0 = _mm256_fmadd_ps(vw0, v0, o0_0); o0_1 = _mm256_fmadd_ps(vw0, v1, o0_1);
+                    o0_2 = _mm256_fmadd_ps(vw0, v2, o0_2); o0_3 = _mm256_fmadd_ps(vw0, v3, o0_3);
+                    o0_4 = _mm256_fmadd_ps(vw0, v4, o0_4); o0_5 = _mm256_fmadd_ps(vw0, v5, o0_5);
+                    o0_6 = _mm256_fmadd_ps(vw0, v6, o0_6); o0_7 = _mm256_fmadd_ps(vw0, v7, o0_7);
+                    _mm256_storeu_ps(oh1,      _mm256_fmadd_ps(vw1, v0, _mm256_loadu_ps(oh1)));
+                    _mm256_storeu_ps(oh1 + 8,  _mm256_fmadd_ps(vw1, v1, _mm256_loadu_ps(oh1 + 8)));
+                    _mm256_storeu_ps(oh1 + 16, _mm256_fmadd_ps(vw1, v2, _mm256_loadu_ps(oh1 + 16)));
+                    _mm256_storeu_ps(oh1 + 24, _mm256_fmadd_ps(vw1, v3, _mm256_loadu_ps(oh1 + 24)));
+                    _mm256_storeu_ps(oh1 + 32, _mm256_fmadd_ps(vw1, v4, _mm256_loadu_ps(oh1 + 32)));
+                    _mm256_storeu_ps(oh1 + 40, _mm256_fmadd_ps(vw1, v5, _mm256_loadu_ps(oh1 + 40)));
+                    _mm256_storeu_ps(oh1 + 48, _mm256_fmadd_ps(vw1, v6, _mm256_loadu_ps(oh1 + 48)));
+                    _mm256_storeu_ps(oh1 + 56, _mm256_fmadd_ps(vw1, v7, _mm256_loadu_ps(oh1 + 56)));
+                }
+                if (tree_node >= 0) {
+                    for (int ci = 0; ci < chain_len; ci++) {
+                        __m256 vw0 = _mm256_set1_ps(sc0[n_base + ci] * inv0);
+                        __m256 vw1 = _mm256_set1_ps(sc1[n_base + ci] * inv1);
+                        int nid = chain_nodes[ci];
+                        const float *vt = c->tree_v_chunks[nid / V4_TREE_CHUNK] +
+                                          ((size_t)(nid % V4_TREE_CHUNK) * h->n_layers + l) * kv_dim + kvh * 64u;
+                        __m256 v0 = _mm256_loadu_ps(vt),      v1 = _mm256_loadu_ps(vt + 8);
+                        __m256 v2 = _mm256_loadu_ps(vt + 16), v3 = _mm256_loadu_ps(vt + 24);
+                        __m256 v4 = _mm256_loadu_ps(vt + 32), v5 = _mm256_loadu_ps(vt + 40);
+                        __m256 v6 = _mm256_loadu_ps(vt + 48), v7 = _mm256_loadu_ps(vt + 56);
+                        o0_0 = _mm256_fmadd_ps(vw0, v0, o0_0); o0_1 = _mm256_fmadd_ps(vw0, v1, o0_1);
+                        o0_2 = _mm256_fmadd_ps(vw0, v2, o0_2); o0_3 = _mm256_fmadd_ps(vw0, v3, o0_3);
+                        o0_4 = _mm256_fmadd_ps(vw0, v4, o0_4); o0_5 = _mm256_fmadd_ps(vw0, v5, o0_5);
+                        o0_6 = _mm256_fmadd_ps(vw0, v6, o0_6); o0_7 = _mm256_fmadd_ps(vw0, v7, o0_7);
+                        _mm256_storeu_ps(oh1,      _mm256_fmadd_ps(vw1, v0, _mm256_loadu_ps(oh1)));
+                        _mm256_storeu_ps(oh1 + 8,  _mm256_fmadd_ps(vw1, v1, _mm256_loadu_ps(oh1 + 8)));
+                        _mm256_storeu_ps(oh1 + 16, _mm256_fmadd_ps(vw1, v2, _mm256_loadu_ps(oh1 + 16)));
+                        _mm256_storeu_ps(oh1 + 24, _mm256_fmadd_ps(vw1, v3, _mm256_loadu_ps(oh1 + 24)));
+                        _mm256_storeu_ps(oh1 + 32, _mm256_fmadd_ps(vw1, v4, _mm256_loadu_ps(oh1 + 32)));
+                        _mm256_storeu_ps(oh1 + 40, _mm256_fmadd_ps(vw1, v5, _mm256_loadu_ps(oh1 + 40)));
+                        _mm256_storeu_ps(oh1 + 48, _mm256_fmadd_ps(vw1, v6, _mm256_loadu_ps(oh1 + 48)));
+                        _mm256_storeu_ps(oh1 + 56, _mm256_fmadd_ps(vw1, v7, _mm256_loadu_ps(oh1 + 56)));
+                    }
+                }
+                _mm256_storeu_ps(oh0,      o0_0); _mm256_storeu_ps(oh0 + 8,  o0_1);
+                _mm256_storeu_ps(oh0 + 16, o0_2); _mm256_storeu_ps(oh0 + 24, o0_3);
+                _mm256_storeu_ps(oh0 + 32, o0_4); _mm256_storeu_ps(oh0 + 40, o0_5);
+                _mm256_storeu_ps(oh0 + 48, o0_6); _mm256_storeu_ps(oh0 + 56, o0_7);
+            }
+        } else
+#endif
         for (uint32_t hi = 0; hi < nh; hi++) {
             const float *qh = c->q + hi * hd;
             uint32_t kvh = hi / nrep;
@@ -3853,10 +4080,12 @@ IME_V4_API int ime_v4_ctx_feed_tokens(ime_v4_ctx_t *c, const uint16_t *ids, int 
         c->history[c->cur_len] = ids[i];
         forward_step_core(c, ids[i], c->cur_len, -1, NULL, 0, is_last ? c->last_logits : NULL);
         c->cur_len++;
-        if (is_last) c->has_logits = 1;
+        if (is_last) { c->has_logits = 1; c->cur_beam_lg_node = -2; }
     }
     return c->cur_len;
 }
+
+static int tree_harvest_and_reroot_target(ime_v4_ctx_t *c, const uint16_t *target, int lcp, int n_target);
 
 static int sync_target_tokens(ime_v4_ctx_t *c, const uint16_t *target, int n_target) {
     int lcp = 0;
@@ -3868,6 +4097,12 @@ static int sync_target_tokens(ime_v4_ctx_t *c, const uint16_t *target, int n_tar
         c->cur_len = n_target - 1;
         c->has_logits = 0;
         return ime_v4_ctx_feed_tokens(c, target + n_target - 1, 1);
+    }
+    if (c->tree_n > 0 && lcp == c->cur_len && n_target > lcp &&
+        n_target < (int)c->m->hdr.max_seq_len - 16) {
+        int harvested = tree_harvest_and_reroot_target(c, target, lcp, n_target);
+        if (harvested == n_target && c->has_logits) return c->cur_len;
+        if (harvested > lcp) lcp = harvested;
     }
     c->cur_len = lcp;
     c->has_logits = 0;
@@ -4035,9 +4270,130 @@ static inline uint32_t tree_ht_hash(int parent, uint16_t tok) {
 
 static void tree_clear_all(ime_v4_ctx_t *c) {
     c->tree_n = 0;
+    c->cur_beam_lg_node = -2;
     memset(c->tree_lg_ok, 0, V4_TREE_LG_CAP);
     memset(c->tree_ht, 0xFF, sizeof(c->tree_ht));
     tree_trim_excess_chunks(c);
+}
+
+static int tree_lookup_node_id(const ime_v4_ctx_t *c, int parent, uint16_t tok) {
+    uint32_t slot = tree_ht_hash(parent, tok);
+    while (c->tree_ht[slot] >= 0) {
+        int i = (int)c->tree_ht[slot];
+        if (c->tree_parent[i] == parent && c->tree_tok[i] == tok) return i;
+        slot = (slot + 1u) & V4_TREE_HT_MASK;
+    }
+    return -1;
+}
+
+/* Re-root active Prefix-Tree at `new_root` (shift_depth = number of tokens promoted into base history):
+ * Preserves 100% of descendant KV & FP16 logits across 8-key rolling-window strides and punctuation freezes! */
+static void tree_reroot_at_node(ime_v4_ctx_t *c, int new_root, int shift_depth) {
+    int old_n = c->tree_n;
+    if (new_root < 0 || new_root >= old_n || shift_depth <= 0) {
+        tree_clear_all(c);
+        c->tree_base_len = c->cur_len;
+        c->tree_base_hash = ctx_history_hash(c);
+        return;
+    }
+    int16_t remap[V4_MAX_TREE_NODES];
+    for (int i = 0; i < old_n; i++) remap[i] = -1;
+    remap[new_root] = -2; /* sentinel: promoted to base root (-1) */
+
+    const v4_header_t *h = &c->m->hdr;
+    size_t kv_dim = (size_t)h->n_kv_heads * h->head_dim;
+    size_t node_kv_floats = (size_t)h->n_layers * kv_dim;
+    uint32_t V = h->vocab_size;
+
+    int new_n = 0;
+    for (int i = new_root + 1; i < old_n; i++) {
+        int p = c->tree_parent[i];
+        if (p < 0 || remap[p] == -1) continue;
+        int np = (remap[p] == -2) ? -1 : (int)remap[p];
+        int dst = new_n++; /* dst < i strictly holds since i >= new_root + 1 >= 1 */
+        remap[i] = (int16_t)dst;
+
+        c->tree_parent[dst] = np;
+        c->tree_depth[dst] = c->tree_depth[i] - shift_depth;
+        c->tree_tok[dst] = c->tree_tok[i];
+
+        const float *sk = c->tree_k_chunks[i / V4_TREE_CHUNK];
+        const float *sv = c->tree_v_chunks[i / V4_TREE_CHUNK];
+        float *dk = tree_kv_ptr(c, c->tree_k_chunks, dst, 0, kv_dim);
+        float *dv = tree_kv_ptr(c, c->tree_v_chunks, dst, 0, kv_dim);
+        if (sk && sv && dk && dv && dst != i) {
+            memcpy(dk, sk + (size_t)(i % V4_TREE_CHUNK) * node_kv_floats, node_kv_floats * sizeof(float));
+            memcpy(dv, sv + (size_t)(i % V4_TREE_CHUNK) * node_kv_floats, node_kv_floats * sizeof(float));
+        }
+
+        if (dst < V4_TREE_LG_CAP) {
+            if (i < V4_TREE_LG_CAP && c->tree_lg_ok[i] && c->tree_lg_chunks[i / V4_TREE_CHUNK]) {
+                uint16_t *dlg = tree_lg_row_ptr(c, dst);
+                const uint16_t *slg = c->tree_lg_chunks[i / V4_TREE_CHUNK] + (size_t)(i % V4_TREE_CHUNK) * V;
+                if (dlg) {
+                    if (dst != i) memcpy(dlg, slg, V * sizeof(uint16_t));
+                    c->tree_lse[dst] = c->tree_lse[i];
+                    c->tree_lg_ok[dst] = 1;
+                } else {
+                    c->tree_lg_ok[dst] = 0;
+                }
+            } else {
+                c->tree_lg_ok[dst] = 0;
+            }
+        }
+    }
+    int clr_end = old_n < V4_TREE_LG_CAP ? old_n : V4_TREE_LG_CAP;
+    if (new_n < clr_end) {
+        memset(c->tree_lg_ok + new_n, 0, (size_t)(clr_end - new_n));
+    }
+    c->tree_n = new_n;
+    c->cur_beam_lg_node = -2;
+    memset(c->tree_ht, 0xFF, sizeof(c->tree_ht));
+    for (int i = 0; i < new_n; i++) {
+        uint32_t slot = tree_ht_hash(c->tree_parent[i], c->tree_tok[i]);
+        while (c->tree_ht[slot] >= 0) slot = (slot + 1u) & V4_TREE_HT_MASK;
+        c->tree_ht[slot] = (int16_t)i;
+    }
+    if (new_n <= 2 * V4_TREE_CHUNK) tree_trim_excess_chunks(c);
+    c->tree_base_len = c->cur_len;
+    c->tree_base_hash = ctx_history_hash(c);
+}
+
+static int tree_harvest_and_reroot_target(ime_v4_ctx_t *c, const uint16_t *target, int lcp, int n_target) {
+    if (c->tree_base_len != lcp || c->tree_base_hash != ctx_history_hash(c)) return lcp;
+    const v4_header_t *h = &c->m->hdr;
+    size_t kv_dim = (size_t)h->n_kv_heads * h->head_dim;
+    int cur_node = -1;
+    int hit_end = lcp;
+    for (int pos = lcp; pos < n_target; pos++) {
+        int nxt = tree_lookup_node_id(c, cur_node, target[pos]);
+        if (nxt < 0) break;
+        const float *tk_chunk = c->tree_k_chunks[nxt / V4_TREE_CHUNK];
+        const float *tv_chunk = c->tree_v_chunks[nxt / V4_TREE_CHUNK];
+        if (!tk_chunk || !tv_chunk) break;
+        size_t base_off = (size_t)(nxt % V4_TREE_CHUNK) * h->n_layers * kv_dim;
+        for (uint32_t l = 0; l < h->n_layers; l++) {
+            memcpy(c->k_cache + ((size_t)l * h->max_seq_len + (size_t)pos) * kv_dim,
+                   tk_chunk + base_off + (size_t)l * kv_dim, kv_dim * sizeof(float));
+            memcpy(c->v_cache + ((size_t)l * h->max_seq_len + (size_t)pos) * kv_dim,
+                   tv_chunk + base_off + (size_t)l * kv_dim, kv_dim * sizeof(float));
+        }
+        c->history[pos] = target[pos];
+        cur_node = nxt;
+        hit_end = pos + 1;
+    }
+    if (hit_end == n_target && cur_node >= 0 && cur_node < V4_TREE_LG_CAP &&
+        c->tree_lg_ok[cur_node] && c->tree_lg_chunks[cur_node / V4_TREE_CHUNK]) {
+        uint32_t V = h->vocab_size;
+        v4_unpack_fp16_row(c->last_logits,
+                           c->tree_lg_chunks[cur_node / V4_TREE_CHUNK] + (size_t)(cur_node % V4_TREE_CHUNK) * V, V);
+        c->cur_len = n_target;
+        c->has_logits = 1;
+        tree_reroot_at_node(c, cur_node, n_target - lcp);
+        return n_target;
+    }
+    if (hit_end == n_target) hit_end = n_target - 1; /* leave final token to compute last_logits */
+    return hit_end;
 }
 
 static void tree_sync_base(ime_v4_ctx_t *c) {
@@ -4115,6 +4471,41 @@ static int tree_ensure_node(ime_v4_ctx_t *c, int parent, uint16_t tok, const flo
     if (out_lg) *out_lg = c->tmp_logits;
     if (out_lse) *out_lse = lse;
     return nid;
+}
+
+/* Zero-Unpack O(1) Single-Token Log-Prob Read:
+ * On Prefix-Tree cache hit (~100x/key), reads ONE 2-byte FP16 logit instead of unpacking 64 KB! */
+static int tree_ensure_node_score1(ime_v4_ctx_t *c, int parent, uint16_t tok, uint16_t next_tok, float *out_slp) {
+    uint32_t V = c->m->hdr.vocab_size;
+    uint32_t slot = tree_ht_hash(parent, tok);
+    while (c->tree_ht[slot] >= 0) {
+        int i = (int)c->tree_ht[slot];
+        if (c->tree_parent[i] == parent && c->tree_tok[i] == tok) {
+            if (i < V4_TREE_LG_CAP && c->tree_lg_ok[i]) {
+                const uint16_t *hrow = c->tree_lg_chunks[i / V4_TREE_CHUNK];
+                if (hrow) {
+                    uint16_t h16 = hrow[(size_t)(i % V4_TREE_CHUNK) * V + next_tok];
+                    if (out_slp) *out_slp = v4_f16_to_f32_one(h16) - c->tree_lse[i];
+                    return i;
+                }
+            }
+            break;
+        }
+        slot = (slot + 1u) & V4_TREE_HT_MASK;
+    }
+    const float *nlg = NULL;
+    float nlse = 0.0f;
+    int nn = tree_ensure_node(c, parent, tok, &nlg, &nlse);
+    if (nn < 0) return -1;
+    if (out_slp) {
+        if (nn < V4_TREE_LG_CAP && c->tree_lg_ok[nn] && c->tree_lg_chunks[nn / V4_TREE_CHUNK]) {
+            uint16_t h16 = c->tree_lg_chunks[nn / V4_TREE_CHUNK][(size_t)(nn % V4_TREE_CHUNK) * V + next_tok];
+            *out_slp = v4_f16_to_f32_one(h16) - nlse;
+        } else if (nlg) {
+            *out_slp = nlg[next_tok] - nlse;
+        }
+    }
+    return nn;
 }
 
 /* Fast KV-only prefix-tree prefill (skips 16K LM head completely -> 3x faster <PY> key prefill!).
@@ -6212,6 +6603,7 @@ static void pdict_dfs_syls(
     if (depth > 0 && cur_pos < clen && clean[cur_pos] == '\'') cur_pos++;
     if (cur_pos >= clen || !is_clean_alpha(clean[cur_pos])) return;
 
+    int matched_clean_sl = 0;
     for (int sl = 6; sl >= 1; sl--) {
         if (cur_pos + sl > clen) continue;
         int non_alpha = 0;
@@ -6221,6 +6613,18 @@ static void pdict_dfs_syls(
         memcpy(sub, clean + cur_pos, (size_t)sl);
         sub[sl] = '\0';
         if (!is_valid_syl(m, sub)) continue;
+        {
+            int npos_chk = cur_pos + sl;
+            int at_b = (npos_chk == clen) || !is_clean_alpha(clean[npos_chk]);
+            if (sl >= 3 && (at_b || (has_full2_at && has_full2_at[npos_chk]) ||
+                            (clen - npos_chk <= 4 && is_syl_prefix_v4(m, clean + npos_chk, clen - npos_chk)))) {
+                if (sl > matched_clean_sl) matched_clean_sl = sl;
+            } else if (sl < matched_clean_sl && !at_b && !(has_full2_at && has_full2_at[npos_chk]) &&
+                       !(clen - npos_chk <= 3 && is_syl_prefix_v4(m, clean + npos_chk, clen - npos_chk)) &&
+                       clean[npos_chk] != '\'') {
+                continue;
+            }
+        }
         if (++(*dfs_steps) > 56) return;
 
         char next_key[64];
@@ -6291,6 +6695,10 @@ static void pdict_dfs_syls(
                         int ipos_end = tpos + ilen;
                         if (ipos_end >= clen) break;
                         if (!had_ap && clean[ipos_end] != '\'' && has_full2_at && has_full2_at[tpos]) continue;
+                        if (!had_ap && clean[ipos_end] != '\'' && clen - tpos <= 4 &&
+                            is_syl_prefix_v4(m, clean + tpos, clen - tpos)) {
+                            continue;
+                        }
                         if (ipos_end == tend && (tend == clen || is_clean_literal_byte((unsigned char)clean[tend]))) continue;
                         if (next_klen + 1u + (uint32_t)ilen > 62u) continue;
                         /* Never split an unseparated exact priority English word like `bug`/`fix`/`git` into
@@ -6934,21 +7342,25 @@ static int materialize_beam_logits(
     const float *lg = c->last_logits;
     float lse = root_lse;
     for (int pi = 0; pi < st->n_pending; pi++) {
-        int nn = tree_ensure_node(c, node, st->pending[pi], &lg, &lse);
+        int nn = tree_ensure_node(c, node, st->pending[pi], NULL, &lse);
         if (nn < 0) return 0;
         node = nn;
     }
     if (node >= 0) {
-        if (st->n_pending == 0) {
-            if (node < V4_TREE_LG_CAP && c->tree_lg_ok[node] && c->tree_lg_chunks[node / V4_TREE_CHUNK]) {
-                v4_unpack_fp16_row(c->cur_beam_lg,
-                                   c->tree_lg_chunks[node / V4_TREE_CHUNK] + (size_t)(node % V4_TREE_CHUNK) * V, V);
-                lse = c->tree_lse[node];
-            } else {
-                return 0;
-            }
+        if (c->cur_beam_lg_node == node && node < V4_TREE_LG_CAP && c->tree_lg_ok[node]) {
+            lse = c->tree_lse[node];
+        } else if (node < V4_TREE_LG_CAP && c->tree_lg_ok[node] && c->tree_lg_chunks[node / V4_TREE_CHUNK]) {
+            v4_unpack_fp16_row(c->cur_beam_lg,
+                               c->tree_lg_chunks[node / V4_TREE_CHUNK] + (size_t)(node % V4_TREE_CHUNK) * V, V);
+            lse = c->tree_lse[node];
+            c->cur_beam_lg_node = node;
         } else {
-            memcpy(c->cur_beam_lg, lg, V * sizeof(float));
+            const float *tlg = NULL;
+            int parent = c->tree_parent[node];
+            uint16_t tok = c->tree_tok[node];
+            if (tree_ensure_node(c, parent, tok, &tlg, &lse) < 0 || !tlg) return 0;
+            memcpy(c->cur_beam_lg, tlg, V * sizeof(float));
+            c->cur_beam_lg_node = node;
         }
         lg = c->cur_beam_lg;
     }
@@ -7144,13 +7556,13 @@ static int v4_score_text_chain_rule(
     float total = flp;
     int pnode = -1;
     for (int i = 0; i < nt - 1; i++) {
-        const float *nlg = NULL; float nlse = 0.0f;
-        int nn = tree_ensure_node(c, pnode, toks[i], &nlg, &nlse);
+        float slp = 0.0f;
+        int nn = tree_ensure_node_score1(c, pnode, toks[i], toks[i + 1], &slp);
         if (nn < 0) {
             if (toks != toks_stk) free(toks);
             return 0;
         }
-        total += nlg[toks[i + 1]] - nlse;
+        total += slp;
         pnode = nn;
     }
     uint16_t last_t = toks[nt - 1];
@@ -7319,12 +7731,19 @@ static void v4_propose_whole_string_typos(
     /* Zero-waste fluent-sentence skip: never burn forwards on already-clean fluent sentences or mixed-EN clauses! */
     if (has_raw_clean && !raw_has_jp && raw_ntoks >= 2) {
         float avg_lp = raw_best_lm / (float)raw_ntoks;
+        float cont_lp = (nf > 0 && fin[0].n_typos == 0 && fin[0].n_toks >= 2)
+                            ? ((fin[0].lm_sum - fin[0].first_lp) / (float)(fin[0].n_toks - 1))
+                            : avg_lp;
         if (clen > 20) return;
-        if (nf > 0 && fin[0].n_typos == 0 && fin[0].is_en && avg_lp > -4.2f) return;
+        if (clen >= 13 && raw_is_full_syls && clen != 15 && avg_lp > -5.95f) return;
+        if (clen >= 16 && ((avg_lp > -5.15f || cont_lp > -4.20f) && (nf == 0 || fin[0].n_bad_trans <= 1))) return;
+        if (nf > 0 && fin[0].n_typos == 0 && fin[0].is_en && (avg_lp > -5.60f || cont_lp > -4.80f)) return;
+        if (c->caller_len >= 8 && (raw_is_full_syls || (nf > 0 && fin[0].is_en)) && avg_lp > -5.85f) return;
         if (raw_is_full_syls) {
-            if (raw_is_exact_pdict && raw_top_is_lex && (avg_lp > -3.8f || (no_ext_ctx && raw_pdict_freq >= 6000 && avg_lp > -5.5f))) return;
-            if (clen >= 12 && avg_lp > -4.35f && (nf == 0 || fin[0].n_bad_trans <= 1)) return;
-            if (clen >= 8 && avg_lp > -3.45f) return;
+            if (raw_is_exact_pdict && raw_top_is_lex && (avg_lp > -3.8f || cont_lp > -3.4f || (no_ext_ctx && raw_pdict_freq >= 6000 && avg_lp > -5.5f))) return;
+            if (clen >= 7 && clen != 15 && cont_lp > -3.85f && (nf == 0 || fin[0].n_bad_trans <= 1)) return;
+            if (clen >= 12 && avg_lp > -4.65f && (nf == 0 || fin[0].n_bad_trans <= 1)) return;
+            if (clen >= 7 && avg_lp > -3.55f) return;
         }
     }
 
@@ -7774,6 +8193,7 @@ static void v4_propose_py_compose(
         if (nf > 1) qsort(fin, (size_t)nf, sizeof(beam_item_t), cmp_beam_desc);
         int nt = fin[0].n_toks > 0 ? fin[0].n_toks : 1;
         float avg_lp = fin[0].lm_sum / (float)nt;
+        float cont_lp = (nt >= 2) ? ((fin[0].lm_sum - fin[0].first_lp) / (float)(nt - 1)) : avg_lp;
         size_t top_stem = utf8_trim_last_char_len(fin[0].text);
         float stem_margin = 99.0f;
         for (int i = 1; i < nf; i++) {
@@ -7793,7 +8213,8 @@ static void v4_propose_py_compose(
         }
         if (!is_fim && raw_is_full && fin[0].n_typos == 0 && fin[0].unsep_jp_cnt == 0 &&
             ((avg_lp > -3.75f && stem_margin > 0.55f) ||
-             (clen >= 12 && avg_lp > -4.45f && fin[0].n_bad_trans <= 1 && stem_margin > 0.35f))) {
+             (nt >= 2 && clen >= 7 && (cont_lp > -4.35f || avg_lp > -4.65f) && fin[0].n_bad_trans <= 1) ||
+             (clen >= 13 && (avg_lp > -6.10f || cont_lp > -5.10f)))) {
             return;
         }
         if (fin[0].verified_typo && fin[0].n_typos == 1 && avg_lp > -3.6f && stem_margin > 1.40f) {
@@ -8156,6 +8577,7 @@ static int ime_v4_decode_core(
     bcounts[0] = 1;
 
     typedef struct { const char *syl; float emit; uint8_t is_fuzzy; } syl_match_t;
+    const int is_cont_clause = (c->win_shifted || (beam_width <= 4 && c->caller_len >= 8));
 
     for (int pos = 0; pos < clen; pos++) {
         int nb_all = bcounts[pos];
@@ -8170,7 +8592,9 @@ static int ime_v4_decode_core(
         int n_def_clean = 0;
         int nb = 0, n_clean_sel = 0, n_typo_sel = 0;
         int pos_beam_cap = beam_width;
-        if (beam_width <= 2) {
+        if (is_cont_clause) {
+            pos_beam_cap = (!c->win_shifted && pos == 0 && beam_width >= 3) ? 3 : 2;
+        } else if (beam_width <= 2) {
             if (pos >= 2 && pos_beam_cap > 1) pos_beam_cap = 1;
         } else if (beam_width <= 3) {
             if (pos >= 2 && pos_beam_cap > 2) pos_beam_cap = 2;
@@ -8192,11 +8616,32 @@ static int ime_v4_decode_core(
             int jp_cap = (alpha_before <= 2) ? 24 : 14;
             if (pos_beam_cap < jp_cap) pos_beam_cap = jp_cap;
         }
+        float ahead_clean_best = -1e30f;
+        if (!lead_jp_compound) {
+            int q_lim = (pos + 6 < clen) ? (pos + 6) : clen;
+            for (int q = pos + 1; q <= q_lim; q++) {
+                int nq = bcounts[q];
+                const beam_item_t *qb = buckets + q * MAX_PER_POS;
+                for (int qi = 0; qi < nq; qi++) {
+                    if (qb[qi].n_typos == 0 && qb[qi].jp_run == 0 && !qb[qi].is_en) {
+                        if (qb[qi].score > ahead_clean_best) ahead_clean_best = qb[qi].score;
+                    }
+                }
+            }
+        }
         float best_clean_sc = -1e30f;
         for (int i = 0; i < nb_all; i++) {
             if (cur_b[i].n_typos == 0) {
+                if (ahead_clean_best > -1e20f) {
+                    if (cur_b[i].jp_run > 0 && !cur_b[i].is_en && cur_b[i].score < ahead_clean_best - 2.6f) continue;
+                    if (cur_b[i].is_en && !has_full2_at[pos] && cur_b[i].score < ahead_clean_best - 6.5f) continue;
+                }
                 if (cur_b[i].score > best_clean_sc) best_clean_sc = cur_b[i].score;
                 if (n_clean_sel < pos_beam_cap) {
+                    if (is_cont_clause && n_clean_sel >= 1 && pos + 5 < clen && !cur_b[i].is_en &&
+                        cur_b[i].score < best_clean_sc - 2.4f) {
+                        continue;
+                    }
                     int same_stem = 0;
                     int stem_cap = 2;
                     if (cur_b[i].n_toks >= 3 && !cur_b[i].is_en) {
@@ -8238,16 +8683,19 @@ static int ime_v4_decode_core(
         int typo_cap = (n_clean_sel > 0) ? ((clen > 16) ? 0 : 2) : beam_width;
         for (int i = 0; i < nb_all && n_typo_sel < typo_cap; i++) {
             if (cur_b[i].n_typos > 0) {
+                if (ahead_clean_best > -1e20f && !cur_b[i].is_en && cur_b[i].score < ahead_clean_best - 2.6f) continue;
                 if (n_clean_sel > 0 && cur_b[i].score < best_clean_sc - 4.5f) continue;
                 sel_idx[nb++] = i;
                 n_typo_sel++;
             }
         }
+        if (nb == 0) continue;
         int has_lex_sel = 0;
         for (int i = 0; i < nb; i++) if (cur_b[sel_idx[i]].is_lex && cur_b[sel_idx[i]].n_typos == 0) { has_lex_sel = 1; break; }
-        if (!has_lex_sel && nb < MAX_PER_POS - 2) {
+        if (!has_lex_sel && nb < MAX_PER_POS - 2 && !(is_cont_clause && nb >= 2 && pos + 5 < clen)) {
+            float lex_sel_margin = is_cont_clause ? 1.5f : 4.0f;
             for (int i = 0; i < nb_all; i++) {
-                if (cur_b[i].is_lex && cur_b[i].n_typos == 0 && cur_b[i].score >= best_clean_sc - 4.0f) {
+                if (cur_b[i].is_lex && cur_b[i].n_typos == 0 && cur_b[i].score >= best_clean_sc - lex_sel_margin) {
                     sel_idx[nb++] = i;
                     break;
                 }
@@ -8256,7 +8704,7 @@ static int ime_v4_decode_core(
         int has_en_sel = 0;
         for (int i = 0; i < nb; i++) if (cur_b[sel_idx[i]].is_en && cur_b[sel_idx[i]].n_typos == 0) { has_en_sel = 1; break; }
         if (!has_en_sel && nb < MAX_PER_POS - 1) {
-            float en_margin = (beam_width <= 3 || clen > 24) ? 5.5f : 11.5f;
+            float en_margin = (is_cont_clause || beam_width <= 3 || clen > 24) ? 5.5f : 11.5f;
             for (int i = 0; i < nb_all; i++) {
                 if (cur_b[i].is_en && cur_b[i].n_typos == 0 && cur_b[i].score >= best_clean_sc - en_margin) {
                     sel_idx[nb++] = i;
@@ -8300,8 +8748,7 @@ static int ime_v4_decode_core(
                                 if (flp < -8.0f) flp = -8.0f;
                                 int pnode = node, uok = 1;
                                 for (int ti = 0; ti < nut - 1; ti++) {
-                                    const float *nlg = NULL; float nlse = 0.0f;
-                                    int nn = tree_ensure_node(c, pnode, utoks[ti], &nlg, &nlse);
+                                    int nn = tree_ensure_node(c, pnode, utoks[ti], NULL, NULL);
                                     if (nn < 0) { uok = 0; break; }
                                     pnode = nn;
                                 }
@@ -8341,7 +8788,11 @@ static int ime_v4_decode_core(
             uint16_t ltoks[16];
             int nlt = ime_v4_tokenize(c->m, lit_str, ltoks, 16);
             int npos = pos + lit_len;
-            for (int bi = 0; bi < nb; bi++) {
+            int is_clause_punct = ((unsigned char)lit_str[0] >= 0x80 ||
+                                   lit_str[0] == ',' || lit_str[0] == ';' ||
+                                   lit_str[0] == '!' || lit_str[0] == '?');
+            int nb_lit = (is_clause_punct && npos < clen && (c->win_shifted || clen > 14)) ? 1 : nb;
+            for (int bi = 0; bi < nb_lit; bi++) {
                 beam_item_t *st = &cur_b[sel_idx[bi]];
                 int node = -1; const float *lg = NULL; float lse = 0.0f;
                 if (!materialize_beam_logits(c, st, root_lse, &node, &lg, &lse)) continue;
@@ -8354,8 +8805,7 @@ static int ime_v4_decode_core(
                         lit_bonus = 0.35f * flp;
                     }
                     for (int ti = 0; ti < nlt - 1; ti++) {
-                        const float *nlg = NULL; float nlse = 0.0f;
-                        int nn = tree_ensure_node(c, pnode, ltoks[ti], &nlg, &nlse);
+                        int nn = tree_ensure_node(c, pnode, ltoks[ti], NULL, NULL);
                         if (nn < 0) { lok = 0; break; }
                         pnode = nn;
                     }
@@ -8385,10 +8835,29 @@ static int ime_v4_decode_core(
         v4_lex_arc_t lex_arcs_local[64];
         v4_lex_arc_t *lex_arcs = (pos == 0) ? pos0_lex_arcs : lex_arcs_local;
         int n_lex_arcs = 0;
+        const int is_frontier_syl_pref = ((is_cont_clause || (clen > 6 && pos >= 2)) && clen - pos <= 5 &&
+                                          is_syl_prefix_v4(c->m, clean + pos, clen - pos));
         if (n_clean_sel > 0) {
             int arc_cap = (pos == 0) ? 96 : 64;
-            n_lex_arcs = collect_pdict_spans_at(c->m, clean, clen, has_full2_at, pos, !has_full2_at[pos], lex_arcs, arc_cap);
+            int allow_pdict_init = !has_full2_at[pos] && !is_frontier_syl_pref;
+            n_lex_arcs = collect_pdict_spans_at(c->m, clean, clen, has_full2_at, pos, allow_pdict_init, lex_arcs, arc_cap);
             if (pos == 0) n_pos0_lex_arcs = n_lex_arcs;
+        }
+
+        int pos_has_clean_syl_step = 0;
+        if (has_full2_at[pos]) {
+            for (int sl = 2; sl <= 6 && pos + sl <= clen; sl++) {
+                if (!is_clean_alpha(clean[pos + sl - 1])) break;
+                char tmp_s[8];
+                memcpy(tmp_s, clean + pos, (size_t)sl); tmp_s[sl] = '\0';
+                if (!is_valid_syl(c->m, tmp_s)) continue;
+                int np = pos + sl;
+                if (np == clen || !is_clean_alpha(clean[np]) || has_full2_at[np] ||
+                    (clen - np <= 4 && is_syl_prefix_v4(c->m, clean + np, clen - np))) {
+                    pos_has_clean_syl_step = 1;
+                    break;
+                }
+            }
         }
 
         /* Precompute (pos, sl) typo & fuzzy syllable matches ONCE across all beams at `pos`!
@@ -8399,6 +8868,8 @@ static int ime_v4_decode_core(
         memset(sl_mcount, 0, sizeof(sl_mcount));
         memset(sl_valid, 0, sizeof(sl_valid));
         if (!is_single_exact_syl && top_k > 1 && (opts & (IME_V4_OPT_TYPO_CORRECTION | IME_V4_OPT_FUZZY_ALL)) &&
+            !(is_cont_clause && !(opts & IME_V4_OPT_FUZZY_ALL) && pos_has_clean_syl_step) &&
+            !(clen > 16 && !(opts & IME_V4_OPT_FUZZY_ALL) && pos + 6 < clen && pos_has_clean_syl_step) &&
             !(beam_width <= 2 && !(opts & IME_V4_OPT_FUZZY_ALL) && has_full_at[pos]) &&
             !(beam_width <= 4 && !(opts & IME_V4_OPT_FUZZY_ALL) && pos + 6 < clen && has_full2_at[pos]) &&
             !(clen > 18 && !(opts & IME_V4_OPT_FUZZY_ALL) && pos + 8 < clen && has_full2_at[pos])) {
@@ -8508,6 +8979,14 @@ static int ime_v4_decode_core(
                 for (int li = 0; li < n_lex_arcs && li < 96; li++) {
                     const v4_lex_arc_t *la = &lex_arcs[li];
                     if (bi >= 2 && !st->is_lex && !la->is_ext && la->freq < 2000) continue;
+                    /* Do not tear a `-ng` coda leaving a stranded `'g'` before punctuation or non-syllable consonant
+                     * (e.g. `shuzishangping,` must decode as `数字上屏，` rather than `数字商品` + stranded `'g'`). */
+                    if (!la->is_init && la->n_init_syls == 0 && la->end_pos < clen &&
+                        clean[la->end_pos] == 'g' && la->end_pos > pos && clean[la->end_pos - 1] == 'n' &&
+                        !has_full_at[la->end_pos] &&
+                        !(la->end_pos + 1 == clen && is_clean_alpha(clean[la->end_pos]))) {
+                        continue;
+                    }
                     uint16_t t0 = 0;
                     if (ime_v4_tokenize(c->m, la->text, &t0, 1) <= 0 || is_tok_byte_fallback(c->m, t0)) continue;
                     float flp = lg[t0] - lse;
@@ -8607,17 +9086,21 @@ static int ime_v4_decode_core(
                         for (int ai = 0; ai < n_arc_cand; ai++) arc_ord[ai] = pri_ord[ai];
                     }
                 }
-                int max_full_arcs = (top_k == 1)
-                                        ? ((bi == 0) ? 4 : ((bi == 1) ? 2 : 1))
-                                        : ((beam_width <= 2)
-                                               ? ((bi == 0) ? 2 : 1)
-                                               : ((beam_width <= 3 || (clen > 26 && !has_literal))
-                                                      ? ((bi == 0) ? 3 : ((bi == 1) ? 2 : 1))
-                                                      : ((beam_width <= 4 && clen > 10 && !has_literal)
-                                                             ? ((bi == 0) ? 4 : ((bi == 1) ? 2 : 1))
-                                                             : ((pos == 0)
-                                                                    ? ((bi == 0) ? ((!has_full2_at[0] && clen >= 3) ? 28 : 10) : ((bi == 1) ? 5 : 3))
-                                                                    : ((bi == 0) ? 8 : ((bi == 1) ? 5 : 2))))));
+                int max_full_arcs = is_cont_clause
+                                        ? ((bi == 0) ? ((!c->win_shifted && pos == 0) ? 3 : 2) : ((bi == 1 && pos + 4 >= clen) ? 1 : 0))
+                                        : ((top_k == 1)
+                                               ? ((bi == 0) ? 4 : ((bi == 1) ? 2 : 1))
+                                               : ((beam_width <= 2)
+                                                      ? ((bi == 0) ? 2 : 1)
+                                                      : ((!has_literal && pos > 0 && has_full2_at[pos] && clen > 16 && pos + 6 < clen)
+                                                             ? ((bi == 0) ? 3 : ((bi == 1) ? 1 : 0))
+                                                             : ((beam_width <= 3 || (clen > 24 && !has_literal))
+                                                                    ? ((bi == 0) ? 3 : ((bi == 1) ? 2 : 1))
+                                                                    : ((beam_width <= 4 && clen > 10 && !has_literal)
+                                                                           ? ((bi == 0) ? 4 : ((bi == 1) ? 2 : 1))
+                                                                           : ((pos == 0)
+                                                                                  ? ((bi == 0) ? ((!has_full2_at[0] && clen >= 3) ? 28 : 10) : ((bi == 1) ? 5 : 3))
+                                                                                  : ((bi == 0) ? 8 : ((bi == 1) ? 5 : 2))))))));
                 int full_arcs_used = 0;
 
                 for (int oi = 0; oi < n_arc_cand; oi++) {
@@ -8700,9 +9183,11 @@ static int ime_v4_decode_core(
                         int full_4syl_exact = (la->n_syls >= 4 && la->is_exact && la->end_pos == clen && bi == 0);
                         if (!la->is_ext && !fast_tail_jp && !full_4syl_exact) {
                             if (full_arcs_used >= max_full_arcs) continue;
-                            float win_cut = (bi == 0)
-                                                ? ((frontier_core_partial || lead_jp_prefix || is_mixed_jp) ? 7.8f : 5.0f)
-                                                : ((bi == 1 && at_clause_end) ? 4.2f : 3.4f);
+                            float win_cut = is_cont_clause
+                                                ? ((bi == 0) ? (frontier_core_partial ? 3.4f : 2.2f) : 1.2f)
+                                                : ((bi == 0)
+                                                       ? ((frontier_core_partial || lead_jp_prefix || is_mixed_jp) ? 7.8f : 5.0f)
+                                                       : ((bi == 1 && at_clause_end) ? 4.2f : 3.4f));
                             if (la->n_syls < 4 && up_est < best_lex_upper - win_cut) continue;
                         }
                         if (!fast_tail_jp && nwt >= 2) full_arcs_used++;
@@ -8717,10 +9202,9 @@ static int ime_v4_decode_core(
                             raw_lm_lp += est_tail;
                         } else {
                             for (int ti = 0; ti < nwt - 1; ti++) {
-                                const float *nlg = NULL; float nlse = 0.0f;
-                                int nn = tree_ensure_node(c, pnode, wtoks[ti], &nlg, &nlse);
+                                float slp = 0.0f;
+                                int nn = tree_ensure_node_score1(c, pnode, wtoks[ti], wtoks[ti + 1], &slp);
                                 if (nn < 0) { wok = 0; break; }
-                                float slp = nlg[wtoks[ti + 1]] - nlse;
                                 if (ti == 0) step1_lp = slp;
                                 lm_lp += slp;
                                 raw_lm_lp += slp;
@@ -8827,6 +9311,8 @@ static int ime_v4_decode_core(
 
             /* (A1) Exact / Partial / Jianpin Chinese Pinyin arcs (ZERO forward passes!) */
             int matched_full = 0;
+            int matched_clean_sl = 0;
+            int matched_frontier_pref = 0;
             float best_exact_lp = -1e9f;
             for (int sl = 6; sl >= 1; sl--) {
                 if (pos + sl > clen) continue;
@@ -8838,14 +9324,34 @@ static int ime_v4_decode_core(
                 char sub[8];
                 memcpy(sub, clean + pos, (size_t)sl); sub[sl] = '\0';
                 int is_full = is_valid_syl(c->m, sub);
-                int at_boundary = (pos + sl == clen) || !is_clean_alpha(clean[pos + sl]);
+                int npos_chk = pos + sl;
+                int at_boundary = (npos_chk == clen) || !is_clean_alpha(clean[npos_chk]);
                 int is_digraph_jp = (sl == 2) && (sub[1] == 'h') &&
                                     (sub[0] == 'z' || sub[0] == 'c' || sub[0] == 's');
                 int is_jianpin = ((sl == 1) && (sub[0] != 'i' && sub[0] != 'u' && sub[0] != 'v')) ||
                                  is_digraph_jp;
-                if (!is_full && !(at_boundary && sl <= 4) && !is_jianpin) continue;
-                if (is_full) matched_full = 1;
+                if (!is_full && !(at_boundary && sl <= 5) && !is_jianpin) continue;
+                if (is_full) {
+                    matched_full = 1;
+                    if (sl >= 3 &&
+                        (at_boundary || has_full_at[npos_chk] ||
+                         (clen - npos_chk <= 4 && is_syl_prefix_v4(c->m, clean + npos_chk, clen - npos_chk)))) {
+                        if (sl > matched_clean_sl) matched_clean_sl = sl;
+                    } else if (sl < matched_clean_sl && !at_boundary && !has_full_at[npos_chk] &&
+                               !(clen - npos_chk <= 3 && is_syl_prefix_v4(c->m, clean + npos_chk, clen - npos_chk))) {
+                        continue;
+                    }
+                } else if (at_boundary && npos_chk == clen && sl >= 2 && sl <= 5 &&
+                           (is_cont_clause || pos >= 4) && is_syl_prefix_v4(c->m, sub, sl)) {
+                    matched_frontier_pref = 1;
+                } else if (matched_frontier_pref && !at_boundary && (is_cont_clause || clen >= 12)) {
+                    continue;
+                }
                 if (!is_full && matched_full && !at_boundary && sl > 1 && !is_digraph_jp) continue;
+                if (!is_full && (sl == 1 || is_digraph_jp) && !at_boundary && matched_full && pos_has_clean_syl_step &&
+                    !lead_jp_compound && (bi >= 1 || is_cont_clause || (clen >= 14 && pos + 4 < clen))) {
+                    continue;
+                }
 
                 uint16_t tids[28]; float lps[28];
                 int py_lim = (!is_full && pos == 0 && !has_full2_at[0] && clen >= 5 && beam_width >= 4) ? 28 : 14;
@@ -8991,6 +9497,7 @@ static int ime_v4_decode_core(
 
             /* (A3) Cross-Syllable Adjacent Transposition (capped to bi < 2; whole-string Edit-Graph handles full/long repairs!) */
             if (!is_single_exact_syl && top_k > 1 && (opts & IME_V4_OPT_TYPO_CORRECTION) && st->n_typos == 0 && !st->prev_jianpin && bi < 2 &&
+                !(pos_has_clean_syl_step && (clen > 8 || c->win_shifted)) &&
                 !(beam_width <= 4 && pos + 6 < clen && has_full2_at[pos]) &&
                 !(clen > 18 && pos + 10 < clen && has_full_at[pos])) {
                 for (int s1 = 2; s1 <= 6 && pos + s1 + 1 <= clen; s1++) {
@@ -9055,7 +9562,8 @@ static int ime_v4_decode_core(
             }
 
             /* (A4) Pure-Neural-Scored Jianpin Phrase Span Proposals (wx->微信, srf->输入法, zfb->支付宝, ...) */
-            if (!is_single_exact_syl && c->m->jp_n > 0 && st->n_typos == 0 && (bi < 4 || st->is_lex) && !has_full2_at[pos]) {
+            if (!is_single_exact_syl && c->m->jp_n > 0 && st->n_typos == 0 && (bi < 4 || st->is_lex) &&
+                !has_full2_at[pos] && !is_frontier_syl_pref) {
                 for (int pl = 2; pl <= 4 && pos + pl <= clen; pl++) {
                     if (!is_clean_alpha(clean[pos + pl - 1])) break;
                     char pref[8];
@@ -9084,10 +9592,10 @@ static int ime_v4_decode_core(
                         int pnode = node;
                         int pok = 1;
                         for (int ti = 0; ti < npt - 1; ti++) {
-                            const float *nlg = NULL; float nlse = 0.0f;
-                            int nn = tree_ensure_node(c, pnode, ptoks[ti], &nlg, &nlse);
+                            float slp = 0.0f;
+                            int nn = tree_ensure_node_score1(c, pnode, ptoks[ti], ptoks[ti + 1], &slp);
                             if (nn < 0) { pok = 0; break; }
-                            span_lp += nlg[ptoks[ti + 1]] - nlse;
+                            span_lp += slp;
                             pnode = nn;
                         }
                         if (!pok) continue;
@@ -9157,10 +9665,10 @@ static int ime_v4_decode_core(
                     float span_lp = f_lp;
                     int pnode = node, eok = 1;
                     for (int ti = 0; ti < net - 1; ti++) {
-                        const float *nlg = NULL; float nlse = 0.0f;
-                        int nn = tree_ensure_node(c, pnode, etoks[ti], &nlg, &nlse);
+                        float slp = 0.0f;
+                        int nn = tree_ensure_node_score1(c, pnode, etoks[ti], etoks[ti + 1], &slp);
                         if (nn < 0) { eok = 0; break; }
-                        span_lp += nlg[etoks[ti + 1]] - nlse;
+                        span_lp += slp;
                         pnode = nn;
                     }
                     if (eok) {
@@ -9196,12 +9704,26 @@ static int ime_v4_decode_core(
                     else hi = mid;
                 }
                 int ekey_is_py = (el <= 6) ? is_valid_syl(c->m, ekey) : 0;
+                if (pos > 0 && !prev_ends_en && pos + el < clen && is_clean_alpha(clean[pos + el])) {
+                    int rem_after_en = clen - (pos + el);
+                    if (el >= 2 && el <= 5 && clean[pos + el] == 'g' && !has_full_at[pos + el] && rem_after_en > 1) {
+                        char ng_syl[8];
+                        memcpy(ng_syl, ekey, (size_t)el);
+                        ng_syl[el] = 'g';
+                        ng_syl[el + 1] = '\0';
+                        if (is_valid_syl(c->m, ng_syl)) continue;
+                    }
+                    if (is_cont_clause && !has_full_at[pos + el] &&
+                        !(rem_after_en <= 4 && is_syl_prefix_v4(c->m, clean + pos + el, rem_after_en))) {
+                        continue;
+                    }
+                }
                 int tried = 0, exact_found = 0;
                 for (uint32_t ei = lo; ei < c->m->en_n && tried < 3; ei++) {
                     if (strncmp(c->m->en_entries[ei].lower, ekey, (size_t)el) != 0) break;
                     int exact_w = (c->m->en_entries[ei].lower[el] == '\0');
                     if (exact_w) exact_found = 1;
-                    if (!exact_w && (is_single_exact_syl || !(at_end && el >= 4))) continue;
+                    if (!exact_w && (is_single_exact_syl || !(at_end && el >= 4) || (c->win_shifted && bi >= 1 && !prev_ends_en))) continue;
                     /* Avoid mid-Chinese English prefix hallucinations (`dian -> Diana`), Title-Case surname/BPE fragments
                      * (`Wang`, `Ian`, `Ron`, `Don`), single-syllable splits (`d+Ian`, `don+g`), and 2-letter splits (`zidong -> 在ID哦那个`) */
                     if (pos > 0 && !prev_ends_en) {
@@ -9246,10 +9768,10 @@ static int ime_v4_decode_core(
                     int pnode = node;
                     int eok = 1;
                     for (int ti = 0; ti < net - 1; ti++) {
-                        const float *nlg = NULL; float nlse = 0.0f;
-                        int nn = tree_ensure_node(c, pnode, etoks[ti], &nlg, &nlse);
+                        float slp = 0.0f;
+                        int nn = tree_ensure_node_score1(c, pnode, etoks[ti], etoks[ti + 1], &slp);
                         if (nn < 0) { eok = 0; break; }
-                        span_lp += nlg[etoks[ti + 1]] - nlse;
+                        span_lp += slp;
                         pnode = nn;
                     }
                     if (!eok) continue;
@@ -9281,7 +9803,7 @@ static int ime_v4_decode_core(
                         "his", "him", "our", "who", "how", "why", "man", "day", "way", "too"
                     };
                     for (size_t ci = 0; ci < sizeof(kEnCont) / sizeof(kEnCont[0]); ci++) {
-                        if (strcmp(kEnCont[ci], ekey) != 0) continue;
+                        if (kEnCont[ci][0] != ekey[0] || kEnCont[ci][1] != ekey[1] || strcmp(kEnCont[ci], ekey) != 0) continue;
                         exact_found = 1;
                         char disp_sp[16];
                         snprintf(disp_sp, sizeof(disp_sp), " %s", kEnCont[ci]);
@@ -9359,7 +9881,7 @@ static int ime_v4_decode_core(
                         {"mysql", "MySQL", 2.0f}, {"nginx", "Nginx", 2.0f}, {"typescript", "TypeScript", 2.2f}
                     };
                     for (size_t ti_k = 0; ti_k < sizeof(kEnTech) / sizeof(kEnTech[0]); ti_k++) {
-                        if (strcmp(kEnTech[ti_k].low, ekey) != 0) continue;
+                        if (kEnTech[ti_k].low[0] != ekey[0] || kEnTech[ti_k].low[1] != ekey[1] || strcmp(kEnTech[ti_k].low, ekey) != 0) continue;
                         exact_found = 1;
                         char disp_sp[32];
                         const char *use_disp = kEnTech[ti_k].disp;
@@ -9416,8 +9938,8 @@ static int ime_v4_decode_core(
 
                 /* (B2) English 1-edit typo (pyhton->Python, deubg->debug, reveiw->review, gihub->GitHub)
                  * Strictly gated to trailing word of short <=20B inputs + 2-char filter to prevent O(L*11*30000) stalls! */
-                if (!is_single_exact_syl && (opts & IME_V4_OPT_EN_TYPO) && st->n_typos < 2 && !exact_found &&
-                    clen <= 20 && (pos + el == clen) && el >= 4 && el <= 14 &&
+                if (!is_single_exact_syl && !c->win_shifted && (opts & IME_V4_OPT_EN_TYPO) && st->n_typos < 2 && !exact_found &&
+                    clen <= 20 && (pos + el == clen) && el >= 4 && el <= 14 && !pos_has_clean_syl_step &&
                     bi < (pos == 0 ? 2 : 1) && !(el <= 6 && is_valid_syl(c->m, ekey)) &&
                     !(pos > 0 && can_split_two_valid_syls(c->m, ekey, el))) {
                     int etried = 0;
@@ -9464,11 +9986,13 @@ static int ime_v4_decode_core(
                 }
             }
 
-            /* (C) Per-User Dynamic Dictionary & Real-Time Habit Span Arcs (dynamic length, zero 48B cap!) */
+            /* (C) Per-User Dynamic Dictionary & Real-Time Habit Span Arcs (zero-malloc stack fast-path + 2-char precheck!) */
             if (ud && ud->n > 0) {
                 int max_span = clen - pos;
-                char *ukey = (char *)malloc((size_t)(max_span + 2));
-                int *uend = (int *)malloc((size_t)(max_span + 2) * sizeof(int));
+                char ukey_stk[72];
+                int uend_stk[72];
+                char *ukey = (max_span <= 68) ? ukey_stk : (char *)malloc((size_t)(max_span + 2));
+                int *uend = (max_span <= 68) ? uend_stk : (int *)malloc((size_t)(max_span + 2) * sizeof(int));
                 int ulen = 0;
                 if (ukey && uend) {
                     for (int k = pos; k < clen; k++) {
@@ -9480,144 +10004,153 @@ static int ime_v4_decode_core(
                     }
                 }
                 if (ulen >= 2) {
-                    char prev_buf[256];
-                    snprintf(prev_buf, sizeof(prev_buf), "%s%s", c->ctx_left_tail, st->text);
+                    uint32_t lo2 = 0, hi2 = ud->n;
+                    while (lo2 < hi2) {
+                        uint32_t mid = (lo2 + hi2) >> 1;
+                        if (strncmp(ud->entries[mid].keys, ukey, 2) < 0) lo2 = mid + 1;
+                        else hi2 = mid;
+                    }
+                    if (lo2 < ud->n && strncmp(ud->entries[lo2].keys, ukey, 2) == 0) {
+                        char prev_buf[256];
+                        snprintf(prev_buf, sizeof(prev_buf), "%s%s", c->ctx_left_tail, st->text);
 
-                    char *pref = (char *)malloc((size_t)(ulen + 2));
-                    if (pref) {
-                        for (int ul = 2; ul <= ulen; ul++) {
-                            memcpy(pref, ukey, (size_t)ul);
-                            pref[ul] = '\0';
-                            int npos = uend[ul - 1];
-                            int at_end = (npos == clen);
+                        char pref_stk[72];
+                        char *pref = (ulen <= 68) ? pref_stk : (char *)malloc((size_t)(ulen + 2));
+                        if (pref) {
+                            for (int ul = 2; ul <= ulen; ul++) {
+                                memcpy(pref, ukey, (size_t)ul);
+                                pref[ul] = '\0';
+                                int npos = uend[ul - 1];
+                                int at_end = (npos == clen);
 
-                            uint32_t lo = 0, hi = ud->n;
-                            while (lo < hi) {
-                                uint32_t mid = (lo + hi) >> 1;
-                                if (strncmp(ud->entries[mid].keys, pref, (size_t)ul) < 0) lo = mid + 1;
-                                else hi = mid;
-                            }
-                            if (lo >= ud->n || strncmp(ud->entries[lo].keys, pref, (size_t)ul) != 0) break;
+                                uint32_t lo = lo2, hi = ud->n;
+                                while (lo < hi) {
+                                    uint32_t mid = (lo + hi) >> 1;
+                                    if (strncmp(ud->entries[mid].keys, pref, (size_t)ul) < 0) lo = mid + 1;
+                                    else hi = mid;
+                                }
+                                if (lo >= ud->n || strncmp(ud->entries[lo].keys, pref, (size_t)ul) != 0) break;
 
-                            int pref_units = -1;
-                            int pref_full_ns = 0;
-                            int pref_last_st = 0, pref_last_ln = 0;
-                            int pref_is_full_syls = -1;
-                            int utried = 0;
-                            for (uint32_t ui = lo; ui < ud->n && utried < 4; ui++) {
-                                const v4_ud_entry_t *ue = &ud->entries[ui];
-                                if (strncmp(ue->keys, pref, (size_t)ul) != 0) break;
-                                int exact_u = (ue->keys[ul] == '\0');
-                                if (!exact_u && (is_single_exact_syl || !(at_end && ul >= 3))) continue;
-                                if (!ue->is_en) {
-                                    int ue_chars = 0;
-                                    for (const uint8_t *up = (const uint8_t *)ue->text; *up; up++) {
-                                        if ((*up & 0xC0u) != 0x80u) ue_chars++;
-                                    }
-                                    if (is_single_exact_syl && ue_chars > 1 && ue->base_boost < 4.0f &&
-                                        strchr(raw_keys, '\'') == NULL) {
-                                        continue;
-                                    }
-                                    if (!exact_u) {
-                                        /* Strict final-syllable-only completion (prevents `zidong -> 自动态` & `dian -> 电脑`) */
-                                        size_t rem_l = strlen(ue->keys + ul);
-                                        if (rem_l > 4) continue;
-                                        if (pref_units < 0) {
-                                            pref_units = count_min_pinyin_units(c->m, pref, ul, NULL);
+                                int pref_units = -1;
+                                int pref_full_ns = 0;
+                                int pref_last_st = 0, pref_last_ln = 0;
+                                int pref_is_full_syls = -1;
+                                int utried = 0;
+                                for (uint32_t ui = lo; ui < ud->n && utried < 4; ui++) {
+                                    const v4_ud_entry_t *ue = &ud->entries[ui];
+                                    if (strncmp(ue->keys, pref, (size_t)ul) != 0) break;
+                                    int exact_u = (ue->keys[ul] == '\0');
+                                    if (!exact_u && (is_single_exact_syl || !(at_end && ul >= 3))) continue;
+                                    if (!ue->is_en) {
+                                        int ue_chars = 0;
+                                        for (const uint8_t *up = (const uint8_t *)ue->text; *up; up++) {
+                                            if ((*up & 0xC0u) != 0x80u) ue_chars++;
                                         }
-                                        if (ue_chars != pref_units) continue;
-                                        if (pref_is_full_syls < 0) {
-                                            int rst[36], rln[36];
-                                            pref_is_full_syls = v4_segment_full_syls(c->m, pref, ul, NULL, 0,
-                                                                                     &pref_full_ns, rst, rln, 32);
-                                            if (pref_is_full_syls && pref_full_ns > 0) {
-                                                pref_last_st = rst[pref_full_ns - 1];
-                                                pref_last_ln = rln[pref_full_ns - 1];
+                                        if (is_single_exact_syl && ue_chars > 1 && ue->base_boost < 4.0f &&
+                                            strchr(raw_keys, '\'') == NULL) {
+                                            continue;
+                                        }
+                                        if (!exact_u) {
+                                            /* Strict final-syllable-only completion (prevents `zidong -> 自动态` & `dian -> 电脑`) */
+                                            size_t rem_l = strlen(ue->keys + ul);
+                                            if (rem_l > 4) continue;
+                                            if (pref_units < 0) {
+                                                pref_units = count_min_pinyin_units(c->m, pref, ul, NULL);
+                                            }
+                                            if (ue_chars != pref_units) continue;
+                                            if (pref_is_full_syls < 0) {
+                                                int rst[36], rln[36];
+                                                pref_is_full_syls = v4_segment_full_syls(c->m, pref, ul, NULL, 0,
+                                                                                         &pref_full_ns, rst, rln, 32);
+                                                if (pref_is_full_syls && pref_full_ns > 0) {
+                                                    pref_last_st = rst[pref_full_ns - 1];
+                                                    pref_last_ln = rln[pref_full_ns - 1];
+                                                }
+                                            }
+                                            if (pref_is_full_syls) {
+                                                if (pref_last_ln + (int)rem_l > 6) continue;
+                                                char ext_syl[8];
+                                                memcpy(ext_syl, pref + pref_last_st, (size_t)pref_last_ln);
+                                                memcpy(ext_syl + pref_last_ln, ue->keys + ul, rem_l + 1);
+                                                if (!is_valid_syl(c->m, ext_syl)) continue;
                                             }
                                         }
-                                        if (pref_is_full_syls) {
-                                            if (pref_last_ln + (int)rem_l > 6) continue;
-                                            char ext_syl[8];
-                                            memcpy(ext_syl, pref + pref_last_st, (size_t)pref_last_ln);
-                                            memcpy(ext_syl + pref_last_ln, ue->keys + ul, rem_l + 1);
-                                            if (!is_valid_syl(c->m, ext_syl)) continue;
-                                        }
                                     }
-                                }
-                                utried++;
+                                    utried++;
 
-                                size_t utlen = strlen(ue->text);
-                                int ut_cap = (int)utlen + 4;
-                                uint16_t utoks_stk[32];
-                                uint16_t *utoks = (ut_cap <= 32) ? utoks_stk : (uint16_t *)malloc((size_t)ut_cap * sizeof(uint16_t));
-                                if (!utoks) continue;
-                                int nut = ime_v4_tokenize(c->m, ue->text, utoks, ut_cap);
-                                if (nut <= 0) {
+                                    size_t utlen = strlen(ue->text);
+                                    int ut_cap = (int)utlen + 4;
+                                    uint16_t utoks_stk[32];
+                                    uint16_t *utoks = (ut_cap <= 32) ? utoks_stk : (uint16_t *)malloc((size_t)ut_cap * sizeof(uint16_t));
+                                    if (!utoks) continue;
+                                    int nut = ime_v4_tokenize(c->m, ue->text, utoks, ut_cap);
+                                    if (nut <= 0) {
+                                        if (utoks != utoks_stk) free(utoks);
+                                        continue;
+                                    }
+
+                                    float first_lp = lg[utoks[0]] - lse;
+                                    float lm_lp = first_lp;
+                                    int pnode = node;
+                                    int uok = 1;
+                                    for (int ti = 0; ti < nut - 1; ti++) {
+                                        float slp = 0.0f;
+                                        int nn = tree_ensure_node_score1(c, pnode, utoks[ti], utoks[ti + 1], &slp);
+                                        if (nn < 0) { uok = 0; break; }
+                                        lm_lp += slp;
+                                        pnode = nn;
+                                    }
+                                    uint16_t last_utok = utoks[nut - 1];
                                     if (utoks != utoks_stk) free(utoks);
-                                    continue;
-                                }
+                                    if (!uok) continue;
 
-                                float first_lp = lg[utoks[0]] - lse;
-                                float lm_lp = first_lp;
-                                int pnode = node;
-                                int uok = 1;
-                                for (int ti = 0; ti < nut - 1; ti++) {
-                                    const float *nlg = NULL; float nlse = 0.0f;
-                                    int nn = tree_ensure_node(c, pnode, utoks[ti], &nlg, &nlse);
-                                    if (nn < 0) { uok = 0; break; }
-                                    lm_lp += nlg[utoks[ti + 1]] - nlse;
-                                    pnode = nn;
-                                }
-                                uint16_t last_utok = utoks[nut - 1];
-                                if (utoks != utoks_stk) free(utoks);
-                                if (!uok) continue;
+                                    float wb = ud_calc_word_boost(ud, ue);
+                                    float cb = ud_calc_ctx_bonus(ud, prev_buf, ue->text_hash);
+                                    int is_short_sub_jp = (!ue->is_en && !(pos == 0 && at_end) &&
+                                                           nut <= 2 && ul <= 3 && ue->base_boost < 4.0f &&
+                                                           !v4_segment_full_syls(c->m, pref, ul, NULL, 0, NULL, NULL, NULL, 8));
+                                    if (is_short_sub_jp && wb > 0.0f) wb *= 0.20f;
+                                    float sc_lm = lm_lp + wb + cb;
+                                    float best_sc = sc_lm;
 
-                                float wb = ud_calc_word_boost(ud, ue);
-                                float cb = ud_calc_ctx_bonus(ud, prev_buf, ue->text_hash);
-                                int is_short_sub_jp = (!ue->is_en && !(pos == 0 && at_end) &&
-                                                       nut <= 2 && ul <= 3 && ue->base_boost < 4.0f &&
-                                                       !v4_segment_full_syls(c->m, pref, ul, NULL, 0, NULL, NULL, NULL, 8));
-                                if (is_short_sub_jp && wb > 0.0f) wb *= 0.20f;
-                                float sc_lm = lm_lp + wb + cb;
-                                float best_sc = sc_lm;
+                                    if (!is_short_sub_jp && nut >= 2 && (wb > 0.0f || cb > 0.0f)) {
+                                        float eff_first = (ue->is_en && first_lp < -7.0f) ? -7.0f : first_lp;
+                                        int int_steps = (nut - 1 > 3) ? 3 : (nut - 1);
+                                        float per_step = ue->is_en ? -1.80f : -2.20f;
+                                        float boost_cap = wb + cb;
+                                        if (boost_cap > 5.0f) boost_cap = 5.0f;
+                                        float sc_floor = eff_first + per_step * (float)int_steps + boost_cap;
+                                        if (sc_floor > best_sc) best_sc = sc_floor;
+                                    }
+                                    if (!exact_u) best_sc -= 0.65f;
 
-                                if (!is_short_sub_jp && nut >= 2 && (wb > 0.0f || cb > 0.0f)) {
-                                    float eff_first = (ue->is_en && first_lp < -7.0f) ? -7.0f : first_lp;
-                                    int int_steps = (nut - 1 > 3) ? 3 : (nut - 1);
-                                    float per_step = ue->is_en ? -1.80f : -2.20f;
-                                    float boost_cap = wb + cb;
-                                    if (boost_cap > 5.0f) boost_cap = 5.0f;
-                                    float sc_floor = eff_first + per_step * (float)int_steps + boost_cap;
-                                    if (sc_floor > best_sc) best_sc = sc_floor;
+                                    beam_item_t nb_item = {0};
+                                    nb_item.pos = npos;
+                                    nb_item.parent_node = pnode;
+                                    nb_item.pending[0] = last_utok;
+                                    nb_item.n_pending = 1;
+                                    nb_item.score = st->score + best_sc;
+                                    nb_item.is_en = (st->is_en || ue->is_en) ? 1 : 0;
+                                    nb_item.n_typos = st->n_typos;
+                                    nb_item.is_lex = 1;
+                                    beam_record_span(&nb_item, st, pos, first_lp, lm_lp, 0, 0, 1);
+                                    beam_copy_cuts(&nb_item, st);
+                                    if (ue->is_en) {
+                                        beam_set_cut(&nb_item, npos);
+                                    } else {
+                                        mark_pinyin_cuts_in_span(&nb_item, c->m, clean, pos, npos);
+                                    }
+                                    nb_item.n_toks = st->n_toks + nut;
+                                    snprintf(nb_item.text, sizeof(nb_item.text), "%s%s", st->text, ue->text);
+                                    insert_beam(buckets + npos * MAX_PER_POS, &bcounts[npos], MAX_PER_POS, &nb_item);
                                 }
-                                if (!exact_u) best_sc -= 0.65f;
-
-                                beam_item_t nb_item = {0};
-                                nb_item.pos = npos;
-                                nb_item.parent_node = pnode;
-                                nb_item.pending[0] = last_utok;
-                                nb_item.n_pending = 1;
-                                nb_item.score = st->score + best_sc;
-                                nb_item.is_en = (st->is_en || ue->is_en) ? 1 : 0;
-                                nb_item.n_typos = st->n_typos;
-                                nb_item.is_lex = 1;
-                                beam_record_span(&nb_item, st, pos, first_lp, lm_lp, 0, 0, 1);
-                                beam_copy_cuts(&nb_item, st);
-                                if (ue->is_en) {
-                                    beam_set_cut(&nb_item, npos);
-                                } else {
-                                    mark_pinyin_cuts_in_span(&nb_item, c->m, clean, pos, npos);
-                                }
-                                nb_item.n_toks = st->n_toks + nut;
-                                snprintf(nb_item.text, sizeof(nb_item.text), "%s%s", st->text, ue->text);
-                                insert_beam(buckets + npos * MAX_PER_POS, &bcounts[npos], MAX_PER_POS, &nb_item);
                             }
+                            if (pref != pref_stk) free(pref);
                         }
-                        free(pref);
                     }
                 }
-                free(ukey);
-                free(uend);
+                if (ukey != ukey_stk) free(ukey);
+                if (uend != uend_stk) free(uend);
             }
         }
     }
@@ -10368,9 +10901,9 @@ static void sync_shifted_window_ctx(ime_v4_ctx_t *c, const char *win_text) {
         if (wtoks) nwt = ime_v4_tokenize(c->m, win_text, wtoks, cap_wt);
     }
     int max_seq = (int)c->m->hdr.max_seq_len;
-    int high_water = max_seq > 192 ? (max_seq - 128) : (max_seq > 96 ? (max_seq - 48) : (max_seq / 2));
+    int high_water = max_seq > 160 ? 72 : (max_seq > 96 ? 64 : (max_seq / 2));
     if (high_water < 24) high_water = 24;
-    int evict_chunk = high_water >= 256 ? 128 : (high_water / 3);
+    int evict_chunk = high_water >= 64 ? 24 : (high_water / 3);
     if (evict_chunk < 8) evict_chunk = 8;
 
     uint16_t *target = (uint16_t *)malloc((size_t)(max_seq + 8) * sizeof(uint16_t));
@@ -10545,10 +11078,31 @@ IME_V4_API int ime_v4_decode_stream(
         record_caller_ctx(c, c->history, c->cur_len);
     }
     int raw_total_len = raw_keys ? (int)strlen(raw_keys) : 0;
-    int fast_top_k = (raw_total_len > 24 && top_k > 24) ? 24 : top_k;
-    if (raw_total_len <= 26 || c->caller_len <= 0) {
+    int fast_top_k = (raw_total_len > 20 && top_k > 24) ? 24 : top_k;
+    int non_roll_bw = beam_width;
+    if (raw_total_len > 18 && raw_total_len <= 24 && non_roll_bw > 4) {
+        char lraw[28];
+        int all_a = 1;
+        for (int i = 0; i < raw_total_len; i++) {
+            unsigned char uch = (unsigned char)raw_keys[i];
+            if ((uch >= 'a' && uch <= 'z') || (uch >= 'A' && uch <= 'Z')) {
+                lraw[i] = (char)tolower(uch);
+            } else {
+                all_a = 0;
+                break;
+            }
+        }
+        if (all_a) {
+            lraw[raw_total_len] = '\0';
+            int is_clean_qp = v4_segment_full_syls(c->m, lraw, raw_total_len, NULL, 0, NULL, NULL, NULL, 16);
+            if (is_clean_qp || is_active_frontier_tail_v4_ex(c->m, lraw, raw_total_len, 0, NULL, NULL)) {
+                non_roll_bw = 4;
+            }
+        }
+    }
+    if (raw_total_len <= 24 || c->caller_len <= 0) {
         restore_caller_ctx_if_shifted(c);
-        return ime_v4_decode_core(c, raw_keys, beam_width, fast_top_k, temperature, out_cands);
+        return ime_v4_decode_core(c, raw_keys, non_roll_bw, fast_top_k, temperature, out_cands);
     }
 
     int stride_idx = (raw_total_len - 10) / 8;
@@ -10635,7 +11189,7 @@ IME_V4_API int ime_v4_decode_stream(
         }
     }
 
-    int tail_bw = beam_width > 3 ? 3 : beam_width;
+    int tail_bw = beam_width > 2 ? 2 : beam_width;
     int tail_n = ime_v4_decode_core(c, raw_keys + cut_raw, tail_bw, fast_top_k, temperature, out_cands);
     const char *tail_pre = (c->last_preedit && c->last_preedit[0]) ? c->last_preedit : (raw_keys + cut_raw);
     v4_join_preedit_dyn(&c->last_preedit, &c->last_preedit_cap,
